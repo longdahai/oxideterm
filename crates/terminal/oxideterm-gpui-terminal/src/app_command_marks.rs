@@ -1349,6 +1349,96 @@ impl AiCommandPrompt {
     }
 }
 
+/// Return the current interactive shell prompt when the live grid ends on an empty,
+/// structured POSIX prompt. SSH sessions without shell integration never emit
+/// PromptStart, so this stays strictly narrower than generic prompt detection:
+/// the prompt must carry a real `user@host` or bracketed `user@host dir` identity
+/// and the cursor must rest immediately after its suffix. REPLs, continuations,
+/// password questions, application input, wrapped lines, and typed drafts are rejected.
+fn ssh_fallback_empty_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zeroizing<String>> {
+    if snapshot.display_offset != 0 || snapshot.cursor_col == 0 {
+        return None;
+    }
+    let row = snapshot.lines.get(snapshot.cursor_row)?;
+    if !row.active_input {
+        return None;
+    }
+    let mut first = snapshot.cursor_row;
+    while first > 0 && snapshot.lines.get(first - 1).is_some_and(|previous| previous.wrapped) {
+        first = first.checked_sub(1)?;
+    }
+    // Keep prompt ownership to the active visual row. A wrapped prompt chain or a
+    // continuation from previous output makes row ownership ambiguous here.
+    if first != snapshot.cursor_row || row.wrapped {
+        return None;
+    }
+    let cursor_col = snapshot.cursor_col.min(row.cells.len());
+    let mut end = cursor_col;
+    // With a pending wrap the cursor stays on the last printed cell.
+    if end + 1 == row.cells.len() && row.cells[end].ch != ' ' {
+        end += 1;
+    }
+    // Reject mid-line editing, ghost suggestions, and right-side prompt fragments:
+    // only blank cells may remain after the empty prompt cursor position.
+    if row.cells.iter().skip(end).any(|cell| {
+        !cell.ch.is_whitespace() || !cell.zerowidth().is_empty()
+    }) {
+        return None;
+    }
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let mut column = 0usize;
+    while column < end {
+        let cell = row.cells.get(column)?;
+        line.push(cell.ch);
+        line.push_str(cell.zerowidth());
+        column += if cell.wide { 2 } else { 1 };
+    }
+    let prompt = line.trim_end();
+    if prompt.is_empty() || prompt.chars().any(char::is_control) {
+        return None;
+    }
+    if ssh_history_secret_prompt(prompt) {
+        return None;
+    }
+    let body = strip_leading_prompt_prefixes(prompt);
+    let suffix = *body.as_bytes().last()?;
+    let suffix = char::from(suffix);
+    if !matches!(suffix, '$' | '#') {
+        return None;
+    }
+    let before = body.strip_suffix(suffix)?;
+    // `user@host:path$` and bracketed `[user@host path]$` both include an identity
+    // token. A trailing suffix alone is not enough; `echo $` and REPL menus have no
+    // such anchor and must never be mistaken for an empty shell prompt.
+    if let Some((host, path)) = before.split_once(':') {
+        let valid_token = |value: &str, allow_empty: bool| {
+            (allow_empty || !value.is_empty())
+                && !value.chars().any(|ch| {
+                    ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
+                })
+        };
+        if host.contains('@') && valid_token(host, false) && valid_token(path, false) {
+            return Some(prompt.to_string().into());
+        }
+    }
+    if let Some(rest) = before.strip_prefix('[')
+        && let Some((inside, after)) = rest.split_once(']')
+        && after.trim().is_empty()
+        && inside
+            .split_whitespace()
+            .next()
+            .is_some_and(|host| host.contains('@'))
+        && !inside.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
+        })
+    {
+        return Some(prompt.to_string().into());
+    }
+    None
+}
+
 fn ai_idle_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zeroizing<String>> {
     if snapshot.display_offset != 0 || snapshot.cursor_col == 0 {
         return None;

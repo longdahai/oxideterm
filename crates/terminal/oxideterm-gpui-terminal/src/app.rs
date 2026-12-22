@@ -123,6 +123,7 @@ const DRAIN_BOOST_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const SSH_DRAIN_BOOST_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MAX_UI_TERMINAL_DRAIN_DURATION: Duration = Duration::from_millis(2);
 const RECENT_TERMINAL_ACTIVITY_WINDOW: Duration = Duration::from_millis(600);
+const SSH_SYNC_PROMPT_QUIET_WINDOW: Duration = Duration::from_millis(750);
 const TERMINAL_PERFORMANCE_SAMPLE_CAPACITY: usize = 256;
 const RECENT_TERMINAL_INPUT_WINDOW: Duration = Duration::from_millis(220);
 const ACTIVE_PROCESS_INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -2058,16 +2059,40 @@ impl TerminalPane {
     pub fn can_sync_working_directory(&self) -> bool {
         // SFTP can target an unfocused pane. Only submit to a recognized empty
         // shell prompt, never append to a draft or feed a foreground program.
-        let mode = self.terminal.lock().mode();
-        self.terminal_accepts_input()
-            && self.autosuggest_prompt_active
-            && self.history_input_available(mode)
+        let (mode, terminal_interactive) = {
+            let terminal = self.terminal.lock();
+            (terminal.mode(), terminal.is_interactive())
+        };
+        let ready = self.terminal_accepts_input_with_interactive_state(terminal_interactive)
+            && self.history_input_safety_available(mode)
             && !self.input_tracker.untracked
             && !self.input_tracker.recovered_from_screen
             && self.input_tracker.value.is_empty()
             && self.marked_text.is_none()
             && self.paste_editor.is_none()
-            && self.tmux_prompt.is_none()
+            && self.tmux_prompt.is_none();
+        if !ready {
+            return false;
+        }
+        if self.autosuggest_prompt_active {
+            return self.history_input_available(mode);
+        }
+        // Unintegrated SSH shells never emit PromptStart. Fall back only when
+        // the live grid rests on a structured empty POSIX prompt after output
+        // has settled; this does not widen history or cwd tracking semantics.
+        if self.session_kind != TerminalSessionKind::SshPty
+            || self.shell_integration_status.detected
+            || self.last_terminal_activity.elapsed() < SSH_SYNC_PROMPT_QUIET_WINDOW
+        {
+            return false;
+        }
+        let terminal = self.terminal.lock();
+        let snapshot = terminal.snapshot_with_display_offset(
+            0,
+            self.snapshot.rows,
+            Some(&self.snapshot),
+        );
+        ssh_fallback_empty_prompt(&snapshot).is_some()
     }
 
     pub fn command_marks(&self) -> Vec<TerminalCommandMark> {
@@ -2174,8 +2199,14 @@ impl TerminalPane {
                 self.autosuggest_prompt_active || self.ssh_client_side_history_fallback_active()
             }
         };
-        prompt_available
-            && shell_history_input_mode(mode)
+        prompt_available && self.history_input_safety_available(mode)
+    }
+
+    /// Input-mode and modal protections shared by history tracking and the
+    /// SSH directory-sync fallback. These must never be bypassed by structured
+    /// prompt detection.
+    fn history_input_safety_available(&self, mode: TermMode) -> bool {
+        shell_history_input_mode(mode)
             && !self.modem_prompt_active
             && self.modem_transfer.is_none()
             && !self.trzsz_prompt_active
@@ -7632,6 +7663,139 @@ mod tests {
                 Instant::now(),
             );
             assert!(!pane.can_sync_working_directory(), "password prompt");
+        });
+    }
+
+    #[gpui::test]
+    fn sftp_directory_sync_falls_back_only_for_unintegrated_ssh_prompts(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| TerminalTestRoot);
+        let pane = cx.update(|window, cx| {
+            cx.new(|cx| {
+                TerminalPane::new_recording_playback(
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                    TerminalUiPreferences::default(),
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+        });
+        let local = cx.update(|window, cx| {
+            cx.new(|cx| {
+                TerminalPane::new_recording_playback(
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                    TerminalUiPreferences::default(),
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+        });
+        pane.update(cx, |pane, cx| {
+            pane.test_accepts_input = true;
+            pane.session_kind = TerminalSessionKind::SshPty;
+            let feed = |pane: &mut TerminalPane, cx: &mut Context<TerminalPane>, bytes: &[u8]| {
+                pane.terminal.lock().feed_recording_output(bytes);
+                pane.tick(cx);
+                // Recording injection bypasses the live PTY drain's activity clock.
+                pane.last_terminal_activity = Instant::now() - Duration::from_secs(1);
+            };
+
+            assert!(
+                !pane.can_sync_working_directory(),
+                "empty pane has no prompt"
+            );
+            feed(pane, cx, b"[root@phoenix ~]# ");
+            assert!(
+                pane.can_sync_working_directory(),
+                "unintegrated SSH shell prompt is ready"
+            );
+            pane.last_terminal_activity = Instant::now();
+            assert!(
+                !pane.can_sync_working_directory(),
+                "prompt must settle after recent output"
+            );
+            pane.last_terminal_activity = Instant::now() - Duration::from_secs(1);
+
+            for (enter, leave) in [
+                (b"\x1b[?1049h".as_slice(), b"\x1b[?1049l".as_slice()),
+                (b"\x1b[?1000h".as_slice(), b"\x1b[?1000l".as_slice()),
+                (b"\x1b[?1004h".as_slice(), b"\x1b[?1004l".as_slice()),
+            ] {
+                pane.terminal.lock().feed_recording_output(enter);
+                assert!(!pane.can_sync_working_directory(), "application input mode");
+                pane.terminal.lock().feed_recording_output(leave);
+            }
+            pane.input_tracker.untracked = true;
+            assert!(
+                !pane.can_sync_working_directory(),
+                "untracked shell input blocks sync"
+            );
+            pane.input_tracker.reset();
+
+            // Standard `user@host:/path$` prompts with absolute paths are valid.
+            feed(pane, cx, b"\r\nuser@host:/var/www$ ");
+            assert!(
+                pane.can_sync_working_directory(),
+                "absolute path prompt is ready"
+            );
+
+            pane.terminal.lock().feed_recording_output(b"echo $");
+            assert!(
+                !pane.can_sync_working_directory(),
+                "command ending in `$` is not a prompt"
+            );
+
+            feed(pane, cx, b"\r\necho $");
+            assert!(
+                !pane.can_sync_working_directory(),
+                "command draft ending in `$` is not a prompt"
+            );
+            for text in [b">>> ".as_slice(), b"> ".as_slice(), b"Password: ".as_slice()] {
+                feed(pane, cx, b"\r\n");
+                feed(pane, cx, text);
+                assert!(
+                    !pane.can_sync_working_directory(),
+                    "REPL, continuation, and password questions must be rejected"
+                );
+            }
+            feed(pane, cx, b"\r\n[root@phoenix password]$ ");
+            assert!(
+                !pane.can_sync_working_directory(),
+                "secret prompt words inside a shell-like line still block sync"
+            );
+
+            feed(pane, cx, b"\r\n[root@phoenix ~]# ");
+            pane.privilege_prompt_tracker.observe_terminal_prompt_event(
+                oxideterm_terminal::TerminalPrivilegePromptEvent::Visible {
+                    prompt: oxideterm_terminal::detect_terminal_privilege_prompt(
+                        "[sudo] password for deploy:",
+                    )
+                    .unwrap(),
+                    retry: false,
+                },
+                Instant::now(),
+            );
+            assert!(
+                !pane.can_sync_working_directory(),
+                "privilege prompt tracker blocks sync"
+            );
+
+            // Only unintegrated SSH uses this fallback; local shells must not.
+            local.update(cx, |local, cx| {
+                local.test_accepts_input = true;
+                local.terminal.lock().feed_recording_output(b"[root@phoenix ~]# ");
+                local.tick(cx);
+                local.last_terminal_activity = Instant::now() - Duration::from_secs(1);
+                assert!(
+                    !local.can_sync_working_directory(),
+                    "local panes must require shell integration"
+                );
+            });
         });
     }
 
