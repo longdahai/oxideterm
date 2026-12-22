@@ -1377,7 +1377,7 @@
         "confirm_description": "OxideTerm will install readable integration files on {{host}} and add marked references to the relevant Shell startup files. Continue?",
         "confirm_description_terminal": "Directory tracking is not configured on {{host}}. Install the readable Shell integration now? It will activate in newly opened SSH terminals; this terminal remains untouched.",
         "dont_ask_again": "Don't ask again",
-        "disclosure": "Installs readable integration files for Bash, Zsh, Fish, Nushell and PowerShell, with marked references in their startup files. Reports the working directory, host, command boundaries and exit status. Private editor messages require the SSH channel marker and are suppressed in shared multiplexers. Terminal output is never hidden or erased.",
+        "disclosure": "Installs readable integration files for Bash, Zsh, Fish, Nushell, PowerShell and Ash/BusyBox (directory reporting only), with marked references in their startup files. Reports the working directory, host, command boundaries and exit status. Private editor messages require the SSH channel marker and are suppressed in shared multiplexers. Terminal output is never hidden or erased.",
         "active_host": "Active host",
         "status": "Status",
         "detected_shell": "Detected shell",

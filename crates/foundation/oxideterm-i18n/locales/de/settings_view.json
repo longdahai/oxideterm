@@ -1377,7 +1377,7 @@
         "confirm_description": "OxideTerm installiert lesbare Integrationsdateien auf {{host}} und fügt markierte Verweise in die entsprechenden Shell-Startdateien ein. Fortfahren?",
         "confirm_description_terminal": "Die Verzeichnisverfolgung ist auf {{host}} nicht eingerichtet. Lesbare Shell-Integration jetzt installieren? Sie wird in neu geöffneten SSH-Terminals aktiv; dieses Terminal bleibt unverändert.",
         "dont_ask_again": "Nicht erneut fragen",
-        "disclosure": "Installiert lesbare Integrationsdateien für Bash, Zsh, Fish, Nushell und PowerShell mit markierten Verweisen in den jeweiligen Startdateien. Meldet Arbeitsverzeichnis, Host, Befehlsgrenzen und Exit-Status. Private Editor-Nachrichten erfordern die SSH-Kanalmarkierung und werden in gemeinsam genutzten Multiplexern unterdrückt. Terminalausgaben werden nie verborgen oder gelöscht.",
+        "disclosure": "Installiert lesbare Integrationsdateien für Bash, Zsh, Fish, Nushell, PowerShell und Ash/BusyBox (nur Verzeichnismeldung) mit markierten Verweisen in den jeweiligen Startdateien. Meldet Arbeitsverzeichnis, Host, Befehlsgrenzen und Exit-Status. Private Editor-Nachrichten erfordern die SSH-Kanalmarkierung und werden in gemeinsam genutzten Multiplexern unterdrückt. Terminalausgaben werden nie verborgen oder gelöscht.",
         "active_host": "Aktiver Host",
         "status": "Status",
         "detected_shell": "Erkannte Shell",

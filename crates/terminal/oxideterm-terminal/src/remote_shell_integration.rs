@@ -9,7 +9,7 @@ use crate::{
 };
 
 // Older clients must not reinstall command hooks that run in unmarked sessions.
-pub const REMOTE_SHELL_INTEGRATION_VERSION: u32 = 8;
+pub const REMOTE_SHELL_INTEGRATION_VERSION: u32 = 9;
 pub const REMOTE_SHELL_INTEGRATION_RELATIVE_DIR: &str = ".oxideterm/shell-integration";
 
 const MANAGED_BLOCK_START: &str = ">>> OxideTerm remote shell integration >>>";
@@ -22,6 +22,8 @@ pub enum RemoteShellKind {
     Fish,
     Nushell,
     PowerShell,
+    /// POSIX shells without a precmd hook (BusyBox ash, dash, OpenWrt routers).
+    Ash,
 }
 
 impl RemoteShellKind {
@@ -32,6 +34,7 @@ impl RemoteShellKind {
             Self::Fish => "Fish",
             Self::Nushell => "Nushell",
             Self::PowerShell => "PowerShell",
+            Self::Ash => "Ash",
         }
     }
 
@@ -42,6 +45,7 @@ impl RemoteShellKind {
             Self::Fish => "fish.fish",
             Self::Nushell => "nushell.nu",
             Self::PowerShell => "powershell.ps1",
+            Self::Ash => "ash.sh",
         }
     }
 }
@@ -347,6 +351,14 @@ fn detect_remote_shell(shell: Option<&str>) -> Option<RemoteShellKind> {
         Some(RemoteShellKind::Fish)
     } else if executable == "nu" || executable == "nushell" || executable.starts_with("nushell ") {
         Some(RemoteShellKind::Nushell)
+    } else if executable == "ash"
+        || executable.starts_with("ash ")
+        || executable == "dash"
+        || executable.starts_with("dash ")
+    {
+        // BusyBox ash and dash share POSIX parameter expansion and ENV-only
+        // startup; OpenWrt routers use interactive ash as the login shell.
+        Some(RemoteShellKind::Ash)
     } else {
         None
     }
@@ -431,10 +443,13 @@ fn startup_file_path(shell: RemoteShellKind, remote_env: &RemoteEnvInfo, home: &
         RemoteShellKind::PowerShell => {
             join_remote(home, ".config/powershell/Microsoft.PowerShell_profile.ps1")
         }
+        // ash reads .profile for login shells; ENV is an interactive-only hook
+        // that may point at a system file, so keep the user profile as owner.
+        RemoteShellKind::Ash => join_remote(home, ".profile"),
     }
 }
 
-fn integration_files() -> [(&'static str, Cow<'static, str>); 9] {
+fn integration_files() -> [(&'static str, Cow<'static, str>); 10] {
     [
         ("README.txt", REMOTE_INTEGRATION_README),
         ("bash.sh", BASH_INTEGRATION),
@@ -443,6 +458,7 @@ fn integration_files() -> [(&'static str, Cow<'static, str>); 9] {
         ("fish.fish", FISH_INTEGRATION),
         ("nushell.nu", NUSHELL_INTEGRATION),
         ("powershell.ps1", POWERSHELL_INTEGRATION),
+        ("ash.sh", ASH_INTEGRATION),
         ("oxideterm-free-type.vim", VIM_FREE_TYPE_INTEGRATION_SOURCE),
         ("oxideterm-free-type.el", EMACS_FREE_TYPE_INTEGRATION_SOURCE),
     ]
@@ -468,6 +484,11 @@ fn startup_reference(shell: RemoteShellKind) -> String {
         }
         RemoteShellKind::PowerShell => {
             r#". (Join-Path $HOME '.oxideterm/shell-integration/powershell.ps1')"#
+        }
+        RemoteShellKind::Ash => {
+            // Guard with BASH_VERSION so a shared ~/.profile sourced by bash
+            // keeps the bash hooks and only ash sources this POSIX script.
+            r#"if [ -z "${BASH_VERSION:-}" ] && [ -r "$HOME/.oxideterm/shell-integration/ash.sh" ]; then . "$HOME/.oxideterm/shell-integration/ash.sh"; fi"#
         }
     };
     format!(
@@ -606,7 +627,7 @@ fn remote_parent(path: &str) -> Option<String> {
 const REMOTE_INTEGRATION_README: &str = r#"OxideTerm Remote Shell Integration
 =====================================
 
-Version: 8
+Version: 9
 Directory protocol: OSC 7
 Command boundary protocol: OSC 133
 Private editor protocol: OSC 7719 v3
@@ -632,13 +653,13 @@ configuration to enable full-screen editor integration.
 // `. "$HOME/.oxideterm/shell-integration/bash.sh"` lines in ~/.profile never
 // abort dash/sh desktop session startup (e.g. Debian /etc/gdm3/Xsession) with
 // a parse-time syntax error on Bash array expressions.
-const BASH_INTEGRATION: &str = r#"# OxideTerm remote shell integration v8.
+const BASH_INTEGRATION: &str = r#"# OxideTerm remote shell integration v9.
 [ -n "${BASH_VERSION:-}" ] || return 0 2>/dev/null || exit 0
 if [ -r "$HOME/.oxideterm/shell-integration/bash-hooks.bash" ]; then . "$HOME/.oxideterm/shell-integration/bash-hooks.bash"; fi
 "#;
 
 const BASH_HOOKS_INTEGRATION: &str = concat!(
-    r#"# OxideTerm remote shell integration v8.
+    r#"# OxideTerm remote shell integration v9.
 # Keep cwd tracking available even if the server rejects the session marker.
 if [ -n "${LC_OXIDETERM_SESSION:-}" ] || [ "${OXIDETERM_PRIVATE_OSC:-}" = 1 ]; then
   export OXIDETERM_PRIVATE_OSC=1
@@ -694,7 +715,7 @@ fi
 );
 
 const ZSH_INTEGRATION: &str = concat!(
-    "# OxideTerm remote shell integration v8.\n",
+    "# OxideTerm remote shell integration v9.\n",
     "# Keep cwd tracking available even if the server rejects the session marker.\n",
     "if [ -n \"${LC_OXIDETERM_SESSION:-}\" ] || [ \"${OXIDETERM_PRIVATE_OSC:-}\" = 1 ]; then\n  export OXIDETERM_PRIVATE_OSC=1\n  export OXIDETERM_VIM_INTEGRATION=\"$HOME/.oxideterm/shell-integration/oxideterm-free-type.vim\"\n  export OXIDETERM_EMACS_INTEGRATION=\"$HOME/.oxideterm/shell-integration/oxideterm-free-type.el\"\nfi\n",
     "unset LC_OXIDETERM_SESSION\n",
@@ -707,7 +728,7 @@ const ZSH_INTEGRATION: &str = concat!(
 );
 
 const FISH_INTEGRATION: &str = concat!(
-    r#"# OxideTerm remote shell integration v8.
+    r#"# OxideTerm remote shell integration v9.
 # Keep cwd tracking available even if the server rejects the session marker.
 set -l __oxideterm_private_session 0
 if set -q LC_OXIDETERM_SESSION; and test -n "$LC_OXIDETERM_SESSION"
@@ -741,7 +762,7 @@ set -q OXIDETERM_PRIVATE_OSC; and test "$OXIDETERM_PRIVATE_OSC" = 1; or return 0
     include_str!("shell_integration/fish.fish")
 );
 
-const NUSHELL_INTEGRATION: &str = r#"# OxideTerm remote shell integration v8.
+const NUSHELL_INTEGRATION: &str = r#"# OxideTerm remote shell integration v9.
 # Configure native command markers without changing the user's unmarked shell.
 let __oxideterm_private_session = (($env.LC_OXIDETERM_SESSION? | default '') != '') or (($env.OXIDETERM_PRIVATE_OSC? | default '') == '1')
 if $__oxideterm_private_session {
@@ -776,7 +797,7 @@ if ($__oxideterm_integration_type | str starts-with 'record') {
 "#;
 
 const POWERSHELL_INTEGRATION: &str = concat!(
-    r#"# OxideTerm remote shell integration v8.
+    r#"# OxideTerm remote shell integration v9.
 # Keep cwd tracking available even if the server rejects the session marker.
 if ($env:LC_OXIDETERM_SESSION -or $env:OXIDETERM_PRIVATE_OSC -eq '1') {
     $env:OXIDETERM_PRIVATE_OSC = '1'
@@ -821,6 +842,11 @@ if (-not $global:__oxideterm_shell_integration_v4) {
 "#,
     "if ($env:OXIDETERM_PRIVATE_OSC -ne '1') { return }\n",
     include_str!("shell_integration/powershell.ps1")
+);
+
+const ASH_INTEGRATION: &str = concat!(
+    "# OxideTerm remote shell integration v9.\n",
+    include_str!("shell_integration/ash.sh")
 );
 
 #[cfg(test)]
@@ -874,6 +900,15 @@ mod tests {
             detect_remote_shell(Some("/usr/bin/fish")),
             Some(RemoteShellKind::Fish)
         );
+        for shell in ["/bin/ash", "/usr/bin/dash"] {
+            assert_eq!(
+                detect_remote_shell(Some(shell)),
+                Some(RemoteShellKind::Ash),
+                "{shell}"
+            );
+        }
+        // Bare `sh` does not identify a shell family, so it stays unsupported.
+        assert_eq!(detect_remote_shell(Some("/bin/sh")), None);
         assert_eq!(
             detect_remote_shell(Some("PowerShell 7.5.2")),
             Some(RemoteShellKind::PowerShell)
@@ -956,6 +991,7 @@ mod tests {
                 "fish.fish",
                 "nushell.nu",
                 "powershell.ps1",
+                "ash.sh",
                 "oxideterm-free-type.vim",
                 "oxideterm-free-type.el",
             ]
@@ -991,7 +1027,7 @@ mod tests {
             concat!(
                 "export EDITOR=vim\r\n",
                 "# >>> OxideTerm remote shell integration >>>\n",
-                "# oxideterm-shell-integration-version: 8\n",
+                "# oxideterm-shell-integration-version: 9\n",
                 "if [ -n \"${BASH_VERSION:-}\" ] && [ -r \"$HOME/.oxideterm/shell-integration/bash.sh\" ]; then . \"$HOME/.oxideterm/shell-integration/bash.sh\"; fi\n",
                 "# <<< OxideTerm remote shell integration <<<\n",
                 "printf 'user\\r\\n'\r\n",
@@ -1005,9 +1041,10 @@ mod tests {
             integration_versions(original)
                 .all(|version| version < REMOTE_SHELL_INTEGRATION_VERSION)
         );
-        assert!(has_newer_integration_version(
-            "# OxideTerm remote shell integration v9.\r\n"
-        ));
+        assert!(has_newer_integration_version(&format!(
+            "# OxideTerm remote shell integration v{}.\r\n",
+            REMOTE_SHELL_INTEGRATION_VERSION + 1
+        )));
     }
 
     #[test]
@@ -1037,6 +1074,11 @@ mod tests {
         assert_eq!(
             startup_file_path(RemoteShellKind::Fish, &env, "/home/alice"),
             "/home/alice/.config-custom/fish/config.fish"
+        );
+        // sshd starts a login shell, so ash and dash own ~/.profile rather than ENV.
+        assert_eq!(
+            startup_file_path(RemoteShellKind::Ash, &env, "/home/alice"),
+            "/home/alice/.profile"
         );
     }
 
@@ -1253,6 +1295,82 @@ prompt
             String::from_utf8_lossy(&marked.stdout),
             "1|/home/alice/.oxideterm/shell-integration/oxideterm-free-type.vim|"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ash_source_reports_each_directory_as_strict_osc7() {
+        use std::{io::Write, process::Command};
+
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(REMOTE_SHELL_INTEGRATION_RELATIVE_DIR);
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, script) in integration_files() {
+            std::fs::write(directory.join(name), script.as_bytes()).unwrap();
+        }
+        std::fs::write(
+            home.path().join(".profile"),
+            startup_reference(RemoteShellKind::Ash),
+        )
+        .unwrap();
+        let nested = home.path().join("a b/中文/x%y");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        for shell in ["dash", "ash"] {
+            let child = match Command::new(shell)
+                .args(["-l", "-i"])
+                .current_dir(home.path())
+                .env("HOME", home.path())
+                .env("HOSTNAME", "router host!")
+                .env("LC_ALL", "C")
+                .env("PS1", "ignored> ")
+                .env_remove("BASH_VERSION")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("failed to run {shell}: {error}"),
+            };
+            let mut child = child;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"cd \"$HOME/a b/\xe4\xb8\xad\xe6\x96\x87/x%y\"\ncd /\nexit\n")
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let root = home.path().to_string_lossy();
+            let expected_segments = [
+                format!("\x1b]7;file://localhost{root}\x07"),
+                format!("\x1b]7;file://localhost{root}/a%20b/%E4%B8%AD%E6%96%87/x%25y\x07"),
+                "\x1b]7;file://localhost/\x07".to_string(),
+            ];
+            // Prompt bytes move between stdout and stderr depending on where the
+            // shell decides its prompt stream is attached, so inspect the reports
+            // themselves rather than the surrounding prompt rendering.
+            let combined = [
+                String::from_utf8_lossy(&output.stdout).to_string(),
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ]
+            .concat();
+            let reports = combined
+                .match_indices("\x1b]7;")
+                .filter_map(|(start, _)| {
+                    let rest = &combined[start..];
+                    rest.find('\x07').map(|end| &rest[..=end])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reports, expected_segments, "{shell}");
+            assert!(!combined.contains("]7719;"), "{shell}");
+        }
     }
 
     #[cfg(unix)]

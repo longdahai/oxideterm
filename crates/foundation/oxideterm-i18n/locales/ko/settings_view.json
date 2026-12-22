@@ -1377,7 +1377,7 @@
         "confirm_description": "OxideTerm이 {{host}}에 읽을 수 있는 통합 파일을 설치하고 해당 Shell 시작 파일에 표시된 참조를 추가합니다. 계속하시겠습니까?",
         "confirm_description_terminal": "{{host}}에 디렉터리 추적이 구성되지 않았습니다. 읽을 수 있는 Shell 통합을 지금 설치할까요? 새로 여는 SSH 터미널에서 활성화되며 현재 터미널은 변경되지 않습니다.",
         "dont_ask_again": "다시 묻지 않기",
-        "disclosure": "Bash, Zsh, Fish, Nushell 및 PowerShell용 읽을 수 있는 통합 파일을 설치하고 해당 시작 파일에 표시된 참조를 추가합니다. 작업 디렉터리, 호스트, 명령의 시작과 끝, 종료 상태를 보고합니다. 비공개 편집기 메시지에는 SSH 채널 표식이 필요하며 공유 멀티플렉서에서는 차단됩니다. 터미널 출력은 숨기거나 지우지 않습니다.",
+        "disclosure": "Bash, Zsh, Fish, Nushell, PowerShell 및 Ash/BusyBox(디렉터리 보고만)용 읽을 수 있는 통합 파일을 설치하고 해당 시작 파일에 표시된 참조를 추가합니다. 작업 디렉터리, 호스트, 명령의 시작과 끝, 종료 상태를 보고합니다. 비공개 편집기 메시지에는 SSH 채널 표식이 필요하며 공유 멀티플렉서에서는 차단됩니다. 터미널 출력은 숨기거나 지우지 않습니다.",
         "active_host": "활성 호스트",
         "status": "상태",
         "detected_shell": "감지된 Shell",

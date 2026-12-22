@@ -1377,7 +1377,7 @@
         "confirm_description": "OxideTerm instalará archivos de integración legibles en {{host}} y añadirá referencias marcadas a los archivos de inicio de shell correspondientes. ¿Continuar?",
         "confirm_description_terminal": "El seguimiento de directorios no está configurado en {{host}}. ¿Instalar ahora la integración de shell legible? Se activará en los nuevos terminales SSH; este terminal no se modificará.",
         "dont_ask_again": "No volver a preguntar",
-        "disclosure": "Instala archivos de integración legibles para Bash, Zsh, Fish, Nushell y PowerShell, con referencias marcadas en sus archivos de inicio. Informa del directorio de trabajo, host, límites de comandos y estado de salida. Los mensajes privados del editor requieren el marcador del canal SSH y se bloquean en multiplexores compartidos. La salida del terminal nunca se oculta ni se borra.",
+        "disclosure": "Instala archivos de integración legibles para Bash, Zsh, Fish, Nushell, PowerShell y Ash/BusyBox (solo informe de directorio), con referencias marcadas en sus archivos de inicio. Informa del directorio de trabajo, host, límites de comandos y estado de salida. Los mensajes privados del editor requieren el marcador del canal SSH y se bloquean en multiplexores compartidos. La salida del terminal nunca se oculta ni se borra.",
         "active_host": "Host activo",
         "status": "Estado",
         "detected_shell": "Shell detectada",
