@@ -93,11 +93,15 @@ jobs:
             --version $version `
             --dist dist
 
+      - name: Remove portable package
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter '*portable*.zip' | Remove-Item -Force
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: OxideTerm-windows-x64
           path: |
-            dist/*.zip
-            dist/*.exe
+            dist/*-setup.exe
           if-no-files-found: error
