@@ -205,8 +205,25 @@ impl WorkspaceApp {
         let SftpRemoteId::Node(node) = self.sftp_view().read(cx).current_remote_id.clone()? else {
             return None;
         };
-        self.terminal_cwd_snapshot_for_pane(CurrentDirectoryScope::ssh_node(node.0), pane_id, cx)
-            .map(|snapshot| snapshot.path().to_string())
+        self.terminal_cwd_snapshot_for_pane(
+            CurrentDirectoryScope::ssh_node(node.0.clone()),
+            pane_id,
+            cx,
+        )
+        .map(|snapshot| snapshot.path().to_string())
+        .or_else(|| {
+            // Without shell integration the login shell has not reported a
+            // cwd yet. Reuse the directory the terminal was started in, then
+            // the SFTP login home, so locating the terminal works before any
+            // `cd`; neither value is trusted enough to auto-follow.
+            self.ssh_node_default_project_directory(&node).or_else(|| {
+                self.sftp_view()
+                    .read(cx)
+                    .remote_home_by_remote
+                    .get(&SftpRemoteId::Node(node))
+                    .cloned()
+            })
+        })
     }
 
     /// Send the visible SFTP directory to the matching SSH terminal as a visible `cd`.

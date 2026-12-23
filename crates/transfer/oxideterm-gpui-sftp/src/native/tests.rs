@@ -573,6 +573,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn follow_only_accepts_trusted_terminal_directories_for_the_bound_server() {
+        use oxideterm_environment::{CurrentDirectorySnapshot, CurrentDirectorySource};
+        let node = NodeId::new("server-a");
+        let mut sidebar = SftpWorkspaceEntity::default();
+        sidebar.activate_view(SftpSurfaceId::Sidebar, SftpRemoteId::Node(node.clone()));
+        let pane = PaneId(1);
+        let follow = |sidebar: &SftpWorkspaceEntity,
+                      source: CurrentDirectorySource,
+                      trigger: Option<PaneId>| {
+            sidebar.follow_directory(
+                true,
+                &node,
+                Some(&node),
+                trigger,
+                || Some(pane),
+                |scope, pane_id| {
+                    assert_eq!(scope, CurrentDirectoryScope::ssh_node("server-a"));
+                    assert_eq!(pane_id, pane);
+                    CurrentDirectorySnapshot::new(scope, "/srv/app", source)
+                },
+            )
+        };
+        assert_eq!(
+            follow(&sidebar, CurrentDirectorySource::ShellIntegration, None),
+            Some("/srv/app".to_string())
+        );
+        assert_eq!(
+            follow(&sidebar, CurrentDirectorySource::UserAction, Some(pane)),
+            Some("/srv/app".to_string())
+        );
+        // A login default, viewport text, or host process cwd is a guess that
+        // must not move the browser when a shell reports nothing.
+        for source in [
+            CurrentDirectorySource::SessionDefault,
+            CurrentDirectorySource::VisibleText,
+            CurrentDirectorySource::ProcessFallback,
+        ] {
+            assert_eq!(follow(&sidebar, source, None), None, "{source:?}");
+        }
+        assert_eq!(
+            follow(
+                &sidebar,
+                CurrentDirectorySource::UserAction,
+                Some(PaneId(2))
+            ),
+            None
+        );
+        assert_eq!(
+            sidebar.follow_directory(
+                true,
+                &node,
+                Some(&NodeId::new("server-b")),
+                None,
+                || Some(pane),
+                |_, _| unreachable!("a browser bound to another server must not resolve a pane"),
+            ),
+            None
+        );
+    }
+
     struct TestKeys;
 
     impl oxideterm_audit::AuditKeyProvider for TestKeys {

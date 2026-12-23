@@ -610,7 +610,13 @@ impl SftpWorkspaceEntity {
             return None;
         }
         let snapshot = snapshot(CurrentDirectoryScope::ssh_node(node.0.clone()), pane)?;
-        if snapshot.source() != CurrentDirectorySource::ShellIntegration {
+        // A validated simple `cd` is user-owned evidence too, so shells without
+        // integration can still drive the sidebar. Session defaults and viewport
+        // text are guesses and must never move the browser on their own.
+        if !matches!(
+            snapshot.source(),
+            CurrentDirectorySource::ShellIntegration | CurrentDirectorySource::UserAction
+        ) {
             return None;
         }
         self.auto_follow_path(enabled, node, snapshot.path())
