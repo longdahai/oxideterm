@@ -47,13 +47,27 @@ fn snapshot_keeps_wrap_on_a_wide_spacer_before_the_default_tail() {
     assert!(wrapped_row.cells[3].style_origin.leading_wide_spacer());
     assert!(!wrapped_row.cells[2].style_origin.leading_wide_spacer());
 
+    let graphics = TerminalGraphicsState::default();
+    let palette = TerminalPalette::default();
+    let before = snapshot_from_term(&wrap_term, wrap_size, &graphics, &palette);
+    // Establish the previous cursor on the second row; the first row cannot
+    // rely on cursor damage to invalidate its old leading spacer.
+    let before =
+        incremental_snapshot_from_term(&mut wrap_term, wrap_size, &graphics, &palette, &before);
+    parser.advance(&mut wrap_term, b"\rxy");
+    let after =
+        incremental_snapshot_from_term(&mut wrap_term, wrap_size, &graphics, &palette, &before);
+    assert!(!after.lines[0].cells[3].style_origin.leading_wide_spacer());
+    assert_snapshot_content_eq(
+        &after,
+        &snapshot_from_term(&wrap_term, wrap_size, &graphics, &palette),
+    );
+
     // Expanding `❤` over a selected `B` turns column 1 into a wide spacer and must clear selection.
     let mut grapheme_config = Config::default();
     grapheme_config.unicode_width_policy = crate::UnicodeWidthPolicy::Grapheme;
     let mut grapheme_term = Term::new(grapheme_config, &wrap_size, VoidListener);
     parser.advance(&mut grapheme_term, "❤B\x1b[1;2H".as_bytes());
-    let graphics = TerminalGraphicsState::default();
-    let palette = TerminalPalette::default();
     let before = snapshot_from_term(&grapheme_term, wrap_size, &graphics, &palette);
     crate::selection::set_term_selection(
         &mut grapheme_term,
@@ -324,9 +338,8 @@ fn snapshot_style_runs_preserve_contrast_attributes_and_link_boundaries() {
         Some("https://changed.example")
     );
     assert_eq!(linked[0].hyperlink(), Some("https://one.example"));
-    let mut expected = linked[1].clone();
-    expected.cursor = true;
-    assert_eq!(next.lines[1].cells[1], expected);
+    assert!(next.cursor_at(1, 1));
+    assert_eq!(next.lines[1].cells[1], linked[1]);
 
     parser.advance(
         &mut term,
@@ -402,6 +415,20 @@ fn incremental_snapshot_reuses_undamaged_rows() {
     assert!(!Arc::ptr_eq(&previous.lines[0].cells, &next.lines[0].cells));
     assert!(Arc::ptr_eq(&previous.lines[2].cells, &next.lines[2].cells));
     assert_snapshot_content_eq(&next, &full);
+
+    let palette = TerminalPalette::default();
+    parser.advance(&mut term, b"\x1b[K\x1b[J");
+    let erased = incremental_snapshot_from_term(&mut term, size, &graphics, &palette, &next);
+    for (old, new) in next.lines.iter().zip(&erased.lines) {
+        assert!(Arc::ptr_eq(&old.cells, &new.cells));
+    }
+    let mut changed = palette;
+    changed.background.r ^= 0xff;
+    let recolored = incremental_snapshot_from_term(&mut term, size, &graphics, &changed, &erased);
+    assert_snapshot_content_eq(
+        &recolored,
+        &snapshot_from_term(&term, size, &graphics, &changed),
+    );
 }
 
 #[test]
@@ -447,7 +474,8 @@ fn incremental_snapshot_reuses_unchanged_rows_after_output_scroll() {
         &initial,
     );
 
-    parser.advance(&mut term, b"-completed\r\nnext");
+    // Cursor travel covers the unchanged middle row before the scroll.
+    parser.advance(&mut term, b"\x1b[A\x1b[B-completed\r\nnext");
     let next = incremental_snapshot_from_term(
         &mut term,
         size,
@@ -580,12 +608,16 @@ fn incremental_snapshot_clears_the_previous_cursor_cell() {
         &previous,
     );
 
-    assert!(!next.lines[0].cells[0].cursor);
-    assert!(next.lines[1].cells[0].cursor);
-    assert!(!next.lines[2].cells[0].cursor);
+    assert!(!next.cursor_at(0, 0));
+    assert!(next.cursor_at(1, 0));
+    assert!(!next.cursor_at(2, 0));
     // Publishing the cursor move must neither alter the old frame nor leave a stale cache key.
-    assert!(previous.lines[0].cells[0].cursor);
-    assert!(!previous.lines[1].cells[0].cursor);
+    assert!(previous.cursor_at(0, 0));
+    assert!(!previous.cursor_at(1, 0));
+    // Moving the active input range changes semantics, not any painted cells.
+    for (old, new) in previous.lines.iter().zip(&next.lines) {
+        assert!(std::sync::Arc::ptr_eq(&old.cells, &new.cells));
+    }
     assert_ne!(next.lines[0].signature, previous.lines[0].signature);
     assert_ne!(next.lines[1].signature, previous.lines[1].signature);
     assert_snapshot_content_eq(

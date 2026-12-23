@@ -447,10 +447,43 @@ impl ConnectionSshTools {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginActions {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub steps: Vec<LoginStep>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginStep {
+    pub expect: String,
+    pub regex: bool,
+    pub text: String,
+    pub credential_id: Option<String>,
+    pub enter: bool,
+}
+
+impl std::fmt::Debug for LoginActions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginActions")
+            .field("enabled", &self.enabled)
+            .field("steps", &self.steps.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConnectionOptions {
+    /// Local only: an imported or synchronized profile cannot authorize terminal input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_actions: Option<LoginActions>,
     #[serde(default, skip_serializing_if = "ConnectionSshTools::is_default")]
     pub ssh_tools: ConnectionSshTools,
+    #[serde(
+        default,
+        skip_serializing_if = "oxideterm_settings::HostToolOverrides::is_empty"
+    )]
+    pub host_tool_overrides: oxideterm_settings::HostToolOverrides,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     /// Overrides the SSH TCP and protocol-handshake timeout for this host.

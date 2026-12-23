@@ -146,7 +146,8 @@
       "clear_screen": "화면 지우기",
       "copy_edit_submenu": "복사 및 편집",
       "commands_submenu": "명령 블록",
-      "session_view_submenu": "세션 및 보기"
+      "session_view_submenu": "세션 및 보기",
+      "encoding_submenu": "인코딩"
     },
     "modem": {
       "timeout": "상대 측의 응답 시간이 초과되었습니다. 상대 측 전송 프로그램을 실행한 뒤 다시 시도하세요.",
@@ -235,7 +236,10 @@
       "stop": "세션 로그 중지",
       "open_file": "현재 로그 열기",
       "open_directory": "로그 폴더 열기",
-      "open_failed": "세션 로그를 열 수 없습니다"
+      "open_failed": "세션 로그를 열 수 없습니다",
+      "save_output_to_file": "세션 출력을 파일로 저장...",
+      "output_saved": "터미널 출력이 저장되었습니다",
+      "output_save_failed": "터미널 출력을 저장하지 못했습니다"
     },
     "highlight_override": {
       "title": "강조 표시",
@@ -746,6 +750,9 @@
       "timestamps": "줄 타임스탬프",
       "long_line": "긴 줄 보기",
       "back": "뒤로"
+    },
+    "encoding_hint": {
+      "detected": "UTF-8이 아닌 출력이 감지되었습니다"
     }
   },
   "search": {

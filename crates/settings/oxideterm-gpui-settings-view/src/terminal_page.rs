@@ -65,7 +65,7 @@ pub enum TerminalSettingsSection {
 }
 
 impl SettingsControls<'_> {
-    fn web_unavailable_terminal_row(&self, title: &str, cx: &App) -> AnyElement {
+    pub(crate) fn web_unavailable_terminal_row(&self, title: &str, cx: &App) -> AnyElement {
         self.setting_row(
             title,
             "settings_view.web_limits.terminal",
@@ -712,6 +712,17 @@ impl SettingsControls<'_> {
                             settings.terminal.session_log.max_file_size_mib,
                             cx,
                         ),
+                        self.select_setting_row(
+                            "settings_view.terminal.session_log_size_limit_policy",
+                            "settings_view.terminal.session_log_size_limit_policy_hint",
+                            SettingsSelect::TerminalSessionLogSizeLimitPolicy,
+                            terminal_session_log_size_limit_policy_label(
+                                settings.terminal.session_log.size_limit_policy,
+                                &self.i18n,
+                            ),
+                            self.tokens.metrics.settings_select_width,
+                            cx,
+                        ),
                     ]),
                 )
             }
@@ -734,6 +745,29 @@ impl SettingsControls<'_> {
                     set_paste_protection,
                     cx,
                 ));
+                if cfg!(target_os = "windows") {
+                    let enabled =
+                        crate::keybindings::windows_ctrl_v_paste(&settings.keybindings.overrides);
+                    let dispatch = self.dispatch.clone();
+                    let label = "settings_view.terminal.windows_ctrl_v_paste";
+                    rows.push(
+                        self.setting_row(
+                            label,
+                            "settings_view.terminal.windows_ctrl_v_paste_hint",
+                            oxideterm_gpui_ui::switch::switch(self.tokens, label, "", enabled)
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    dispatch(
+                                        SettingsWindowRequest::SetWindowsCtrlVPaste(!enabled),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .into_any_element(),
+                            cx,
+                        ),
+                    );
+                }
                 rows.push(self.bool_row(
                     "settings_view.terminal.osc52_clipboard",
                     "settings_view.terminal.osc52_clipboard_hint",
@@ -879,20 +913,6 @@ impl SettingsControls<'_> {
                             "settings_view.terminal.free_type_mode_hint",
                             settings.terminal.free_type_mode,
                             set_free_type_mode,
-                            cx,
-                        )
-                    },
-                    if cfg!(target_family = "wasm") {
-                        self.web_unavailable_terminal_row(
-                            "settings_view.terminal.autosuggest_enabled",
-                            cx,
-                        )
-                    } else {
-                        self.bool_row(
-                            "settings_view.terminal.autosuggest_enabled",
-                            "settings_view.terminal.autosuggest_enabled_hint",
-                            settings.terminal.autosuggest.enabled,
-                            set_terminal_autosuggest_enabled,
                             cx,
                         )
                     },

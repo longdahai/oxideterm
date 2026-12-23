@@ -380,6 +380,7 @@ impl WorkspaceApp {
         ) {
             oxideterm_settings::SftpPresentationPreference::Ask => {
                 self.sftp_presentation_request = Some(SftpPresentationRequest {
+                    sidebar_generation: self.rails.left.overlay_generation(),
                     node_id,
                     remote_path,
                 });
@@ -388,6 +389,7 @@ impl WorkspaceApp {
             }
             oxideterm_settings::SftpPresentationPreference::Tab => {
                 self.open_sftp_tab_surface(node_id, remote_path, cx);
+                self.dismiss_sidebar_overlay(cx);
             }
             oxideterm_settings::SftpPresentationPreference::Sidebar => {
                 self.open_sftp_sidebar_surface(node_id, remote_path, cx);
@@ -395,7 +397,7 @@ impl WorkspaceApp {
         }
     }
 
-    fn sftp_presentation_for_node(
+    pub(in crate::workspace) fn sftp_presentation_for_node(
         &self,
         node_id: &NodeId,
         preferred: oxideterm_settings::SftpPresentationPreference,
@@ -571,9 +573,18 @@ impl WorkspaceApp {
             oxideterm_settings::SftpPresentationPreference::Ask => {}
             oxideterm_settings::SftpPresentationPreference::Tab => {
                 self.open_sftp_tab_surface(request.node_id, request.remote_path, cx);
+                if request.sidebar_generation.is_some()
+                    && self.rails.left.overlay_generation() == request.sidebar_generation
+                {
+                    self.dismiss_sidebar_overlay(cx);
+                }
             }
             oxideterm_settings::SftpPresentationPreference::Sidebar => {
-                self.open_sftp_sidebar_surface(request.node_id, request.remote_path, cx);
+                if request.sidebar_generation.is_none()
+                    || self.rails.left.overlay_generation() == request.sidebar_generation
+                {
+                    self.open_sftp_sidebar_surface(request.node_id, request.remote_path, cx);
+                }
             }
         }
     }
@@ -587,6 +598,9 @@ impl WorkspaceApp {
         if !self.node_allows_sftp(&node_id) {
             return;
         }
+        self.workspace_runtime.update(cx, |runtime, _| {
+            runtime.retain_node_attempt_for_workspace(&node_id)
+        });
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
         // An explicit request for another server stays visible until the user enables following.
         self.embedded_sftp_pinned = self.active_ssh_terminal_node_id(cx).as_ref() != Some(&node_id);
@@ -608,6 +622,7 @@ impl WorkspaceApp {
         if self.sidebar_hosts_embedded_sftp() {
             if self.rails.left.collapsed() {
                 self.set_sidebar_collapsed_with_motion(false, cx);
+                self.persist_sidebar_settings(cx);
             }
             self.activate_embedded_sftp_sidebar_if_visible(cx);
         } else {
@@ -676,7 +691,6 @@ impl WorkspaceApp {
     pub(in crate::workspace) fn embedded_sftp_sidebar_is_visible(&self, cx: &App) -> bool {
         let sftp = self.sftp_view.read(cx);
         !self.rails.left.collapsed()
-            && !self.settings_store.settings().sidebar_ui.zen_mode
             && self.sidebar_hosts_embedded_sftp()
             && self.embedded_sftp_node_id.is_some()
             && sftp.current_surface_id == Some(SftpSurfaceId::Sidebar)
@@ -746,6 +760,9 @@ impl WorkspaceApp {
         if !self.node_allows_sftp(node_id) {
             return;
         }
+        self.workspace_runtime.update(cx, |runtime, _| {
+            runtime.retain_node_attempt_for_workspace(node_id)
+        });
         self.bind_sftp_surface_lease(SftpSurfaceId::Tab(tab_id), node_id);
         self.ensure_sftp_page(tab_id, cx);
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Tab(tab_id));

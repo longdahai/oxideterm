@@ -15,12 +15,17 @@ impl WorkspaceApp {
             .filter(|rule| self.ssh_tunnel_policy_disabled(rule))
             .map(|rule| rule.id.clone())
             .collect();
-        let catalog = CatalogEnvironment::from_store(
+        let mut catalog = CatalogEnvironment::from_store(
             self.connections.session_manager.read(cx),
             &self.connection_store,
             saved_tunnels,
             include_items,
         );
+        for item in &mut catalog.items {
+            if let SessionManagerDisplayItem::Connection(row) = item {
+                self.connections.session_icons.apply_catalog_icon(row);
+            }
+        }
         let tunnel_status = catalog
             .items
             .iter()
@@ -32,13 +37,8 @@ impl WorkspaceApp {
             })
             .collect();
         let settings = self.settings_store.settings();
-        let mut horizontal_chrome_width = self.context_sidebar_occupied_width();
-        if !settings.sidebar_ui.zen_mode {
-            horizontal_chrome_width += self.tokens.metrics.activity_bar_width;
-            if !self.rails.left.collapsed() {
-                horizontal_chrome_width += self.sidebar_panel_width();
-            }
-        }
+        let horizontal_chrome_width = self.rails.left.occupied_width(&self.tokens)
+            + self.rails.right.occupied_width(&self.tokens);
         CatalogEnvironment {
             tunnel_status,
             disabled_tunnels,
@@ -46,7 +46,8 @@ impl WorkspaceApp {
             chrome_divider: self.workspace_chrome_divider(),
             has_background: self.background_surface_active("session_manager"),
             ui_font: settings_ui_font_family(&settings.appearance.ui_font_family),
-            sidebar_background: self.workspace_sidebar_background(self.tokens.ui.shell_bg()),
+            sidebar_background: self
+                .rail_surface_background(RailSide::Left, self.tokens.ui.shell_bg()),
             sidebar_sort_anchor: self
                 .select_anchors
                 .get(&SelectAnchorId::SessionManagerSidebarSort)

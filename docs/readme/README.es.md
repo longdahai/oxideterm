@@ -85,11 +85,11 @@ Un terminal SSH, un terminal local, notas Markdown y SFTP en una sola pestaña. 
 
 ![Espacio de trabajo de cuatro paneles con SSH, un terminal local, notas y SFTP](../../docs/screenshots/mixed-workspace.png)
 
-### Gestor de sesiones
+### Gestor de conexiones
 
 Organiza las conexiones guardadas en grupos e impórtalas desde la configuración SSH u otros clientes.
 
-![Gestor de sesiones con conexiones de ejemplo agrupadas](../../docs/screenshots/session-manager.png)
+![Gestor de conexiones con conexiones de ejemplo agrupadas](../../docs/screenshots/session-manager.png)
 
 ### Terminal
 
@@ -148,7 +148,7 @@ Las funciones marcadas como *(plugin)* se instalan desde el mercado de plugins d
 
 ### Espacio de trabajo
 
-- Gestor de sesiones: buscar, ordenar, agrupar, importar y exportar conexiones guardadas, con grupos anidados, etiquetas, colores, iconos y notas
+- Gestor de conexiones: buscar, ordenar, agrupar, importar y exportar conexiones guardadas, con grupos anidados, etiquetas, colores, iconos y notas
 - Importación de `~/.ssh/config`, incluidos bloques `Match`, cadenas `ProxyJump` y `RemoteCommand`; los equipos importados se mantienen actualizados
 - Importación de SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell y XTerminal (SSH), con vista previa antes de guardar
 - Filtros de pestañas: todas, páginas globales, terminales locales o un servidor; las sesiones ocultas siguen ejecutándose
@@ -177,7 +177,8 @@ Las funciones marcadas como *(plugin)* se instalan desde el mercado de plugins d
 - Control nativo `tmux -CC` con distribución de paneles y separadores arrastrables
 - Grupos de entrada sincronizada y envío de texto o hexadecimal con ritmo, intervalos y repeticiones
 - Comandos rápidos con grupos, fijación, parámetros de texto, elección o secretos y reglas de visibilidad por equipo
-- Registros de sesión con plantillas de nombres, límites de tamaño y retención, y ANSI opcional; grabaciones `.cast` con reproductor
+- [Registros de sesión](../user-guide/en/desktop.md#session-logs) que se actualizan durante la conexión, con plantillas de nombres de archivo, límites de tamaño y conservación y códigos ANSI opcionales
+- Grabaciones `.cast` con reproductor integrado
 - Copiar, cortar y pegar sobre selecciones de Vim, Neovim o Emacs, localmente y en sesiones SSH compatibles
 - Secuencias de Backspace y Delete y codificación de texto por conexión
 
@@ -379,7 +380,7 @@ Define `OXIDETERM_RENDER_PROFILE=compatibility` en el entorno y reinicia OxideTe
 
 ### Primeros pasos
 
-1. Abre el **gestor de sesiones** y añade un servidor, o importa equipos desde `~/.ssh/config`.
+1. Abre el **gestor de conexiones** y añade un servidor, o importa equipos desde `~/.ssh/config`.
 2. Conéctate para abrir un terminal.
 3. Desde el mismo servidor, abre SFTP, reenvíos o el IDE.
 4. Para usar OxideSens, añade un proveedor IA en **Ajustes**.

@@ -85,11 +85,11 @@ Mở lại một kết nối đã lưu, mở terminal cục bộ hoặc nhập k
 
 ![Không gian làm việc bốn ngăn kết hợp SSH, terminal cục bộ, ghi chú và SFTP](../../docs/screenshots/mixed-workspace.png)
 
-### Quản lý phiên
+### Trình quản lý kết nối
 
 Sắp xếp các kết nối đã lưu theo nhóm và nhập từ cấu hình SSH hoặc các ứng dụng khách khác.
 
-![Trình quản lý phiên với các kết nối minh họa được chia nhóm](../../docs/screenshots/session-manager.png)
+![Các nhóm máy chủ mẫu trong Trình quản lý kết nối](../../docs/screenshots/session-manager.png)
 
 ### Terminal
 
@@ -148,7 +148,7 @@ Các mục đánh dấu *(plugin)* được cài từ chợ plugin trong ứng d
 
 ### Không gian làm việc
 
-- Quản lý phiên: tìm, sắp xếp, nhóm, nhập/xuất kết nối đã lưu, nhóm lồng nhau, thẻ, màu, biểu tượng và ghi chú
+- Trình quản lý kết nối: tìm, sắp xếp, nhóm, nhập/xuất kết nối đã lưu, nhóm lồng nhau, thẻ, màu, biểu tượng và ghi chú
 - Nhập `~/.ssh/config` gồm khối `Match`, chuỗi `ProxyJump` và `RemoteCommand`; cập nhật các máy đã nhập theo cấu hình
 - Nhập từ SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell và XTerminal (SSH), có thể xem trước khi lưu
 - Lọc thẻ: tất cả, trang toàn cục, terminal cục bộ hoặc một máy chủ; phiên ẩn vẫn chạy
@@ -177,7 +177,8 @@ Các mục đánh dấu *(plugin)* được cài từ chợ plugin trong ứng d
 - Điều khiển `tmux -CC` gốc với bố cục ngăn và đường phân cách kéo được
 - Nhóm đồng bộ đầu vào và bộ gửi lệnh văn bản/hex với tốc độ, khoảng nghỉ và lặp
 - Lệnh nhanh với nhóm, ghim, tham số văn bản/lựa chọn/bí mật và quy tắc hiển thị theo máy
-- Nhật ký phiên với mẫu tên, giới hạn kích thước và thời gian lưu, ANSI tùy chọn; ghi `.cast` và trình phát tích hợp
+- [Nhật ký phiên](../user-guide/en/desktop.md#session-logs) được cập nhật trong khi kết nối, hỗ trợ mẫu tên tệp, giới hạn kích thước, thời gian lưu và tùy chọn giữ lại mã ANSI
+- Ghi phiên ở định dạng `.cast` và phát lại bằng trình phát tích hợp
 - Sao chép, cắt, dán vào vùng chọn Vim, Neovim, Emacs, cục bộ và trong phiên SSH được hỗ trợ
 - Chuỗi Backspace/Delete và bảng mã theo kết nối
 
@@ -379,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### Bước đầu
 
-1. Mở **quản lý phiên**, thêm máy chủ hoặc nhập từ `~/.ssh/config`.
+1. Mở **Trình quản lý kết nối**, thêm máy chủ hoặc nhập từ `~/.ssh/config`.
 2. Kết nối để mở terminal.
 3. Từ cùng máy chủ, mở SFTP, chuyển tiếp cổng hoặc IDE.
 4. Để dùng OxideSens, thêm nhà cung cấp AI trong **Cài đặt**.

@@ -257,9 +257,13 @@ impl TerminalUiPreferences {
                 clear_screen: i18n.t("terminal.command_selection.clear_screen"),
                 clear_screen_shortcut,
                 long_line_view: i18n.t("terminal.long_line_view.menu"),
+                save_output_to_file: i18n.t("terminal.session_log.save_output_to_file"),
                 copy_edit_submenu: i18n.t("terminal.command_selection.copy_edit_submenu"),
                 commands_submenu: i18n.t("terminal.command_selection.commands_submenu"),
                 session_view_submenu: i18n.t("terminal.command_selection.session_view_submenu"),
+                encoding_submenu: i18n.t("terminal.command_selection.encoding_submenu"),
+                encoding_hint_detected: i18n.t("terminal.encoding_hint.detected"),
+                encoding_hint_dismiss: i18n.t("window_controls.close"),
             },
             modem_labels: TerminalModemLabels {
                 binary_transfer: i18n.t("terminal.modem.binary_transfer"),
@@ -312,6 +316,7 @@ impl TerminalUiPreferences {
                 line_ending_crlf: i18n.t("terminal.serial_control.line_ending_crlf"),
                 line_ending_cr: i18n.t("terminal.serial_control.line_ending_cr"),
                 line_ending_none: i18n.t("terminal.serial_control.line_ending_none"),
+                encoding: i18n.t("terminal.command_selection.encoding_submenu"),
             },
             tmux_labels: TerminalTmuxLabels {
                 tmux: i18n.t("terminal.tmux.tmux"),
@@ -352,6 +357,7 @@ impl TerminalUiPreferences {
                     .ok()
                     .filter(|size_mib| *size_mib > 0)
                     .map(|size_mib| size_mib.saturating_mul(1024 * 1024)),
+                size_limit_policy: session_log_settings.size_limit_policy,
                 file_name_template: session_log_settings.file_name_template.clone(),
                 content_template: session_log_settings.content_template.clone(),
                 file_mode: session_log_settings.file_mode,

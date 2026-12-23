@@ -21,8 +21,9 @@ const WINDOW_ACTION_CONTEXT: &str = "!KeybindingRecording";
 #[cfg(test)]
 use oxideterm_gpui_settings_view::keybindings::conflicts_in_definitions;
 pub(crate) use oxideterm_gpui_settings_view::keybindings::{
-    ActionDefinition, ActionScope, KeyCombo, KeybindingSide, TerminalBehavior,
-    combo_from_keystroke, effective_combo, effective_combos, format_combo,
+    ActionDefinition, ActionScope, KeyCombo, KeybindingSide, TerminalBehavior, TerminalCtrlKeys,
+    WINDOWS_PASTE, combo_from_keystroke, effective_combo, effective_combos, format_combo,
+    reset_override,
 };
 use oxideterm_gpui_settings_view::keybindings::{normalize_combo, override_binding};
 
@@ -56,6 +57,10 @@ pub(crate) static ACTION_DEFINITIONS: LazyLock<Vec<ActionDefinition>> = LazyLock
         actions.push(def(id, ActionScope::Global, combo.clone(), combo));
     }
 
+    // Windows clipboard history sends the same chord as a physical Ctrl+V.
+    if cfg!(target_os = "windows") {
+        actions.push(shortcuts::bindings::windows_paste_action());
+    }
     actions
 });
 
@@ -71,13 +76,7 @@ pub(crate) fn set_unbound_override(
     if action_definition(action_id).is_none() && !is_plugin_action_id(action_id) {
         return;
     }
-    let mut entry = overrides
-        .get(action_id)
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    // JSON null is an explicit tombstone that suppresses the built-in default.
-    entry.insert(side.json_key().to_string(), Value::Null);
-    overrides.insert(action_id.to_string(), Value::Object(entry));
+    shortcuts::bindings::unbind_override(overrides, action_id, side);
 }
 
 #[cfg(test)]
@@ -116,23 +115,6 @@ pub(crate) fn set_definition_override(
     }
 }
 
-pub(crate) fn reset_override(
-    overrides: &mut Map<String, Value>,
-    action_id: &str,
-    side: KeybindingSide,
-) {
-    let mut remove_action = false;
-    if let Some(value) = overrides.get_mut(action_id)
-        && let Some(object) = value.as_object_mut()
-    {
-        object.remove(side.json_key());
-        remove_action = object.is_empty();
-    }
-    if remove_action {
-        overrides.remove(action_id);
-    }
-}
-
 pub(crate) fn sanitize_imported_overrides(value: Value) -> Result<Map<String, Value>, String> {
     let Value::Object(input) = value else {
         return Err("root must be an object".to_string());
@@ -140,7 +122,10 @@ pub(crate) fn sanitize_imported_overrides(value: Value) -> Result<Map<String, Va
 
     let mut sanitized = Map::new();
     for (action_id, value) in input {
-        if action_definition(&action_id).is_none() && !is_plugin_action_id(&action_id) {
+        if action_id != WINDOWS_PASTE
+            && action_definition(&action_id).is_none()
+            && !is_plugin_action_id(&action_id)
+        {
             return Err(format!("unknown action id: {action_id}"));
         }
         let Value::Object(object) = value else {
@@ -450,6 +435,12 @@ fn push_action_binding(bindings: &mut Vec<KeyBinding>, action_id: &str, combo: &
         "palette.broadcast" => push_binding!(PaletteBroadcast),
         "app.navBack" | "app.navForward" => {}
         _ => {}
+    }
+    // Install after the action on both startup and rebind: global bindings can tie on depth.
+    if let Some(mask) =
+        action_definition(action_id).and_then(|action| TerminalCtrlKeys::mask(action, combo))
+    {
+        bindings.push(mask);
     }
 }
 
@@ -1243,6 +1234,14 @@ mod tests {
     }
 }
 
+pub(crate) fn install_keybinding_settings(
+    settings: &oxideterm_settings::KeybindingSettings,
+    cx: &mut gpui::App,
+) {
+    install_context_keybindings(&settings.overrides, cx);
+    TerminalCtrlKeys::resolve(&ACTION_DEFINITIONS, settings, KeybindingSide::current()).install(cx);
+}
+
 pub(crate) fn install_context_keybindings(overrides: &Map<String, Value>, cx: &mut gpui::App) {
     // Native bindings dispatch before text key handlers. Modal controls must
     // receive the chord themselves instead of invoking a background action.
@@ -1373,6 +1372,7 @@ fn terminal_leaf_action(id: &str) -> bool {
                 | "terminal.copyAll"
                 | "terminal.copyAlternate"
                 | "terminal.pasteAlternate"
+                | WINDOWS_PASTE
                 | "terminal.wordBackward"
                 | "terminal.wordForward"
                 | "terminal.suggestPrevious"

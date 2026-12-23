@@ -515,6 +515,38 @@ generations protect both bundles; flushed texture content versions also invalida
 cached backdrop pixels. Resizing, a new paint, path removal or resource replacement
 invalidates retention. Other native renderers use their existing path implementations.
 
+### Window-local paint visibility
+
+`PaintVisibility` (window/paint_visibility.rs) retains a small, static paint
+group in its original draw order. A phase change requests one presentation
+only if the visible window still owns that group. The caller owns the clock;
+the handle does not subscribe to VSync or invalidate the view. Use it for
+quads, static paths, glyphs, shadows and underlines, not hitboxes, filters,
+native views, surfaces or animated primitives.
+
+Keep the draw-order floors around the group, including on cached replay.
+After sorting, the scene clips hidden primitives with empty masks and restores
+their original masks when shown. Do not just skip batches: opaque quad passes
+read the complete instance array, and path tile offsets span batches. Changing
+masks invalidates retained WGPU path commands. The scene test
+`retained_visibility_clips_only_the_overlay_after_replay` covers neighboring
+quads and restoring the original clip on both fresh and replayed scenes.
+
+### Paint segment replay
+
+`window/paint_segments.rs` stores boundaries into the last painted scene,
+not a second display list or a render target. Advance the window's paint epoch
+when swapping frames, not on a present-only tick. A skipped draw, a changed
+window, atlas, resource or glyph generation, scale, clip, opacity or segment
+count invalidates the offsets. Replay re-inserts the original operations in
+order, including prepared glyph and Braille batches, under the current layer.
+Only use this for balanced, static paint. The caller validates geometry,
+colors, text and interaction damage and keeps its own input handling live.
+Images, callbacks, cursor visibility and animated paths stay outside segments.
+
+The terminal view's split-pane scene regression checks the actual clipped
+underline and row paint/replay counts across hover, leave and text edits.
+
 ### Metal intermediate texture lifetime
 
 `crates/gpui/gpui_apple/src/metal_renderer.rs` allocates its full-window intermediate
@@ -834,6 +866,38 @@ multiple-folder selection because its directory picker returns only one path.
 families after the upstream Latin defaults. This lets GPUI resolve fonts on
 desktops that ship Noto Sans CJK SC, Source Han Sans, WenQuanYi, or Droid Sans
 Fallback but lack the upstream families.
+
+### Linux client-side window frames (#1007)
+
+Thanks to [hotime](https://github.com/AnalyseDeCircuit/oxideterm/issues/1007)
+for the reference patch, screenshots and visual checks on deepin 25, UOS 25
+and Ubuntu 24.04, and for the [title bar switch reproducer and size fix](https://github.com/AnalyseDeCircuit/oxideterm/issues/1007#issuecomment-7993535783).
+
+Linux workspaces opt into visible startup bounds with
+`WindowOptions::initial_client_inset`. Other callers keep GPUI's outer-bounds
+contract. The workspace saves the floating inner rectangle, not a tiled size
+or the transparent shadow. Main and detached windows share the same frame:
+theme radius and border, two shadows, and resize bands straddling visible
+edges. A maximized or fullscreen window bypasses the frame and rounded clip.
+The effective decoration mode controls alpha, including asynchronous overrides.
+
+- X11 expands only supported client frames, using the same device-pixel
+  rounding as `_GTK_FRAME_EXTENTS`. Publish extents before mapping and clear
+  them when switching to system decorations. Intersect each monitor with
+  the current virtual desktop's `_NET_WORKAREA`, falling back to monitor bounds.
+  On a live switch, recover the visible size from the old extents before
+  publishing the new ones. Resize only floating windows, even when the old
+  server-side frame hides tiling flags from the application.
+- Wayland converts the visible size once at initial xdg configure, after
+  decoration negotiation. Suppress tiled margins in both the reported inner
+  size and xdg geometry. Never persist a surface-local shadow offset as a
+  global position. For live switches, wait for the compositor's decoration
+  decision and apply it with the corresponding xdg surface configure. Convert
+  the floating restore size once; do not resize constrained windows to it.
+
+When updating GPUI, check repeated floating-window restores at fractional
+scale, partial tiling, maximize/restore, and switching title bars on both
+backends. Check all eight resize targets on a detached tab as well.
 
 ### Wayland window-state restoration
 

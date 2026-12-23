@@ -573,7 +573,7 @@ impl TmuxDisplay {
             .collect::<Vec<_>>();
         let mut cursor_col = 0;
         let mut cursor_row = 0;
-        let mut cursor_shape = crate::TerminalCursorShape::Block;
+        let mut cursor_shape = crate::TerminalCursorShape::Hidden;
         let mut display_offset = 0;
         let mut scrollback_lines = 0;
         let mut images = Vec::new();
@@ -621,9 +621,6 @@ impl TmuxDisplay {
                     .zip(source.cells.iter())
                 {
                     *target = source.clone();
-                    if !active {
-                        target.cursor = false;
-                    }
                 }
             }
             if active {
@@ -1035,9 +1032,10 @@ impl TmuxController {
     pub(crate) fn flush_synchronized(
         &mut self,
         eof: bool,
-        record_output: bool,
+        record_output: impl Into<crate::OutputCapture>,
         mut emit: impl FnMut(TerminalEvent),
     ) -> TmuxAdvance {
+        let record_output = record_output.into();
         let mut outcome = TmuxAdvance::new();
         let due: Vec<_> = self
             .panes
@@ -1055,9 +1053,10 @@ impl TmuxController {
         &mut self,
         bytes: &[u8],
         mut terminal_output: impl FnMut(&[u8]),
-        record_output: bool,
+        record_output: impl Into<crate::OutputCapture>,
         mut emit: impl FnMut(TerminalEvent),
     ) -> Result<TmuxAdvance, ControlStreamError> {
+        let record_output = record_output.into();
         let mut outcome = TmuxAdvance::new();
         let mut stream = std::mem::take(&mut self.stream);
         let result = stream.advance(bytes, |event| match event {
@@ -1169,7 +1168,7 @@ impl TmuxController {
     fn handle_control_event(
         &mut self,
         event: ControlEvent<'_>,
-        record_output: bool,
+        record_output: crate::OutputCapture,
         emit: &mut impl FnMut(TerminalEvent),
         outcome: &mut TmuxAdvance,
     ) {
@@ -1352,7 +1351,7 @@ impl TmuxController {
     fn handle_notification(
         &mut self,
         notification: Notification<'_>,
-        record_output: bool,
+        record_output: crate::OutputCapture,
         emit: &mut impl FnMut(TerminalEvent),
         outcome: &mut TmuxAdvance,
     ) {
@@ -1525,10 +1524,11 @@ impl TmuxController {
         &mut self,
         pane: PaneId,
         input: Input<'_>,
-        record_output: bool,
+        record_output: impl Into<crate::OutputCapture>,
         emit: &mut impl FnMut(TerminalEvent),
         outcome: &mut TmuxAdvance,
     ) {
+        let record_output = record_output.into();
         let active = self.display.pane() == Some(pane);
         let configured_size = self.size;
         let graphics_commands = {
@@ -1565,25 +1565,37 @@ impl TmuxController {
                         let decoded = decoder.decode_to_utf8_bytes(terminal_bytes);
                         let input =
                             oxideterm_terminal_engine::ShellInput::new(&decoded, None, proof);
-                        if active && record_output {
-                            let recordable = shell_integration
-                                .advance_observed(parser, term, input, true, &mut *emit);
-                            if !recordable.is_empty() {
-                                emit(TerminalEvent::Output(recordable));
-                            }
-                        } else {
-                            shell_integration.advance_observed(
-                                parser,
-                                term,
-                                input,
-                                false,
-                                |event| {
-                                    if active {
-                                        emit(event);
-                                    }
-                                },
-                            );
+                        let recordable = shell_integration.advance_display(
+                            parser,
+                            term,
+                            input,
+                            active && record_output.raw,
+                            None,
+                            active && record_output.printable,
+                            &mut crate::output::Delivery::new(None, &mut |event| {
+                                if active {
+                                    emit(event)
+                                }
+                            }),
+                        );
+                        if !recordable.is_empty() {
+                            emit(TerminalEvent::Output(recordable));
                         }
+                    }
+                    Dispatch::Flush { parser, term } => {
+                        shell_integration.advance_display(
+                            parser,
+                            term,
+                            oxideterm_terminal_engine::ShellInput::sync_flush(),
+                            false,
+                            None,
+                            active && record_output.printable,
+                            &mut crate::output::Delivery::new(None, &mut |event| {
+                                if active {
+                                    emit(event)
+                                }
+                            }),
+                        );
                     }
                     Dispatch::Reply(response) => {
                         graphics_commands.extend(pane_reply_commands(pane, &response));
@@ -2135,7 +2147,6 @@ fn set_border_cell(
         ('│', '─') | ('─', '│') | ('┼', _) => '┼',
         _ => border,
     };
-    cell.cursor = false;
 }
 
 fn namespaced_image_id(pane: PaneId, image: TerminalImageId) -> TerminalImageId {

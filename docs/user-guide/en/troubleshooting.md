@@ -15,7 +15,7 @@ Start on the device where the problem occurs. Keep the saved connection: the pro
 
 ## First checks in the app
 
-1. In **Sessions**, check the saved host, port, account, and authentication. For a jump route, check the hop named in connection progress, not just the final host.
+1. In **Connection Manager**, check the saved host, port, account, and authentication. For a jump route, check the hop named in connection progress, not just the final host.
 2. In **Connection Monitor**, check whether the node is connected, connecting, stale, reconnecting, or unavailable. An open terminal tab does not establish that its node is live. If only one pane has stopped responding, first check whether its shell is busy or a prompt is waiting for input.
 3. Check the selected host, endpoint, or pane in the tool that failed, then read its error and recent **Notifications**. For missing files, confirm that you are in SFTP rather than the local File Manager; for Host Tools, refresh the panel after verifying the host.
 4. If the problem began with a settings change, revert the smallest relevant change and retry the original profile or action. Before a restore, import, sync apply, or manual file repair, [create or verify a backup](cloud-sync-and-backups.md#create-a-backup).
@@ -184,6 +184,7 @@ See [AI and MCP](ai-and-mcp.md) for setup and [safety modes and approvals](ai-an
 - **Missing tabs:** choose **All tabs** in the top-bar scope. A filtered tab remains open.
 - **Theme button does not switch, or terminal glyphs are wrong:** configure both light and dark application/terminal schemes in **Appearance**. The icon shows the current mode and its hint describes the action. For glyph problems, check font availability and use a known available monospace font in the preview; an installed bitmap font does not establish that its file format can be rendered.
 - **Background missing, or a full-screen program leaves stale image blocks:** verify that the background is enabled for the surface, the intended material is selected, and opacity is visible. Try a static image to separate media playback from display. If a full-screen TUI leaves old blocks, try `clear` or reopen the pane; record the program name (for example `yazi`) and media format if reproducible, and note whether rapidly changing backgrounds triggers the issue.
+- **The [session log](desktop.md#session-logs) looks empty or stops updating.** Check that logging is active in the right pane, then produce some new output. Choose **Open Current Log** to flush the buffer and confirm the file path. If your editor shows an older copy, reload it or use `tail -f` in another terminal. You can keep the connection open.
 - **No audit recording:** check both **Enable audit** and **Record terminal output**. Both start off, and output from before activation cannot be replayed. See [session recordings](desktop.md#audit-and-session-recordings).
 - **The app does not open at macOS login:** open system **Login Items** from the startup setting and check the OxideTerm entry. This does not require changing how you verify the app's signature.
 

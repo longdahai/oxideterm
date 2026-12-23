@@ -146,7 +146,8 @@
       "clear_screen": "Bildschirm leeren",
       "copy_edit_submenu": "Kopieren & Bearbeiten",
       "commands_submenu": "Befehlsblöcke",
-      "session_view_submenu": "Sitzung & Ansicht"
+      "session_view_submenu": "Sitzung & Ansicht",
+      "encoding_submenu": "Kodierung"
     },
     "modem": {
       "timeout": "Die Gegenstelle hat nicht rechtzeitig geantwortet. Starten Sie dort das Übertragungsprogramm und versuchen Sie es erneut.",
@@ -235,7 +236,10 @@
       "stop": "Sitzungsprotokoll beenden",
       "open_file": "Aktuelles Protokoll öffnen",
       "open_directory": "Protokollordner öffnen",
-      "open_failed": "Sitzungsprotokoll konnte nicht geöffnet werden"
+      "open_failed": "Sitzungsprotokoll konnte nicht geöffnet werden",
+      "save_output_to_file": "Sitzungsausgabe in Datei speichern...",
+      "output_saved": "Terminalausgabe gespeichert",
+      "output_save_failed": "Terminalausgabe konnte nicht gespeichert werden"
     },
     "highlight_override": {
       "title": "Hervorhebung",
@@ -746,6 +750,9 @@
       "timestamps": "Zeilenzeitstempel",
       "long_line": "Langzeilenansicht",
       "back": "Zurück"
+    },
+    "encoding_hint": {
+      "detected": "Nicht-UTF-8-Ausgabe erkannt"
     }
   },
   "search": {

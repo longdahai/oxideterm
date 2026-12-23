@@ -1,13 +1,164 @@
 // Adapted by OxideTerm from alacritty_terminal 0.26.0; see NOTICE.
 use super::*;
 
+impl Cell {
+    // Speculative SGR spans and ordinary CSI dispatch must apply identical attributes.
+    #[inline]
+    pub(super) fn apply_attr(&mut self, attr: Attr) {
+        trace!("Setting attribute: {attr:?}");
+        match attr {
+            Attr::Foreground(color) => self.fg = color,
+            Attr::Background(color) => self.bg = color,
+            Attr::UnderlineColor(color) => self.set_underline_color(color),
+            Attr::Reset => {
+                self.fg = Color::Named(NamedColor::Foreground);
+                self.bg = Color::Named(NamedColor::Background);
+                self.flags = Flags::empty();
+                self.set_underline_color(None);
+            },
+            Attr::Reverse => self.flags.insert(Flags::INVERSE),
+            Attr::CancelReverse => self.flags.remove(Flags::INVERSE),
+            Attr::Bold => self.flags.insert(Flags::BOLD),
+            Attr::CancelBold => self.flags.remove(Flags::BOLD),
+            Attr::Dim => self.flags.insert(Flags::DIM),
+            Attr::CancelBoldDim => self.flags.remove(Flags::BOLD | Flags::DIM),
+            Attr::Italic => self.flags.insert(Flags::ITALIC),
+            Attr::CancelItalic => self.flags.remove(Flags::ITALIC),
+            Attr::Underline => {
+                self.flags.remove(Flags::ALL_UNDERLINES);
+                self.flags.insert(Flags::UNDERLINE);
+            },
+            Attr::DoubleUnderline => {
+                self.flags.remove(Flags::ALL_UNDERLINES);
+                self.flags.insert(Flags::DOUBLE_UNDERLINE);
+            },
+            Attr::Undercurl => {
+                self.flags.remove(Flags::ALL_UNDERLINES);
+                self.flags.insert(Flags::UNDERCURL);
+            },
+            Attr::DottedUnderline => {
+                self.flags.remove(Flags::ALL_UNDERLINES);
+                self.flags.insert(Flags::DOTTED_UNDERLINE);
+            },
+            Attr::DashedUnderline => {
+                self.flags.remove(Flags::ALL_UNDERLINES);
+                self.flags.insert(Flags::DASHED_UNDERLINE);
+            },
+            Attr::CancelUnderline => self.flags.remove(Flags::ALL_UNDERLINES),
+            Attr::Hidden => self.flags.insert(Flags::HIDDEN),
+            Attr::CancelHidden => self.flags.remove(Flags::HIDDEN),
+            Attr::Strike => self.flags.insert(Flags::STRIKEOUT),
+            Attr::CancelStrike => self.flags.remove(Flags::STRIKEOUT),
+            _ => {
+                debug!("Term got unhandled attr: {attr:?}");
+            },
+        }
+    }
+}
+
+impl<T: EventListener> Term<T> {
+    #[inline]
+    fn can_batch_sgr(&self) -> bool {
+        self.grid.cursor.point.column == Column(0)
+            && self.grid.cursor.point.line == self.bottommost_line()
+            && !self.grid.cursor.input_needs_wrap
+            && self.grid.cursor.template.extra.is_none()
+            && self.can_scroll_records()
+    }
+
+    #[inline]
+    fn can_scroll_records(&self) -> bool {
+        self.grid.cursor.charsets[self.active_charset] == StandardCharset::Ascii
+            && self.pending_grapheme_prepend.is_empty()
+            && !self.graphics_events.as_ref().is_some_and(|e| {
+                e.has_fixed_sixel(self.mode.contains(TermMode::ALT_SCREEN))
+            })
+            && self.mode.contains(TermMode::LINE_WRAP)
+            && !self.mode.contains(TermMode::INSERT)
+            && self.scroll_region == (Line(0)..Line(self.screen_lines() as i32))
+            && self.screen_lines() > 1
+            && !self.grid.cursor.template.flags.intersects(
+                Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+            )
+    }
+}
+
 impl<T: EventListener> Handler for Term<T> {
+    #[inline]
+    fn input_sgr_lines(&mut self, lines: &mut crate::parser::SgrLines<'_>) -> Option<char> {
+        if !self.can_batch_sgr() {
+            return None;
+        }
+        self.styled_records(lines, None)
+    }
+
+    #[inline]
+    fn input_observed_sgr_lines(
+        &mut self, lines: &mut crate::parser::SgrLines<'_>, observer: &mut dyn crate::stream::TextObserver,
+    ) -> Option<char> {
+        if !self.can_batch_sgr() {
+            return None;
+        }
+        self.styled_records(lines, Some(observer))
+    }
+
     #[inline]
     fn input(&mut self, c: char) {
         if c == '\u{10eeee}' || self.damage.graphics.is_some() {
             self.input_graphics_character(c);
         } else {
             self.input_character(c);
+        }
+    }
+
+    fn repeat_character(&mut self, c: char, mut count: usize) {
+        let mapped = self.grid.cursor.charsets[self.active_charset].map(c);
+        let width = mapped.width().unwrap_or(0);
+        let columns = self.columns();
+        if count <= 1 || !(1..=2).contains(&width) || width > columns
+            || mapped == '\u{10eeee}'
+            || !self.mode.contains(TermMode::LINE_WRAP)
+            || self.mode.contains(TermMode::INSERT)
+            || self.grid.cursor.template.flags.intersects(
+                Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+            )
+            || (self.mode.contains(TermMode::GRAPHEME_CLUSTER)
+                && (!grapheme::is_grapheme_fast_path_safe(mapped)
+                    || !self.pending_grapheme_prepend.is_empty()
+                    || self.last_grapheme_may_continue_with_fast_path_char()))
+        {
+            for _ in 0..count { self.input(c); }
+            return;
+        }
+
+        self.insert_evicted_tail = None;
+        let mut glyph = self.grid.cursor.template.clone();
+        glyph.c = mapped;
+        if width == 2 {
+            glyph.flags.insert(Flags::WIDE_CHAR);
+        }
+        while count != 0 {
+            if self.grid.cursor.input_needs_wrap {
+                self.wrapline();
+            }
+            let point = self.grid.cursor.point;
+            let start = point.column.0;
+            let copies = count.min((columns - start) / width);
+            if copies == 0 {
+                // The scalar writer owns the leading spacer across a wide wrap.
+                self.input(c);
+                count -= 1;
+                continue;
+            }
+            let end = start + copies * width;
+            let (left, right) = self.prepare_overwrite(point.line, start, end);
+            self.erase_sixel(point.line.0, point.line.0 + 1, left, right);
+            self.damage.damage_line(point.line.0 as usize, left, right - 1);
+            batch::repeat_glyph(&mut self.grid[point.line], start..end, &glyph);
+            self.grid.cursor.input_needs_wrap = end == columns;
+            self.grid.cursor.point.column = Column(end.min(columns - 1));
+            self.record_grapheme_anchor(point.line, Column(end - width));
+            count -= copies;
         }
     }
 
@@ -39,6 +190,8 @@ impl<T: EventListener> Handler for Term<T> {
 
         let bytes = text.as_bytes();
         let columns = self.columns();
+        let template = self.grid.cursor.template.clone();
+        let plain = template.extra.is_none().then(|| CellCore::plain(&template));
         let mut processed = 0;
         while processed < bytes.len() {
             if self.grid.cursor.input_needs_wrap {
@@ -50,49 +203,29 @@ impl<T: EventListener> Handler for Term<T> {
             let write_len = (columns - start).min(bytes.len() - processed);
             if let Some(events) = &self.damage.graphics { events.dirty_row(line.0); }
             let end = start + write_len;
-            self.erase_sixel(line.0, line.0 + 1, start, end);
+            let (left, right) = self.prepare_overwrite(line, start, end);
+            self.erase_sixel(line.0, line.0 + 1, left, right);
 
-            let template = self.grid.cursor.template.clone();
-            let row_fresh = self.grid[line].occupied_len() == 0;
             let src = &bytes[processed..processed + write_len];
-            let mut written = 0;
-            if active_charset == StandardCharset::Ascii && template.extra.is_none()
+            if let Some(mut core) = plain
                 && let Some(cells) = self.grid[line].core_cells_mut(start..end)
             {
-                let mut core = CellCore::plain(&template);
-                let count = if row_fresh { write_len } else {
-                    cells.iter().position(|cell| cell.flags.intersects(
-                        Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER,
-                    )).unwrap_or(write_len)
-                };
-                for (cell, &byte) in cells[..count].iter_mut().zip(src) {
-                    core.c = char::from(byte);
-                    *cell = core;
-                }
-                written = count;
-            } else {
-                let cells = self.grid[line].cells_mut(start..end);
-                for (cell, &byte) in cells.iter_mut().zip(src) {
-                    if !row_fresh && cell.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER) {
-                        break;
+                if active_charset == StandardCharset::Ascii {
+                    crate::grid::Row::write_ascii_cores(cells, src, core);
+                } else {
+                    for (cell, &byte) in cells.iter_mut().zip(src) {
+                        core.c = active_charset.map(char::from(byte));
+                        *cell = core;
                     }
-                    written += 1;
+                }
+            } else {
+                for (cell, &byte) in self.grid[line].cells_mut(start..end).iter_mut().zip(src) {
                     cell.c = active_charset.map(char::from(byte));
                     cell.fg = template.fg;
                     cell.bg = template.bg;
                     cell.flags = template.flags;
                     cell.extra.clone_from(&template.extra);
                 }
-            }
-
-            if written < write_len {
-                // Repair the first overlapping wide cell at its actual cursor position.
-                // Completed cells need neither a second scan nor scalar rewriting.
-                self.grid.cursor.point.column = Column(start + written);
-                processed += written;
-                self.input(bytes[processed] as char);
-                processed += 1;
-                continue;
             }
 
             processed += write_len;
@@ -125,20 +258,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
         let lines = Lines { text, ends };
         let ascii = ascii_max.is_some();
-        let can_scroll = self.grid.cursor.charsets[self.active_charset] == StandardCharset::Ascii
-            && self.pending_grapheme_prepend.is_empty()
-            && (ascii || self.damage.graphics.is_none())
-            && !self.graphics_events.as_ref().is_some_and(|e| {
-                e.has_fixed_sixel(self.mode.contains(TermMode::ALT_SCREEN))
-            })
-            && self.mode.contains(TermMode::LINE_WRAP)
-            && !self.mode.contains(TermMode::INSERT)
-            && self.scroll_region == (Line(0)..Line(self.screen_lines() as i32))
-            && self.screen_lines() > 1
-            && ends.len() >= 2
-            && !self.grid.cursor.template.flags.intersects(
-                Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
-            );
+        let can_scroll = ends.len() >= 2 && self.can_scroll_records();
         let mut start = 0;
         if !can_scroll {
             for i in 0..ends.len() {
@@ -163,13 +283,13 @@ impl<T: EventListener> Handler for Term<T> {
                 for i in start..ends.len() {
                     let line = lines.get(i);
                     if line.len() > columns {
-                        self.scroll_records::<true>(i - start, |j| MeasuredLine::ascii(lines.get(start + j)));
+                        self.scroll_ascii(lines, start, i - start);
                         self.input_record(line, true);
                         start = i + 1;
                     }
                 }
             }
-            self.scroll_records::<true>(ends.len() - start, |j| MeasuredLine::ascii(lines.get(start + j)));
+            self.scroll_ascii(lines, start, ends.len() - start);
         } else {
             self.measured_records(lines, start);
         }
@@ -238,6 +358,9 @@ impl<T: EventListener> Handler for Term<T> {
         let source = cursor.point.column;
 
         let line = cursor.point.line;
+        if count == 0 { return; }
+        self.split_wide_at(line, source.0);
+        self.split_wide_at(line, self.columns() - count);
         self.shift_sixel_columns(line.0, source.0, count, true);
         self.damage.damage_line(line.0 as usize, 0, self.columns() - 1);
 
@@ -310,6 +433,21 @@ impl<T: EventListener> Handler for Term<T> {
             },
             _ => debug!("Unsupported device attributes intermediate"),
         }
+    }
+
+    fn set_modify_other_keys(&mut self, mode: ansi::ModifyOtherKeys) {
+        use ansi::ModifyOtherKeys::*;
+        self.mode.set(TermMode::MODIFY_OTHER_KEYS, mode == EnableExceptWellDefined);
+        self.mode.set(TermMode::MODIFY_OTHER_KEYS_ALL, mode == EnableAll);
+    }
+
+    fn report_modify_other_keys(&mut self) {
+        let level = if self.mode.contains(TermMode::MODIFY_OTHER_KEYS_ALL) {
+            2
+        } else {
+            u8::from(self.mode.contains(TermMode::MODIFY_OTHER_KEYS))
+        };
+        self.event_proxy.send_event(Event::PtyWrite(format!("\x1b[>4;{level}m")));
     }
 
     #[inline]
@@ -581,12 +719,11 @@ impl<T: EventListener> Handler for Term<T> {
         let start = cursor.point.column;
         let end = cmp::min(start + count, Column(self.columns()));
 
-        // Cleared cells have current background color set.
-        let bg = self.grid.cursor.template.bg;
         let line = cursor.point.line;
-        self.erase_sixel(line.0, line.0 + 1, start.0, end.0);
-        self.damage.damage_line(line.0 as usize, start.0, end.0);
-        self.grid[line].clear_cells(start.0..end.0, bg);
+        let (left, right) = self.wide_bounds(line, start.0, end.0);
+        self.erase_sixel(line.0, line.0 + 1, left, right);
+        self.damage.damage_line(line.0 as usize, left, right);
+        self.grid.erase_cells(line, left..right);
     }
 
     #[inline]
@@ -601,6 +738,9 @@ impl<T: EventListener> Handler for Term<T> {
 
         let start = cursor.point.column.0;
         let line = cursor.point.line;
+        if count == 0 { return; }
+        self.split_wide_at(line, start);
+        self.split_wide_at(line, start + count);
         self.shift_sixel_columns(line.0, start, count, false);
         self.damage.damage_line(line.0 as usize, 0, self.columns() - 1);
         self.grid[line].shift_cells(start, count, false, bg.into());
@@ -686,7 +826,6 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Clearing line: {mode:?}");
 
         let cursor = &self.grid.cursor;
-        let bg = cursor.template.bg;
         let point = cursor.point;
 
         let (left, right) = match mode {
@@ -696,10 +835,10 @@ impl<T: EventListener> Handler for Term<T> {
             ansi::LineClearMode::All => (Column(0), Column(self.columns())),
         };
 
-        self.damage.damage_line(point.line.0 as usize, left.0, right.0 - 1);
-        self.erase_sixel(point.line.0, point.line.0 + 1, left.0, right.0);
-
-        self.grid[point.line].clear_cells(left.0..right.0, bg);
+        let (left, right) = self.wide_bounds(point.line, left.0, right.0);
+        self.damage.damage_line(point.line.0 as usize, left, right - 1);
+        self.erase_sixel(point.line.0, point.line.0 + 1, left, right);
+        self.grid.erase_cells(point.line, left..right);
 
         let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;
         self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
@@ -805,15 +944,14 @@ impl<T: EventListener> Handler for Term<T> {
         if matches!(mode, ansi::ClearMode::All | ansi::ClearMode::Saved) {
             self.record_graphics_change(graphics::GraphicsGridChange::Clear { alternate: self.mode.contains(TermMode::ALT_SCREEN), history: matches!(mode, ansi::ClearMode::Saved) });
         }
-        let bg = self.grid.cursor.template.bg;
-
         let screen_lines = self.screen_lines();
 
         match mode {
             ansi::ClearMode::Above => {
                 let cursor = self.grid.cursor.point;
                 self.erase_sixel(0, cursor.line.0, 0, self.columns());
-                self.erase_sixel(cursor.line.0, cursor.line.0 + 1, 0, cursor.column.0 + 1);
+                let (_, end) = self.wide_bounds(cursor.line, 0, cursor.column.0 + 1);
+                self.erase_sixel(cursor.line.0, cursor.line.0 + 1, 0, end);
 
                 // If clearing more than one line.
                 if cursor.line > 0 {
@@ -822,8 +960,7 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 // Clear up to the current column in the current line.
-                let end = cmp::min(cursor.column + 1, Column(self.columns()));
-                self.grid[cursor.line].clear_cells(0..end.0, bg);
+                self.grid.erase_cells(cursor.line, 0..end);
 
                 let range = Line(0)..=cursor.line;
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
@@ -831,9 +968,10 @@ impl<T: EventListener> Handler for Term<T> {
             ansi::ClearMode::Below => {
                 let cursor = self.grid.cursor.point;
                 let columns = self.columns();
-                self.erase_sixel(cursor.line.0, cursor.line.0 + 1, cursor.column.0, columns);
+                let (start, _) = self.wide_bounds(cursor.line, cursor.column.0, columns);
+                self.erase_sixel(cursor.line.0, cursor.line.0 + 1, start, columns);
                 self.erase_sixel(cursor.line.0 + 1, screen_lines as i32, 0, columns);
-                self.grid[cursor.line].clear_cells(cursor.column.0..columns, bg);
+                self.grid.erase_cells(cursor.line, start..columns);
 
                 if (cursor.line.0 as usize) < screen_lines - 1 {
                     self.grid.reset_region((cursor.line + 1)..);
@@ -943,55 +1081,7 @@ impl<T: EventListener> Handler for Term<T> {
     /// Set a terminal attribute.
     #[inline]
     fn terminal_attribute(&mut self, attr: Attr) {
-        trace!("Setting attribute: {attr:?}");
-        let cursor = &mut self.grid.cursor;
-        match attr {
-            Attr::Foreground(color) => cursor.template.fg = color,
-            Attr::Background(color) => cursor.template.bg = color,
-            Attr::UnderlineColor(color) => cursor.template.set_underline_color(color),
-            Attr::Reset => {
-                cursor.template.fg = Color::Named(NamedColor::Foreground);
-                cursor.template.bg = Color::Named(NamedColor::Background);
-                cursor.template.flags = Flags::empty();
-                cursor.template.set_underline_color(None);
-            },
-            Attr::Reverse => cursor.template.flags.insert(Flags::INVERSE),
-            Attr::CancelReverse => cursor.template.flags.remove(Flags::INVERSE),
-            Attr::Bold => cursor.template.flags.insert(Flags::BOLD),
-            Attr::CancelBold => cursor.template.flags.remove(Flags::BOLD),
-            Attr::Dim => cursor.template.flags.insert(Flags::DIM),
-            Attr::CancelBoldDim => cursor.template.flags.remove(Flags::BOLD | Flags::DIM),
-            Attr::Italic => cursor.template.flags.insert(Flags::ITALIC),
-            Attr::CancelItalic => cursor.template.flags.remove(Flags::ITALIC),
-            Attr::Underline => {
-                cursor.template.flags.remove(Flags::ALL_UNDERLINES);
-                cursor.template.flags.insert(Flags::UNDERLINE);
-            },
-            Attr::DoubleUnderline => {
-                cursor.template.flags.remove(Flags::ALL_UNDERLINES);
-                cursor.template.flags.insert(Flags::DOUBLE_UNDERLINE);
-            },
-            Attr::Undercurl => {
-                cursor.template.flags.remove(Flags::ALL_UNDERLINES);
-                cursor.template.flags.insert(Flags::UNDERCURL);
-            },
-            Attr::DottedUnderline => {
-                cursor.template.flags.remove(Flags::ALL_UNDERLINES);
-                cursor.template.flags.insert(Flags::DOTTED_UNDERLINE);
-            },
-            Attr::DashedUnderline => {
-                cursor.template.flags.remove(Flags::ALL_UNDERLINES);
-                cursor.template.flags.insert(Flags::DASHED_UNDERLINE);
-            },
-            Attr::CancelUnderline => cursor.template.flags.remove(Flags::ALL_UNDERLINES),
-            Attr::Hidden => cursor.template.flags.insert(Flags::HIDDEN),
-            Attr::CancelHidden => cursor.template.flags.remove(Flags::HIDDEN),
-            Attr::Strike => cursor.template.flags.insert(Flags::STRIKEOUT),
-            Attr::CancelStrike => cursor.template.flags.remove(Flags::STRIKEOUT),
-            _ => {
-                debug!("Term got unhandled attr: {attr:?}");
-            },
-        }
+        self.grid.cursor.template.apply_attr(attr);
     }
 
     #[inline]

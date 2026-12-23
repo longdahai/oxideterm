@@ -9,7 +9,7 @@ use std::{cmp, mem, ptr, str};
 use serde::{Deserialize, Serialize};
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as Base64;
+use crate::stream::BASE64 as Base64;
 use bitflags::bitflags;
 use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
@@ -38,7 +38,7 @@ mod input;
 #[cfg(test)]
 mod tests;
 
-use batch::{Lines, write_fresh_line, write_glyph, write_mixed_prefix};
+use batch::{Lines, write_glyph, write_measured_line, write_mixed_prefix};
 use damage::TermDamageState;
 pub use damage::{LineDamageBounds, TermDamage, TermDamageIterator};
 use crate::unicode::{MeasuredLine, char_width_fast, measure_utf8_prefix};
@@ -99,6 +99,8 @@ bitflags! {
         const REPORT_COLOR_SCHEME     = 1 << 23;
         const WIN32_INPUT             = 1 << 24;
         const GRAPHEME_CLUSTER        = 1 << 25;
+        const MODIFY_OTHER_KEYS       = 1 << 26;
+        const MODIFY_OTHER_KEYS_ALL   = 1 << 27;
         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
@@ -476,7 +478,7 @@ impl<T> Term<T> {
         // The iterator remains viewport-relative. Snapshot consumers decide whether a scroll can
         // be reused at the current display offset or must fall back to full damage.
         let display_offset = self.grid().display_offset();
-        let damage = TermDamageIterator::new(&self.damage.lines, display_offset);
+        let damage = TermDamageIterator::new(self.damage.touched_lines(), display_offset);
         if self.damage.scroll_up > 0 {
             TermDamage::ScrollUp { lines: self.damage.scroll_up, damage }
         } else {
@@ -803,7 +805,7 @@ impl<T> Term<T> {
         self.inactive_grid.resize(is_alt, num_lines, num_cols);
         if let (Some(events), Some(old)) = (&self.graphics_events, old_graphics) {
             for (screen, points) in old {
-                if points.is_empty() { continue; }
+                if points.is_empty() && !events.has_placeholders() { continue; }
                 let grid = if screen == is_alt { &self.grid } else { &self.inactive_grid };
                 events.reflow(screen, grid, &points);
             }
@@ -1164,6 +1166,21 @@ impl<T> Term<T> {
         source_line
     }
 
+    fn clear_leading_spacer(&mut self, line: Line) {
+        if line == self.topmost_line() { return; }
+        let previous = line - 1i32;
+        let last = self.last_column();
+        if self.grid[previous].cell(last).flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            self.grid[previous].cell_mut(last).flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            // A cursor-only damage report would miss the other half of this wrap.
+            if previous.0 >= 0 {
+                self.damage.damage_line(previous.0 as usize, last.0, last.0);
+            } else {
+                self.mark_fully_damaged();
+            }
+        }
+    }
+
     /// Write an already charset-mapped glyph. Mapping or correcting it again
     /// through `cell_mut` would expand an otherwise compact screen row.
     #[inline(always)]
@@ -1198,14 +1215,15 @@ impl<T> Term<T> {
             let point = self.grid.cursor.point;
             if wide && point.column < self.last_column() {
                 self.grid[point.line].cell_mut(point.column + 1).flags.remove(Flags::WIDE_CHAR_SPACER);
-            } else if point.column > 0 {
+            } else if !wide && point.column > 0 && !flags.contains(Flags::WIDE_CHAR_SPACER)
+                && self.grid[point.line].cell(point.column - 1).flags.contains(Flags::WIDE_CHAR)
+            {
                 self.grid[point.line].cell_mut(point.column - 1).clear_wide();
             }
 
             // Remove leading spacers.
-            if point.column <= 1 && point.line != self.topmost_line() {
-                let column = self.last_column();
-                self.grid[point.line - 1i32].cell_mut(column).flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            if point.column <= 1 {
+                self.clear_leading_spacer(point.line);
             }
 
             cursor_cell = self.grid.cursor_cell();

@@ -38,6 +38,10 @@ impl Server {
     }
 
     async fn with_legacy_listing(legacy: bool) -> Self {
+        Self::configured(legacy, None).await
+    }
+
+    async fn configured(legacy: bool, reject: Option<&'static str>) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate = certified.cert.der().clone();
         let key =
@@ -75,7 +79,7 @@ impl Server {
                 tokio::select! {
                     connection = listener.accept() => {
                         let (socket, _) = connection.unwrap();
-                        clients.spawn(serve(socket, tls.clone(), shared_files.clone(), shared_requests.clone(), directories.clone(), legacy));
+                        clients.spawn(serve(socket, tls.clone(), shared_files.clone(), shared_requests.clone(), directories.clone(), legacy, reject));
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
                 }
@@ -110,11 +114,13 @@ async fn serve(
     requests: Arc<Mutex<Vec<String>>>,
     directories: Arc<Mutex<HashSet<String>>>,
     legacy: bool,
+    reject: Option<&str>,
 ) -> std::io::Result<()> {
     let mut socket: BufReader<Box<dyn Socket>> = BufReader::new(Box::new(socket));
     socket.write_all(b"220 test server\r\n").await?;
     let mut passive = None;
     let mut secured_data = false;
+    let mut logged_in = false;
     let mut rename_from = None;
     loop {
         let mut line = String::new();
@@ -127,16 +133,25 @@ async fn serve(
             .unwrap_or((line.trim(), ""));
         // Record only command names, never credentials or arbitrary command text.
         requests.lock().unwrap().push(command.to_string());
+        // Model servers that insist on login first, separately from a permanent rejection.
+        if reject == Some(command) || (!logged_in && matches!(command, "PBSZ" | "PROT")) {
+            socket.write_all(b"530 private-reply-marker\r\n").await?;
+            continue;
+        }
         match command {
-            "AUTH" => {
+            "AUTH" if argument == "TLS" => {
                 socket.write_all(b"234 begin TLS\r\n").await?;
                 socket = BufReader::new(Box::new(tls.accept(socket.into_inner()).await?));
             }
             "USER" => socket.write_all(b"331 password required\r\n").await?,
-            "PASS" => socket.write_all(b"230 authenticated\r\n").await?,
-            "PBSZ" | "TYPE" => socket.write_all(b"200 OK\r\n").await?,
-            "PROT" => {
-                secured_data = argument == "P";
+            "PASS" => {
+                logged_in = true;
+                socket.write_all(b"230 authenticated\r\n").await?;
+            }
+            "TYPE" => socket.write_all(b"200 OK\r\n").await?,
+            "PBSZ" if argument == "0" => socket.write_all(b"200 OK\r\n").await?,
+            "PROT" if argument == "P" => {
+                secured_data = true;
                 socket.write_all(b"200 OK\r\n").await?;
             }
             "FEAT" if legacy => socket.write_all(b"502 unsupported\r\n").await?,
@@ -329,6 +344,14 @@ async fn ftp_and_ftps_browse_transfer_and_replace_after_completion() {
         assert_eq!(server.files.lock().unwrap()["/uploaded.txt"], b"new text");
         session.disconnect().await;
         let requests = server.requests.lock().unwrap();
+        if security == Security::ExplicitTls {
+            assert_eq!(
+                &requests[..6],
+                ["AUTH", "USER", "PASS", "PBSZ", "PROT", "TYPE"]
+            );
+        } else {
+            assert_eq!(&requests[..3], ["USER", "PASS", "TYPE"]);
+        }
         assert_eq!(
             requests.contains(&"AUTH".into()),
             security == Security::ExplicitTls
@@ -427,6 +450,64 @@ async fn cancelled_download_preserves_destination_and_discards_connection() {
 }
 
 #[tokio::test]
+async fn ftp_530_distinguishes_protection_login_and_post_login_failures() {
+    use crate::ConnectStage;
+    use Security::{ExplicitTls, Plain};
+    let tls_commands = ["AUTH", "USER", "PASS", "PBSZ", "PROT", "TYPE"];
+    for (security, command, stage, expected) in [
+        (
+            ExplicitTls,
+            "AUTH",
+            ConnectStage::ExplicitTls,
+            &tls_commands[..1],
+        ),
+        (ExplicitTls, "USER", ConnectStage::Login, &tls_commands[..2]),
+        (ExplicitTls, "PASS", ConnectStage::Login, &tls_commands[..3]),
+        (
+            ExplicitTls,
+            "PBSZ",
+            ConnectStage::DataProtection,
+            &tls_commands[..4],
+        ),
+        (
+            ExplicitTls,
+            "PROT",
+            ConnectStage::DataProtection,
+            &tls_commands[..5],
+        ),
+        (ExplicitTls, "TYPE", ConnectStage::Binary, &tls_commands[..]),
+        (Plain, "PASS", ConnectStage::Login, &["USER", "PASS"]),
+        (
+            Plain,
+            "TYPE",
+            ConnectStage::Binary,
+            &["USER", "PASS", "TYPE"],
+        ),
+    ] {
+        let server = Server::configured(false, Some(command)).await;
+        let error = FtpSession::connect_with_tls(
+            &server.options(security),
+            &CancellationToken::new(),
+            Some(server.trust.clone()),
+        )
+        .await
+        .err()
+        .expect("server should reject the command");
+        assert!(!format!("{error:?} {error}").contains("private-reply-marker"));
+        assert!(
+            matches!(error, Error::Connection { stage: actual, source }
+            if actual == stage && matches!(*source, Error::Server(530))),
+            "{command}"
+        );
+        assert_eq!(
+            server.requests.lock().unwrap().as_slice(),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn untrusted_ftps_is_rejected_before_credentials() {
     let server = Server::start().await;
     let error = FtpSession::connect(
@@ -437,6 +518,18 @@ async fn untrusted_ftps_is_rejected_before_credentials() {
     .err()
     .unwrap();
     assert!(matches!(error, Error::Tls));
+
+    // The same certificate is trusted here but only covers localhost, not its IP.
+    let mut wrong_name = server.options(Security::ExplicitTls);
+    wrong_name.host = server.address.ip().to_string();
+    let mismatch = FtpSession::connect_with_tls(
+        &wrong_name,
+        &CancellationToken::new(),
+        Some(server.trust.clone()),
+    )
+    .await;
+    assert!(matches!(mismatch, Err(Error::Tls)));
+    assert_eq!(server.requests.lock().unwrap().as_slice(), ["AUTH", "AUTH"]);
     assert!(
         !server
             .requests

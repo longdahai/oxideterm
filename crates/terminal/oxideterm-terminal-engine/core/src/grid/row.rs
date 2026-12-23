@@ -67,15 +67,92 @@ fn next_row_identity() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Complete ASCII record. Spans borrow the current input batch, never the grid.
+#[derive(Clone, Copy)]
+pub(crate) struct StyledLine<'a> {
+    pub spans: &'a [(&'a str, Cell)],
+    pub cols: usize,
+}
+
 impl Row<Cell> {
+    pub(crate) fn write_styled(&mut self, line: StyledLine<'_>) {
+        // The SGR cursor rejects rich templates before committing the record.
+        // Borrow the destination once, even for a line with many style changes.
+        if let Some(mut cells) = self.core_cells_mut(0..line.cols) {
+            for (text, style) in line.spans {
+                let (span, rest) = cells.split_at_mut(text.len());
+                Self::write_ascii_cores(span, text.as_bytes(), CellCore::plain(style));
+                cells = rest;
+            }
+        } else {
+            let mut cells = self.cells_mut(0..line.cols);
+            for (text, style) in line.spans {
+                let (span, rest) = cells.split_at_mut(text.len());
+                for (dst, byte) in span.iter_mut().zip(text.bytes()) {
+                    *dst = Cell { c: char::from(byte), ..style.clone() };
+                }
+                cells = rest;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_ascii_cores(cells: &mut [CellCore], bytes: &[u8], mut core: CellCore) {
+        for (dst, &byte) in cells.iter_mut().zip(bytes) {
+            core.c = char::from(byte);
+            *dst = core;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_fresh_ascii(&mut self, start: usize, text: &str, style: &Cell) {
+        debug_assert_eq!(self.occupied_len(), start);
+        let range = start..start + text.len();
+        if style.extra.is_none() && let Some(cells) = self.core_cells_mut(range.clone()) {
+            Self::write_ascii_cores(cells, text.as_bytes(), CellCore::plain(style));
+        } else {
+            for (dst, byte) in self.cells_mut(range).iter_mut().zip(text.bytes()) {
+                *dst = Cell { c: char::from(byte), ..style.clone() };
+            }
+        }
+    }
+
+    pub(super) fn pack_styled(
+        &mut self, line: StyledLine<'_>, blank: &Cell, mut reuse: Option<PackedHistory>,
+    ) -> Option<(RowData<Cell>, usize)> {
+        // The exposed row inherits the previous line's erase color, not the
+        // background in effect when its printable span was emitted.
+        if let [(text, style)] = line.spans
+            && blank == &Cell::default()
+            && (style.bg == blank.bg || PackedHistory::prefer_text(style.view(), line.cols, line.cols < self.len()))
+        {
+            return Some(self.pack_ascii_with_blank(text, style, blank, reuse));
+        }
+        if line.spans.len() > 1 && blank == &Cell::default()
+            && let Some(data) = PackedHistory::from_bands(line, self.len(), &mut reuse)
+        {
+            self.invalidate_content();
+            self.occ = columns32(line.cols);
+            return Some((std::mem::replace(&mut self.data, RowData::Packed(data)), 0));
+        }
+        // Preserve the regular storage budget for short or complex style runs.
+        self.write_styled(line);
+        self.compact_reusing(reuse)
+    }
+
     /// Keep the iterator that located the last painted cell. An implicit
     /// default tail can be discarded at once, but styled blanks and wrap
     /// spacers are real content even outside the last edited column.
     pub fn display_cells(&self, limit: usize) -> Option<impl Iterator<Item = crate::history::CellRef<'_>>> {
         let blank = Cell::default();
         let mut cells = self.iter();
-        if cells.tail.is_some_and(|cell| cell == blank) {
-            cells.tail_len = 0;
+        let mut limit = limit;
+        if let Some(tail) = cells.tail {
+            if tail == blank { cells.tail_len = 0; }
+        } else if self.occupied_len() < limit && self.occ < self.len
+            && self.last().is_some_and(|cell| cell == blank)
+        {
+            limit = self.occupied_len();
         }
         let mut cells = cells.take(limit);
         let last = cells.rfind(|cell| *cell != blank)?;
@@ -113,17 +190,29 @@ impl Row<Cell> {
         }
     }
 
-    pub(crate) fn clear_cells(&mut self, range: std::ops::Range<usize>, bg: crate::attributes::Color) {
+    pub(super) fn clear_cells(&mut self, range: std::ops::Range<usize>, bg: crate::attributes::Color) -> bool {
+        let occupied = self.occupied_len();
+        let full = range.start == 0 && range.end == self.len();
         let blank = Cell::from(bg);
-        if let Some(cells) = self.core_cells_mut(range.clone()) {
+        // Beyond occ the reset tail is uniform, but not necessarily the default color.
+        let same_tail = range.end >= occupied && occupied < self.len()
+            && self.cell(Column(self.len() - 1)) == blank;
+        let end = if same_tail { occupied } else { range.end };
+        if range.start >= end {
+            return false;
+        }
+        if let Some(cells) = self.core_cells_mut(range.start..end) {
             cells.fill(CellCore::plain(&blank));
         } else {
-            let cleared = range.start == 0 && range.end == self.len();
-            self.cells_mut(range).fill(blank);
-            if cleared {
+            self.cells_mut(range.start..end).fill(blank);
+            if full {
                 self.prepare_screen();
             }
         }
+        if same_tail || range.end == self.len() {
+            self.occ = columns32(range.start);
+        }
+        true
     }
 
     pub(crate) fn shift_cells(&mut self, start: usize, count: usize, insert: bool, blank: Cell) {
@@ -155,17 +244,26 @@ impl Row<Cell> {
 
     /// The row was exposed blank during this batch. Its dense allocation can go
     /// straight back to the screen without clearing the text stored in history.
+    #[inline]
     pub(super) fn pack_ascii(
         &mut self, line: &str, style: &Cell, reuse: Option<PackedHistory>,
     ) -> (RowData<Cell>, usize) {
+        self.pack_ascii_with_blank(line, style, &Cell::from(style.bg), reuse)
+    }
+
+    #[inline]
+    fn pack_ascii_with_blank(
+        &mut self, line: &str, style: &Cell, blank: &Cell, reuse: Option<PackedHistory>,
+    ) -> (RowData<Cell>, usize) {
         debug_assert_eq!(self.occ, 0);
-        let blank = Cell::from(style.bg);
         let (prefix, tail) = if line.len() == self.len() {
             let last = char::from(line.as_bytes()[line.len() - 1]);
             (&line[..line.trim_end_matches(last).len() + 1], None)
         } else {
-            let same_style = style.fg == blank.fg && style.flags == blank.flags && style.extra == blank.extra;
-            (if same_style { line.trim_end_matches(' ') } else { line }, Some(&blank))
+            let same_style = style.fg == blank.fg && style.bg == blank.bg
+                && style.flags == blank.flags && style.extra == blank.extra;
+            let trim = same_style && line.ends_with(' ');
+            (if trim { line.trim_end_matches(' ') } else { line }, Some(blank))
         };
         self.invalidate_content();
         self.occ = columns32(line.len());
@@ -209,7 +307,7 @@ impl Row<Cell> {
         };
         self.invalidate_content();
         self.occ = columns32(cols);
-        let data = if prefix.cols + usize::from(tail.is_some()) <= 4 {
+        let data = if prefix.cols + usize::from(tail.is_some()) <= 4 && style != &Cell::default() {
             let mut cells = Vec::with_capacity(prefix.cols + usize::from(tail.is_some()));
             prefix.glyphs(|c, width| {
                 if width == 2 {
@@ -381,6 +479,11 @@ impl<T: GridCell> Row<T> {
     where
         T: GridCell,
     {
+        if self.occ < self.len {
+            return self.last().is_none_or(|cell| cell.is_empty())
+                && (self.occ == 0 || self.iter().take(self.occupied_len().min(self.data.len()))
+                    .all(|cell| cell.is_empty()));
+        }
         // An implicit tail repeats the final stored cell, so inspecting it again adds no data.
         match &self.data {
             RowData::Screen(row) | RowData::Packed(row) => row.iter_cells().all(|cell| cell.is_empty()),
@@ -462,9 +565,9 @@ impl<T: GridCell> Row<T> {
     {
         self.invalidate_content();
         self.make_dense();
-        self.occ = columns32(self.occupied_len() + vec.len());
         self.data.owned_mut().append(vec);
         self.len = columns32(self.data.len());
+        self.occ = self.len;
     }
 
     pub fn append_front(&mut self, mut vec: Vec<T>) {
@@ -622,8 +725,13 @@ impl<T: GridCell + Default> Row<T> {
             return;
         }
         self.invalidate_content();
+        // A colored tail becomes interior content when new default columns follow it.
+        let nondefault_tail = self.last().is_some_and(|cell| cell.into_owned() != T::default());
+        if nondefault_tail {
+            self.occ = self.len;
+        }
         if let RowData::Packed(packed) = &mut self.data {
-            if packed.cell(packed.len() - 1).into_owned() == T::default() {
+            if !nondefault_tail {
                 self.len = columns32(columns);
                 return;
             }
@@ -636,7 +744,7 @@ impl<T: GridCell + Default> Row<T> {
             }
         }
         // New columns are default cells, not necessarily the existing tail's background.
-        if self.data.len() == self.len() || self.last().is_some_and(|cell| cell.into_owned() != T::default()) {
+        if self.data.len() == self.len() || nondefault_tail {
             self.make_dense();
             self.data.owned_mut().resize_with(columns, T::default);
         }
@@ -645,6 +753,22 @@ impl<T: GridCell + Default> Row<T> {
 }
 
 impl<T: GridCell> Row<T> {
+    /// In-place erasure can preserve a blank row's identity. Recycling a
+    /// buffer for a different logical line must still go through reset.
+    pub(super) fn erase_in_place<D>(&mut self, template: &T) -> bool
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
+        if self.occ == 0
+            && self.last().is_none_or(|c| c.into_owned().discriminant() == template.discriminant())
+        {
+            return false;
+        }
+        self.reset(template);
+        true
+    }
+
     pub fn reset<D>(&mut self, template: &T)
     where
         T: ResetDiscriminant<D>,
@@ -993,6 +1117,15 @@ mod tests {
             drop(row.compact());
             assert_eq!(row.stored_columns(), 2);
             assert!(row.iter().skip(1).all(|cell| cell == &tail));
+
+            // A reset row can have zero occupied columns and a colored tail.
+            let mut live = Row::<Cell>::new(4);
+            live.reset(&tail);
+            live.grow(8);
+            assert!(live.iter().take(4).all(|cell| cell == tail));
+            assert!(live.iter().skip(4).all(|cell| cell == Cell::default()));
+            live.clear_cells(0..8, Cell::default().bg);
+            assert!(live.iter().all(|cell| cell == Cell::default()));
         }
     }
 

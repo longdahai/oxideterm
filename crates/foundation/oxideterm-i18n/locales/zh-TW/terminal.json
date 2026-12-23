@@ -146,7 +146,8 @@
       "clear_screen": "清除螢幕",
       "copy_edit_submenu": "複製與編輯",
       "commands_submenu": "命令區塊",
-      "session_view_submenu": "工作階段與檢視"
+      "session_view_submenu": "工作階段與檢視",
+      "encoding_submenu": "編碼"
     },
     "modem": {
       "timeout": "等待對端回應逾時。請啟動對端的傳輸程式後重試。",
@@ -235,7 +236,10 @@
       "stop": "停止工作階段日誌",
       "open_file": "開啟目前日誌",
       "open_directory": "開啟日誌資料夾",
-      "open_failed": "無法開啟工作階段日誌"
+      "open_failed": "無法開啟工作階段日誌",
+      "save_output_to_file": "儲存工作階段輸出至檔案...",
+      "output_saved": "已儲存終端輸出",
+      "output_save_failed": "儲存終端輸出失敗"
     },
     "highlight_override": {
       "title": "醒目提示",
@@ -746,6 +750,9 @@
       "timestamps": "行級時間戳記",
       "long_line": "長行檢視",
       "back": "返回"
+    },
+    "encoding_hint": {
+      "detected": "偵測到非 UTF-8 輸出"
     }
   },
   "search": {

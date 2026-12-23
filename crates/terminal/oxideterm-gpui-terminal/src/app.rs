@@ -159,6 +159,7 @@ pub enum TerminalPaneEvent {
     PrivilegePromptStateChanged,
     // The event carries intent only; Workspace resolves any credential in the active scope.
     PrivilegePromptSubmitRequested,
+    LoginCredentialRequested(uuid::Uuid),
     // The requested action remains pane-owned until the active Workspace consumes it.
     ContextActionRequested,
     // Match payloads remain pane-owned; Workspace drains them using the source pane identity.
@@ -505,6 +506,7 @@ pub struct TerminalPane {
     serial_port_available: Option<bool>,
     control_bar_expanded: bool,
     focus_handle: FocusHandle,
+    recording_playback: bool,
     preference_overrides: TerminalUiPreferenceOverrides,
     // The pane owns only its live-session highlight choice. Saved connection
     // defaults remain connection-store data and never affect node ownership.
@@ -512,6 +514,11 @@ pub struct TerminalPane {
     // This optional override belongs only to the pane and never mutates the
     // application setting or the lifetime of its backing terminal session.
     session_semantic_coloring_override: Option<bool>,
+    // Temporary per-pane encoding override. Survives global preference pushes
+    // without mutating application defaults or saved connection profiles.
+    session_encoding_override: Option<oxideterm_terminal::TerminalEncoding>,
+    encoding_hint: Option<oxideterm_terminal::EncodingHint>,
+    encoding_hint_dismissed: bool,
     // Command-derived query highlighting is session-only and never becomes a
     // persisted keyword rule or shared backend state.
     command_context_highlighting_enabled: bool,
@@ -577,6 +584,7 @@ pub struct TerminalPane {
     /// IME caret inside `marked_text`, in UTF-16 units; only read while composing.
     marked_text_caret_utf16: Option<usize>,
     privilege_prompt_inline_hint: Option<String>,
+    login_notice: Option<Box<oxideterm_terminal::login::Notice>>,
     privilege_prompt_submit_requested: bool,
     search_query: Option<String>,
     search_options: oxideterm_terminal::TerminalSearchOptions,
@@ -669,6 +677,7 @@ pub struct TerminalPane {
     window_active: bool,
     window_visible: bool,
     cursor_visible: bool,
+    cursor_layer: Option<gpui::PaintVisibility>,
     cursor_blink_terminal_enabled: bool,
     last_cursor_blink: Instant,
     last_terminal_input: Instant,
@@ -737,6 +746,7 @@ pub(crate) enum TerminalContextSubmenu {
     CopyEdit,
     Commands,
     SessionView,
+    Encoding,
 }
 
 #[derive(Clone, Debug)]
@@ -745,6 +755,7 @@ pub(crate) struct TerminalContextMenu {
     pub y: f32,
     pub command_copy: bool,
     pub serial_transfer_menu: bool,
+    pub encoding_menu: bool,
     pub trigger: Option<trigger_interaction::TriggerMenu>,
     pub link: Option<TerminalLinkRange>,
     pub target: TerminalPoint,
@@ -782,6 +793,7 @@ pub enum TerminalContextAction {
     FillCommandBarFromSelection,
     OpenSearch,
     OpenSessionTriggers,
+    SaveOutputToFile,
     PreviewArchiveCommand,
 }
 
@@ -1298,6 +1310,7 @@ impl TerminalPane {
         // Playback is not a live terminal connection and must never create an automatic audit log.
         preferences.session_log_automatic = false;
         preferences.session_log_options = None;
+        preferences.terminal_encoding = oxideterm_terminal::TerminalEncoding::Utf8;
         let terminal = Arc::new(Mutex::new(TerminalSession::recording_playback(
             cols,
             rows,
@@ -1305,6 +1318,7 @@ impl TerminalPane {
             preferences.scrollback_lines,
         )));
         let mut pane = Self::from_session(terminal, preferences, window, cx)?;
+        pane.recording_playback = true;
         pane.command_fact_ledger.disable_audit();
         Ok(pane)
     }
@@ -1477,9 +1491,13 @@ impl TerminalPane {
             serial_port_available: None,
             control_bar_expanded: true,
             focus_handle,
+            recording_playback: false,
             preference_overrides: TerminalUiPreferenceOverrides::default(),
             session_highlight_override: None,
             session_semantic_coloring_override: None,
+            session_encoding_override: None,
+            encoding_hint: None,
+            encoding_hint_dismissed: false,
             command_context_highlighting_enabled: true,
             session_selection_highlighting_override: None,
             selection_highlight_cache: None,
@@ -1531,6 +1549,7 @@ impl TerminalPane {
             marked_text: None,
             marked_text_caret_utf16: None,
             privilege_prompt_inline_hint: None,
+            login_notice: None,
             privilege_prompt_submit_requested: false,
             search_query: None,
             search_options: Default::default(),
@@ -1625,6 +1644,7 @@ impl TerminalPane {
             window_active: initial_window_active,
             window_visible: initial_window_visible,
             cursor_visible: true,
+            cursor_layer: None,
             cursor_blink_terminal_enabled: false,
             last_cursor_blink: Instant::now(),
             last_terminal_input: initialized,
@@ -1787,9 +1807,11 @@ impl TerminalPane {
     fn suspend_render_caches(&mut self) -> Vec<Arc<gpui::RenderImage>> {
         // Protocol pixels and animation clocks survive; display resources can be rebuilt.
         self.layout_cache.borrow_mut().clear();
+        self.cursor_layer = None;
         self.snapshot_deferred_since = None;
         self.smooth_scroll_snapshot_cache = None;
         self.command_folding.release_snapshot();
+        self.long_line_view.release_search();
         self.selection_highlight_cache = None;
         self.memory_stats_dirty = true;
         let mut images = self.image_cache.suspend();
@@ -2381,6 +2403,15 @@ impl TerminalPane {
             .input_answers_prompt(bytes, Instant::now())
     }
 
+    pub fn login_confirmation(&self, id: uuid::Uuid) -> Option<&oxideterm_terminal::login::Notice> {
+        self.login_notice.as_deref().filter(|notice| {
+            notice.id == id
+                && notice.active()
+                && notice.credential.is_some()
+                && self.terminal_accepts_input()
+        })
+    }
+
     pub fn privilege_prompt_snapshot(&self) -> Option<PrivilegePromptSnapshot> {
         self.privilege_prompt_tracker.snapshot(Instant::now())
     }
@@ -2403,14 +2434,16 @@ impl TerminalPane {
             .recorder
             .as_ref()
             .is_some_and(|recorder| recorder.status().state == TerminalRecordingState::Recording);
-        let session_log_requires_output = self.session_log.as_ref().is_some_and(|log| {
+        let log = self.session_log.as_ref().filter(|log| {
             log.status().state == crate::session_log::TerminalSessionLogState::Logging
         });
-        // Privilege prompts use compact semantic events at the session output
-        // boundary. Full decoded output is duplicated only for active file consumers.
         self.terminal
             .lock()
-            .set_output_events_enabled(recording_requires_output || session_log_requires_output);
+            .set_output_capture(oxideterm_terminal::OutputCapture {
+                raw: recording_requires_output
+                    || log.is_some_and(|log| log.include_control_sequences()),
+                printable: log.is_some_and(|log| !log.include_control_sequences()),
+            });
     }
 
     fn finish_privilege_prompt_tracker_update(
@@ -2530,10 +2563,18 @@ impl TerminalPane {
         if self.session_semantic_coloring_override == Some(preferences.semantic_coloring) {
             self.session_semantic_coloring_override = None;
         }
+        if !self.supports_encoding_switch() {
+            preferences.terminal_encoding = oxideterm_terminal::TerminalEncoding::Utf8;
+        } else if let Some(encoding_override) = self.session_encoding_override {
+            preferences.terminal_encoding = encoding_override;
+        }
         if self.preferences.terminal_encoding != preferences.terminal_encoding {
             self.terminal
                 .lock()
                 .set_encoding(preferences.terminal_encoding);
+        }
+        if !preferences.terminal_encoding.is_utf8() {
+            self.encoding_hint = None;
         }
         if self.preferences.unicode_width_policy != preferences.unicode_width_policy {
             self.terminal
@@ -2633,7 +2674,7 @@ impl TerminalPane {
             self.pty_resize_task = None;
             self.viewport_scale_factor_bits = None;
         }
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         self.wake_terminal_scheduler();
         cx.notify();
     }
@@ -3304,6 +3345,55 @@ impl TerminalPane {
         }
     }
 
+    pub fn supports_encoding_switch(&self) -> bool {
+        !self.recording_playback
+            && !matches!(
+                self.session_kind,
+                TerminalSessionKind::Mosh
+                    | TerminalSessionKind::Et
+                    | TerminalSessionKind::SftpConsole
+            )
+    }
+
+    pub fn terminal_encoding(&self) -> oxideterm_terminal::TerminalEncoding {
+        self.preferences.terminal_encoding
+    }
+
+    pub fn buffer_text(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.terminal.lock().buffer_text())
+    }
+
+    pub fn encoding_hint(&self) -> Option<&oxideterm_terminal::EncodingHint> {
+        self.encoding_hint.as_ref()
+    }
+
+    pub fn set_session_encoding(
+        &mut self,
+        encoding: oxideterm_terminal::TerminalEncoding,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_encoding_switch() {
+            return;
+        }
+        self.session_encoding_override = Some(encoding);
+        self.encoding_hint = None;
+        if encoding.is_utf8() {
+            // Allow a fresh mismatch hint if the user switches back to UTF-8.
+            self.encoding_hint_dismissed = false;
+        }
+        if self.preferences.terminal_encoding != encoding {
+            self.preferences.terminal_encoding = encoding;
+            self.terminal.lock().set_encoding(encoding);
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_encoding_hint(&mut self, cx: &mut Context<Self>) {
+        self.encoding_hint = None;
+        self.encoding_hint_dismissed = true;
+        cx.notify();
+    }
+
     pub fn ssh_connection_handle(&self) -> Option<SshConnectionHandle> {
         self.terminal.lock().ssh_connection_handle()
     }
@@ -3561,7 +3651,7 @@ impl TerminalPane {
                 self.input_tracker.reset();
             }
             self.last_terminal_input = Instant::now();
-            self.reset_cursor_blink();
+            self.reset_cursor_blink(cx);
             cx.notify();
             return true;
         }
@@ -3688,7 +3778,7 @@ impl TerminalPane {
         }
 
         self.last_terminal_input = Instant::now();
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         self.restore_live_output_after_user_input();
         cx.notify();
         true
@@ -3747,7 +3837,7 @@ impl TerminalPane {
             self.audit_terminal_data_send("binary", bytes.len(), true);
         }
         self.last_terminal_input = Instant::now();
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         self.restore_live_output_after_user_input();
         cx.notify();
         true
@@ -3856,7 +3946,7 @@ impl TerminalPane {
             );
         }
         self.last_terminal_input = Instant::now();
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         self.restore_live_output_after_user_input();
         cx.notify();
         true
@@ -3898,7 +3988,7 @@ impl TerminalPane {
         // context, even though the shell may still echo the bytes visibly.
         if self.terminal.lock().write_text(&input).is_ok() {
             self.last_terminal_input = Instant::now();
-            self.reset_cursor_blink();
+            self.reset_cursor_blink(cx);
             cx.notify();
             return true;
         }
@@ -3938,7 +4028,7 @@ impl TerminalPane {
             self.finish_privilege_prompt_tracker_update(previous_state_generation, cx);
             self.clear_privilege_prompt_inline_hint();
             self.last_terminal_input = Instant::now();
-            self.reset_cursor_blink();
+            self.reset_cursor_blink(cx);
             cx.notify();
             return true;
         }
@@ -3983,7 +4073,7 @@ impl TerminalPane {
         self.clear_smooth_scroll_remainder();
         self.snapshot = self.stamp_snapshot(snapshot);
         self.last_terminal_input = Instant::now();
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         cx.notify();
         true
     }
@@ -4316,7 +4406,7 @@ impl TerminalPane {
             cx.notify();
         }
 
-        self.update_cursor_blink(cx);
+        self.update_cursor_blink(mode, cx);
         self.request_active_process_info_refresh(cx);
         if self.expire_editor_integration(mode, now) {
             cx.notify();
@@ -4325,10 +4415,6 @@ impl TerminalPane {
 
     fn next_maintenance_interval(&self) -> Option<Duration> {
         let now = Instant::now();
-        let cursor_blink_remaining = self.should_blink_cursor().then(|| {
-            CURSOR_BLINK_INTERVAL
-                .saturating_sub(now.saturating_duration_since(self.last_cursor_blink))
-        });
         let (mode, ssh_still_connecting, process_refresh_supported, pending_output_flush_delay) = {
             let terminal = self.terminal.lock();
             (
@@ -4338,6 +4424,10 @@ impl TerminalPane {
                 terminal.pending_output_flush_delay(),
             )
         };
+        let cursor_blink_remaining = self.should_blink_cursor(mode).then(|| {
+            CURSOR_BLINK_INTERVAL
+                .saturating_sub(now.saturating_duration_since(self.last_cursor_blink))
+        });
         let needs_process_refresh = (self.settings.free_type_mode
             && mode.contains(TermMode::ALT_SCREEN))
             || (self.settings.current_directory_awareness_enabled
@@ -4707,15 +4797,24 @@ impl TerminalPane {
         event: TerminalEvent,
         cx: &mut Context<Self>,
     ) -> TerminalEventEffect {
+        let raw = matches!(&event, TerminalEvent::Output(_));
         match event {
-            TerminalEvent::Output(bytes) => {
-                if let Some(recorder) = self.recorder.as_mut() {
+            TerminalEvent::Output(bytes) | TerminalEvent::PrintableOutput(bytes) => {
+                if raw && let Some(recorder) = self.recorder.as_mut() {
                     recorder.record_output(&bytes);
                 }
                 let session_log_failed = self
                     .session_log
                     .as_mut()
-                    .is_some_and(|log| log.write_output(bytes).is_err());
+                    .filter(|log| log.include_control_sequences() == raw)
+                    .is_some_and(|log| {
+                        let written = if raw {
+                            log.write_output(bytes)
+                        } else {
+                            log.write_printable(bytes)
+                        };
+                        written.is_err()
+                    });
                 if session_log_failed {
                     tracing::warn!(
                         session_kind = ?self.session_kind,
@@ -4751,6 +4850,10 @@ impl TerminalPane {
                     }
                 }
                 TerminalEventEffect::default()
+            }
+            TerminalEvent::LoginAction(notice) => {
+                self.login_notice = notice;
+                TerminalEventEffect::notify()
             }
             TerminalEvent::PrivilegePrompt(event) => {
                 let previous_state_generation = self.privilege_prompt_tracker.state_generation();
@@ -4814,7 +4917,7 @@ impl TerminalPane {
             },
             TerminalEvent::BlinkChanged(blinking) => {
                 self.cursor_blink_terminal_enabled = blinking;
-                self.reset_cursor_blink();
+                self.reset_cursor_blink(cx);
                 TerminalEventEffect::notify()
             }
             TerminalEvent::TmuxPaneSelected { selected } => {
@@ -4822,6 +4925,7 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::SessionRestarted => {
+                self.login_notice = None;
                 self.cancel_search_refresh();
                 self.schedule_search_refresh(cx);
                 tracing::info!(
@@ -4830,6 +4934,8 @@ impl TerminalPane {
                     "terminal session restarted"
                 );
                 self.kitty_file_transmission_prompt = None;
+                self.encoding_hint = None;
+                self.encoding_hint_dismissed = false;
                 self.invalidate_drop_fallback_state();
                 self.terminal_exited = false;
                 self.ssh_reconnect_state = SshReconnectState::Idle;
@@ -4860,6 +4966,8 @@ impl TerminalPane {
                     "terminal output processing failed"
                 );
                 self.kitty_file_transmission_prompt = None;
+                self.encoding_hint = None;
+                self.encoding_hint_dismissed = false;
                 self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.cancel_pending_tmux_mouse();
@@ -4889,6 +4997,8 @@ impl TerminalPane {
                     "terminal session startup failed"
                 );
                 self.kitty_file_transmission_prompt = None;
+                self.encoding_hint = None;
+                self.encoding_hint_dismissed = false;
                 self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
@@ -4900,6 +5010,7 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ChildExited(code) => {
+                self.login_notice = None;
                 tracing::info!(
                     session_kind = ?self.session_kind,
                     exit_code = ?code,
@@ -4907,6 +5018,8 @@ impl TerminalPane {
                     "terminal child process exited"
                 );
                 self.kitty_file_transmission_prompt = None;
+                self.encoding_hint = None;
+                self.encoding_hint_dismissed = false;
                 self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
@@ -4958,8 +5071,16 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::EncodingHint(hint) => {
-                let _ = hint;
-                TerminalEventEffect::default()
+                if self.supports_encoding_switch()
+                    && self.preferences.terminal_encoding.is_utf8()
+                    && !self.encoding_hint_dismissed
+                    && !hint.suggestions.is_empty()
+                {
+                    self.encoding_hint = Some(hint);
+                    TerminalEventEffect::notify()
+                } else {
+                    TerminalEventEffect::default()
+                }
             }
             TerminalEvent::EditorIntegration(event) => {
                 if event.active {
@@ -5214,7 +5335,7 @@ impl TerminalPane {
             self.context_menu_presence.reopen();
         }
         let _ = self.terminal.lock().set_focused(focused);
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         // Focus changes must consume already queued output instead of waiting for an old deadline.
         self.tick(cx);
         self.wake_terminal_scheduler();
@@ -5249,7 +5370,7 @@ impl TerminalPane {
                 recorder.record_input(&String::from_utf8_lossy(bytes));
             }
             self.last_terminal_input = Instant::now();
-            self.reset_cursor_blink();
+            self.reset_cursor_blink(cx);
             cx.notify();
             return true;
         }
@@ -5331,7 +5452,7 @@ impl TerminalPane {
                 recorder.record_input(text);
             }
             self.last_terminal_input = Instant::now();
-            self.reset_cursor_blink();
+            self.reset_cursor_blink(cx);
             cx.notify();
             return true;
         }
@@ -5614,7 +5735,7 @@ impl TerminalPane {
         cx.emit(TerminalPaneEvent::InputActivity);
         self.marked_text_caret_utf16 = selected_range_utf16.map(|range| range.end);
         // Composition edits are typing; keep the caret solid like other key input.
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         cx.notify();
     }
 
@@ -5664,6 +5785,7 @@ impl TerminalPane {
         }
         // A detached pane keeps its entity, but its old window no longer controls pacing.
         self.observed_window = id;
+        self.cursor_layer = None;
         self.window_subscriptions = Self::observe_host_window(&self.focus_handle, window, cx);
         self.sync_window_state(window.is_window_active(), window.is_visible(), cx);
         let focused = self.focus_handle.is_focused(window);
@@ -5688,7 +5810,7 @@ impl TerminalPane {
         let was_presented = self.is_presented();
         self.window_active = active;
         self.window_visible = visible;
-        self.reset_cursor_blink();
+        self.reset_cursor_blink(cx);
         if was_presented != self.is_presented() {
             self.presentation_changed(cx);
         } else if self.is_presented() {
@@ -5697,39 +5819,51 @@ impl TerminalPane {
         }
     }
 
-    fn should_blink_cursor(&self) -> bool {
-        if !self.window_active || !self.is_presented() {
+    fn should_blink_cursor(&self, mode: TermMode) -> bool {
+        if !self.window_active || !self.is_presented() || !self.focused || self.terminal_exited {
             return false;
         }
-        let alt_screen = self.terminal.lock().mode().contains(TermMode::ALT_SCREEN);
+        // A pending snapshot can make an offscreen cursor visible again.
+        if !self.snapshot_dirty {
+            let snapshot = self.displayed_snapshot();
+            if snapshot.cursor_row >= snapshot.rows
+                || snapshot.cursor_col >= snapshot.cols
+                || (snapshot.cursor_shape == oxideterm_terminal::TerminalCursorShape::Hidden
+                    && self.marked_text.is_none())
+            {
+                return false;
+            }
+        }
         should_blink_cursor_for_mode(
             self.settings.blink_mode,
             self.focused,
             self.cursor_blink_terminal_enabled,
-            alt_screen,
+            mode.contains(TermMode::ALT_SCREEN),
             self.preferences.cursor_shape,
         )
     }
 
-    fn reset_cursor_blink(&mut self) {
-        self.cursor_visible = true;
+    fn set_cursor_phase(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.cursor_visible == visible {
+            return;
+        }
+        self.cursor_visible = visible;
+        if let Some(layer) = &self.cursor_layer {
+            layer.set_visible(visible, cx);
+        }
+    }
+
+    fn reset_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        self.set_cursor_phase(true, cx);
         self.last_cursor_blink = Instant::now();
     }
 
-    fn update_cursor_blink(&mut self, cx: &mut Context<Self>) {
-        if !self.should_blink_cursor() {
-            if !self.cursor_visible {
-                self.cursor_visible = true;
-                cx.notify();
-            }
+    fn update_cursor_blink(&mut self, mode: TermMode, cx: &mut Context<Self>) {
+        if !self.should_blink_cursor(mode) {
+            self.reset_cursor_blink(cx);
+        } else if self.last_cursor_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
+            self.set_cursor_phase(!self.cursor_visible, cx);
             self.last_cursor_blink = Instant::now();
-            return;
-        }
-
-        if self.last_cursor_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
-            self.cursor_visible = !self.cursor_visible;
-            self.last_cursor_blink = Instant::now();
-            cx.notify();
         }
     }
 
@@ -5940,8 +6074,11 @@ impl TerminalPane {
 
     pub fn cursor_anchor(&self) -> Option<TerminalCursorAnchor> {
         let bounds = self.bounds?;
-        let cursor_bounds =
-            ime_cursor_bounds_for_snapshot(self.displayed_snapshot(), &self.metrics)?;
+        let cursor_bounds = self.layout_cache.borrow_mut().ime_bounds(
+            self.displayed_snapshot(),
+            &self.metrics,
+            self.settings.bidi_enabled,
+        )?;
         // The app layer owns overlays such as inline AI chat, but only the
         // terminal pane knows the bidi-aware cursor visual column and measured
         // cell metrics. Expose pane-local facts rather than making workspace
@@ -6416,6 +6553,84 @@ mod tests {
             })
         });
         assert!(!playback.read_with(cx, |pane, _| pane.can_open_shell_ide()));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn temporary_encoding_override_and_hint_lifecycle(cx: &mut TestAppContext) {
+        use oxideterm_terminal::{EncodingHint, TerminalEncoding};
+
+        let sample_hint = || EncodingHint {
+            suggestions: vec![TerminalEncoding::Gbk, TerminalEncoding::Gb18030],
+            invalid_bytes: 16,
+            sample_bytes: 128,
+            invalid_ratio: 0.125,
+        };
+
+        let (live, cx) = cx.add_window_view(|window, cx| {
+            TerminalPane::new_local_with_config_and_preferences(
+                LocalPtyConfig {
+                    shell: Some(oxideterm_terminal::ShellInfo::new("sh", "sh", "/bin/sh")),
+                    load_profile: false,
+                    ..Default::default()
+                },
+                Default::default(),
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        let playback = cx.update(|window, cx| {
+            cx.new(|cx| {
+                TerminalPane::new_recording_playback(80, 24, Default::default(), window, cx)
+                    .unwrap()
+            })
+        });
+
+        playback.update(cx, |pane, cx| {
+            assert!(!pane.supports_encoding_switch());
+            pane.set_session_encoding(TerminalEncoding::Gbk, cx);
+            assert_eq!(pane.terminal_encoding(), TerminalEncoding::Utf8);
+            pane.handle_terminal_event(TerminalEvent::EncodingHint(sample_hint()), cx);
+            assert_eq!(pane.encoding_hint(), None);
+        });
+
+        live.update(cx, |pane, cx| {
+            assert!(pane.supports_encoding_switch());
+            assert_eq!(pane.terminal_encoding(), TerminalEncoding::Utf8);
+
+            // Encoding mismatch hints surface while in UTF-8 and can be dismissed.
+            pane.handle_terminal_event(TerminalEvent::EncodingHint(sample_hint()), cx);
+            assert_eq!(
+                pane.encoding_hint().map(|hint| hint.suggestions.as_slice()),
+                Some([TerminalEncoding::Gbk, TerminalEncoding::Gb18030].as_slice())
+            );
+            pane.dismiss_encoding_hint(cx);
+            assert_eq!(pane.encoding_hint(), None);
+
+            // Dismissal suppresses repeat hints until the session leaves UTF-8 or restarts.
+            pane.handle_terminal_event(TerminalEvent::EncodingHint(sample_hint()), cx);
+            assert_eq!(pane.encoding_hint(), None);
+
+            // A temporary session encoding override survives global preference pushes.
+            pane.set_session_encoding(TerminalEncoding::Gbk, cx);
+            assert_eq!(pane.terminal_encoding(), TerminalEncoding::Gbk);
+            let mut global_utf8 = TerminalUiPreferences::default();
+            global_utf8.terminal_encoding = TerminalEncoding::Utf8;
+            pane.set_preferences(global_utf8, cx);
+            assert_eq!(pane.terminal_encoding(), TerminalEncoding::Gbk);
+            pane.handle_terminal_event(TerminalEvent::EncodingHint(sample_hint()), cx);
+            assert_eq!(pane.encoding_hint(), None);
+
+            // Switching back to UTF-8 clears the dismissal so new mismatches can prompt again.
+            pane.set_session_encoding(TerminalEncoding::Utf8, cx);
+            assert_eq!(pane.terminal_encoding(), TerminalEncoding::Utf8);
+            pane.handle_terminal_event(TerminalEvent::EncodingHint(sample_hint()), cx);
+            assert_eq!(
+                pane.encoding_hint().map(|hint| hint.suggestions.as_slice()),
+                Some([TerminalEncoding::Gbk, TerminalEncoding::Gb18030].as_slice())
+            );
+        });
     }
 
     #[cfg(unix)]
@@ -8042,23 +8257,17 @@ mod tests {
     }
 
     fn timestamp_test_row(absolute_line: i64, text: &str) -> TerminalRow {
-        timestamp_test_row_with_cursor(absolute_line, text, None, false)
+        timestamp_test_row_with_input(absolute_line, text, false)
     }
 
-    fn timestamp_test_row_with_cursor(
+    fn timestamp_test_row_with_input(
         absolute_line: i64,
         text: &str,
-        cursor_col: Option<usize>,
         active_input: bool,
     ) -> TerminalRow {
         let mut cells = text.chars().map(timestamp_test_cell).collect::<Vec<_>>();
         if cells.is_empty() {
             cells.push(timestamp_test_cell(' '));
-        }
-        if let Some(cursor_col) = cursor_col
-            && let Some(cell) = cells.get_mut(cursor_col)
-        {
-            cell.cursor = true;
         }
         let mut row = TerminalRow {
             line_id: absolute_line.max(0) as u64,
@@ -8152,8 +8361,9 @@ mod tests {
             Some(36_001_000)
         );
 
-        let unchanged_snapshot =
-            timestamp_test_snapshot(timestamp_test_row_with_cursor(42, "ls", Some(1), true));
+        let mut unchanged_snapshot =
+            timestamp_test_snapshot(timestamp_test_row_with_input(42, "ls", true));
+        unchanged_snapshot.cursor_col = 1;
         record_timestampable_snapshot_rows(&mut store, &unchanged_snapshot, 36_002_000);
         let unchanged_timestamp = store.get(42).expect("timestamped row");
         assert_eq!(unchanged_timestamp.millis, 36_001_000);

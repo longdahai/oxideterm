@@ -344,6 +344,12 @@ impl AiWorkspaceEntity {
                 });
                 self.complete_chat_stream(generation);
                 if !child {
+                    if !self.sidebar_visible
+                        || self.conversation_state.active_conversation_id.as_deref()
+                            != Some(conversation_id)
+                    {
+                        self.unseen_replies.insert(conversation_id.to_owned());
+                    }
                     self.set_conversation_loading(conversation_id, false);
                     if let Some(agent) = agent {
                         self.agents.groups.remove(&agent.group_id);
@@ -690,7 +696,14 @@ pub fn ai_tool_approval_source(status: &str, result: Option<&serde_json::Value>)
         .map(ToString::to_string)
         .or_else(|| match status {
             "pending_user_approval" => Some("user_pending".to_string()),
-            "rejected" => Some("user_rejected".to_string()),
+            "rejected"
+                if result
+                    .and_then(|value| value.pointer("/error/code"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|code| code == "user_rejected") =>
+            {
+                Some("user_rejected".to_string())
+            }
             "approved" | "running" | "completed" => Some("policy_allowed".to_string()),
             _ => None,
         })

@@ -247,6 +247,7 @@ impl WorkspaceApp {
         if self.detached_local_terminals.is_empty() {
             self.detached_local_terminals_popover_open = false;
         }
+        self.dismiss_sidebar_overlay(cx);
         pane.update(cx, |pane, cx| pane.focus(window, cx));
         self.reveal_active_tab(window, cx);
         self.push_command_palette_toast(
@@ -387,7 +388,12 @@ impl WorkspaceApp {
         )
         .child(list);
 
-        Some(popover.into_any_element())
+        // Keep the footer anchor but paint and hit-test above the adjacent workspace panes.
+        Some(
+            deferred(oxideterm_gpui_ui::modal::overlay_content_boundary(popover))
+                .with_priority(oxideterm_gpui_ui::modal::TAURI_POPOVER_LAYER_PRIORITY)
+                .into_any_element(),
+        )
     }
 
     fn sync_detached_local_terminal_order(&mut self) {
@@ -519,6 +525,7 @@ impl WorkspaceApp {
                             .rounded(px(self.tokens.radii.sm))
                             .cursor_pointer()
                             .hover(|button| button.bg(rgba((theme.accent << 8) | 0x33)))
+                            .debug_selector(|| "restore-local-terminal".into())
                             .child(Self::render_lucide_icon(
                                 LucideIcon::Play,
                                 12.0,

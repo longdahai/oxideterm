@@ -36,8 +36,12 @@ and credit Alacritty as adapted source, independently of Cargo dependency discov
   unused reference event loop, its type re-exports and upstream package metadata.
 - The [ANSI interpreter](core/src/ansi/mod.rs) was adapted separately from
   `alacritty/vte` 0.15.0, revision `3b3da71c34cc1256c7e20981cf03f8eb95e08ffc`.
-  Its source file carries an Apache-2.0 notice. See the [VTE patch inventory](../../vendor/vte/OXIDETERM_PATCHES.md)
-  for the remaining byte parser and the [display attributes](attributes/).
+  Its source file carries an Apache-2.0 notice. The [display attributes](attributes/)
+  and scanner also retain their per-file notices. Copyright 2016 Joe Wilm.
+  The original [Apache-2.0](../../../licenses/third-party/VTE-LICENSE-APACHE)
+  and [MIT](../../../licenses/third-party/VTE-LICENSE-MIT) texts are shipped
+  with native packages. The historical fork and its full patch inventory
+  remain in Git at `90491f00a:crates/vendor/vte`.
 
 ## Reference data and measurements (E19)
 
@@ -58,26 +62,73 @@ baseline before attributing a throughput difference to implementation changes.
 
 Paths below are relative to [Engine Core](core/).
 
+- P0–P1: [the parser contract](PARSER_CONTRACT.md) separates the streaming
+  backend from engine-owned parameter groups, event callbacks and shell
+  continuation. In P1 the adapter borrowed VTE parameter tables.
+- P2–P4: `src/parser/backend/ground.rs` and `scan.rs` adapt the printable
+  probes, indexed batches and SIMD kernels from the OxideTerm VTE fork
+  at `fe40ce349` (src/lib.rs and src/scan.rs). The engine now owns UTF-8
+  continuation, ESC and shared CSI/DCS headers, the colon mask, borrowed
+  SGR cursor, OSC slices and opaque string recovery. At this point VTE
+  became a test-only reference for Engine Core.
+  P4 streams unclaimed APC payloads as borrowed runs, preserves split ST
+  through shell replay and drops oversized OSC without dispatching a prefix.
+  Only the graphics ingress interprets Kitty images.
+- P5–P6: ANSI and sync replay lend committed runs, indexed lines and control
+  events to session observers. Styled batches publish accepted ranges only.
+  Wire recording remains outside this dispatch. Standalone filters share
+  the same scanner without carrying a screen or allocating an OSC payload.
+- P7 compared packet events and splice boundaries against the VTE reference
+  on all 45 recordings. Whole and fragmented replays use the same upstream grids.
+- P8 replaced the live reference with its [frozen packet events](core/tests/fixtures/vte-0.15-events.gz).
+  See the [contract](PARSER_CONTRACT.md) for provenance, order and format.
+  [Fernomade](../../fernomade/state/UPSTREAM.md) consumes the same byte scanner
+  with its own SSP screen encoder. Neither VTE nor vt100 is a Cargo dependency.
+
+- M1–M4: output-trigger matching runs after the session releases the grid.
+  The screen tracks Kitty placeholder rows separately on each screen and
+  retains a history watermark. Narrow overwrites and measured mixed writes
+  repair only pairs crossing a cut and the preceding wrap marker. Mixed
+  spans reuse measured runs, alternate CJK and ASCII directly, and return
+  to homogeneous stores without changing the history representation.
+  After the span index fills, a 64-bit cursor records only ambiguous widths
+  for both screen and history. Further input resumes before the first
+  unrecordable scalar. Erase and shift operations split crossing wide pairs
+  before mutation. Forced ANSI commits publish grid changes even at EOF.
+- M5–M8: erase operations skip matching reset tails without treating colored
+  blanks as default cells. Recycled rows still get distinct identities.
+  REP fills row spans with the mapped glyph and delegates complex clusters
+  and margin splits to scalar input. The scanner borrows single parameters
+  and recognizes private CSI headers, including synchronized updates, while
+  the interpreter owns defaults and grouped parameter semantics. Styled
+  records write one row at a time. Damage tracks the touched row interval;
+  snapshot reuse across scroll checks the original row and its revision.
 - `src/screen/handler.rs` reports saved-history clears at semantic dispatch,
   not via an independent raw CSI search. Indexed CRLF batches feed one scroll
   writer for ASCII and Unicode. E17 shares the measured prefix with fresh
   cursor rows, including rows interrupted by wrapping or a combining mark.
-  `src/unicode/mod.rs` fits three wide ranges on 64-bit targets (two on
-  32-bit) into the existing descriptor. Direct history and screen writes
+  `src/unicode/mod.rs` fits six wide ranges for short lines on 64-bit targets
+  (four on 32-bit), or half as many with 16-bit byte offsets, into the same
+  descriptor. Direct history and screen writes
   retain indexed runs even when the suffix needs scalar classification.
 - `src/history/mod.rs` shares ASCII prefix work and color transition counts
   across encoding candidates. E17 carries validated ASCII bytes into text
   history, reuses evicted text buffers and counts the encoded suffix while
   validating wide pairs. `Row::display_cells` removes implicit default
   padding without materializing it or dropping colored blanks.
+- E40–E44: uniform colored backgrounds reuse text runs, with an independent
+  default trailing cell and no extra inline header. Wide-pair validation produces
+  the text run layout. The ANSI performer borrows SGR records from the byte scanner,
+  applies the same attributes as scalar CSI dispatch, and shares the existing
+  scroll and damage path. Hyperlinks, independent underline colors, wrapping
+  and non-record controls retain normal dispatch.
 
 - `rustfmt.toml` prevents workspace formatting from rewriting the imported
   source.
 - `src/screen/handler.rs` implements `Handler::input_text` and `Handler::input_ascii`.
-- The fast path is restricted to the ASCII charset, line-wrap mode, overwrite
-  mode, single-column printable ASCII, and destinations without wide-cell
-  metadata. The ASCII callback reuses VTE's classification. Unsupported terminal
-  state resumes the scalar `input` path.
+- The ASCII callback reuses the byte scanner's classification and a single
+  template across wraps. DEC line drawing maps each byte before storage.
+  Insertion, disabled wrapping and pending cluster prefixes retain scalar input.
 - Batched cells clone the current cursor template, preserve hyperlink and style
   state, and keep cursor wrapping, scrolling, and damage behavior equivalent to
   scalar input.
@@ -121,6 +172,13 @@ Paths below are relative to [Engine Core](core/).
   screen rows use 16-byte cores with row-local extras or owned cells. Scrolling reuses both evicted
   packed storage and departing dense screen buffers. Narrowing releases obsolete
   packed capacity; growing default tails does not allocate every implicit column.
+- Default UTF-8 rows store the encoded string and column count inline in
+  the existing history variant budget. Direct writes and screen eviction
+  share the same NUL spacer convention. `TextView` supplies a shared default
+  run for reads; truncation between a glyph and spacer materializes the
+  explicit wide flag. Literal NULs, styled text and extras keep the normal
+  encoders. Simple Latin, Greek and Cyrillic pairs use the same narrow
+  ranges for scalar width, batch measurement and grapheme admission.
 - `src/history/text.rs` stores suitable history as UTF-8 primary
   characters and exact attribute/flag runs. Admission compares retained capacities
   and limits run discovery to 16 runs; more fragmented rows use eight-byte indexed
@@ -134,9 +192,8 @@ Paths below are relative to [Engine Core](core/).
 - The runtime background-search adapter can copy exact ASCII history prefixes
   directly, preserving repeated tails and column limits. Matching still runs
   outside the emulator lock, after bounded chunk copying.
-- ASCII input inspects wide-cell overlap directly in its writable screen span,
-  keeping history dispatch out of the output hot path. Reference fixtures and
-  batch/scalar differential tests preserve the existing write semantics.
+- ASCII input checks the edges of the destination before writing. Reference
+  fixtures and batch/scalar differential tests cover the write semantics.
 - `TermDamageIterator` reports damage on live rows below a scrolled viewport
   instead of truncating them at the display offset; entries stay shifted by the
   display offset and consumers filter rows outside their visible window.

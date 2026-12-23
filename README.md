@@ -85,11 +85,11 @@ An SSH terminal, a local terminal, Markdown notes and SFTP together in one tab. 
 
 ![Four-pane workspace combining SSH, a local terminal, notes and SFTP](docs/screenshots/mixed-workspace.png)
 
-### Session manager
+### Connection Manager
 
 Organize saved connections in groups and import them from SSH configuration or other clients.
 
-![Session manager with grouped demo connections](docs/screenshots/session-manager.png)
+![Connection Manager with grouped demo connections](docs/screenshots/session-manager.png)
 
 ### Terminal
 
@@ -148,7 +148,7 @@ Items marked *(plugin)* are installed from the Plugin Marketplace inside the app
 
 ### Workspace
 
-- Session Manager for searching, sorting, grouping, importing and exporting saved connections, with nested groups, tags, colors, icons and notes
+- Connection Manager for searching, sorting, grouping, importing and exporting saved connections, with nested groups, tags, colors, icons and notes
 - Import from `~/.ssh/config`, including `Match` blocks, `ProxyJump` chains and `RemoteCommand`, with imported hosts kept up to date
 - Import from SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell and XTerminal (SSH), with a preview before saving
 - Tab scopes that show all tabs, global pages, local terminals or a single server, while hidden sessions keep running
@@ -177,7 +177,8 @@ Items marked *(plugin)* are installed from the Plugin Marketplace inside the app
 - Native `tmux -CC` control mode with pane layouts and draggable dividers
 - Sync groups that send your typing to several terminals, and a command sender for text or hex with pacing, intervals and repeats
 - Quick Commands with groups, pinning, text, choice or secret parameters, and rules for which hosts they appear on
-- Session logs with filename templates, size and retention limits and optional ANSI codes, plus `.cast` recordings with a built-in player
+- [Session logs](docs/user-guide/en/desktop.md#session-logs) that update as you work, with filename templates, size and retention limits, and optional ANSI codes
+- `.cast` recordings with a built-in player
 - Copy, cut and paste that act on Vim, Neovim or Emacs selections, locally and in supported SSH sessions
 - Per-connection Backspace and Delete sequences and text encodings
 
@@ -377,7 +378,7 @@ Set `OXIDETERM_RENDER_PROFILE=compatibility` in the environment and start OxideT
 
 ### First steps
 
-1. Open the **Session Manager** and add a server, or import hosts from `~/.ssh/config`.
+1. Open the **Connection Manager** and add a server, or import hosts from `~/.ssh/config`.
 2. Connect to open a terminal.
 3. From the same server, open SFTP, port forwarding or the IDE.
 4. To use OxideSens, add an AI provider in **Settings**.

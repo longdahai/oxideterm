@@ -91,6 +91,9 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::TerminalMousePriority => SelectAnchorId::SettingsTerminalMousePriority,
             Self::TerminalRightClickAction => SelectAnchorId::SettingsTerminalRightClickAction,
             Self::TerminalSessionLogFileMode => SelectAnchorId::SettingsTerminalSessionLogFileMode,
+            Self::TerminalSessionLogSizeLimitPolicy => {
+                SelectAnchorId::SettingsTerminalSessionLogSizeLimitPolicy
+            }
             Self::TerminalCursorStyle => SelectAnchorId::SettingsTerminalCursorStyle,
             Self::TerminalBellStyle => SelectAnchorId::SettingsTerminalBellStyle,
             Self::RemoteShellIntegrationMode => SelectAnchorId::SettingsRemoteShellIntegrationMode,
@@ -139,6 +142,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             }
             Self::NetworkProxyProtocol => SelectAnchorId::SettingsNetworkProxyProtocol,
             Self::NetworkProxyAuth => SelectAnchorId::SettingsNetworkProxyAuth,
+            Self::AiProviderProxy(index) => SelectAnchorId::SettingsAiProviderProxy(index),
             Self::AiProviderTemplate => SelectAnchorId::SettingsAiProviderTemplate,
             Self::AiEmbeddingProvider => SelectAnchorId::SettingsAiEmbeddingProvider,
             Self::AiWebSearchProvider => SelectAnchorId::SettingsAiWebSearchProvider,

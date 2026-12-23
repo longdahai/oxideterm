@@ -12,7 +12,7 @@ use crate::screen::test::TermSize;
 use crate::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
 #[test]
-fn win32_input_mode_negotiates_reports_and_resets() {
+fn keyboard_input_modes_negotiate_report_and_reset() {
     struct Replies(std::cell::RefCell<Vec<String>>);
     impl EventListener for Replies {
         fn send_event(&self, event: Event) {
@@ -30,6 +30,16 @@ fn win32_input_mode_negotiates_reports_and_resets() {
     parser.advance(&mut term, b"\x1b[?9001h\x1bc\x1b[?9001$p");
     assert!(!term.mode().contains(TermMode::WIN32_INPUT));
     assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[?9001;2$y", "\x1b[?9001;1$y", "\x1b[?9001;2$y", "\x1b[?9001;2$y"]);
+    term.event_proxy.0.borrow_mut().clear();
+    parser.advance(&mut term, b"\x1b[?4m\x1b[>4;1m\x1b[?4m\x1b[>4;");
+    assert!(term.mode().contains(TermMode::MODIFY_OTHER_KEYS));
+    parser.advance(&mut term, b"2m\x1b[?4m");
+    assert!(term.mode().contains(TermMode::MODIFY_OTHER_KEYS_ALL));
+    parser.advance(&mut term, b"\x1b[>4n\x1b[?4m\x1b[>4;2m\x1b[>4m\x1b[?4m\x1b[>4;1m\x1bc\x1b[?4m");
+    assert!(!term.mode().intersects(TermMode::MODIFY_OTHER_KEYS | TermMode::MODIFY_OTHER_KEYS_ALL));
+    assert_eq!(*term.event_proxy.0.borrow(), [
+        "\x1b[>4;0m", "\x1b[>4;1m", "\x1b[>4;2m", "\x1b[>4;0m", "\x1b[>4;0m", "\x1b[>4;0m",
+    ]);
 }
 
 fn assert_batch_input_matches_scalar(
@@ -110,6 +120,20 @@ fn assert_batch_line_input_matches_scalar(
 fn batch_ascii_input_matches_scalar_wrapping_scrolling_and_style() {
     let size = TermSize::new(8, 3);
     assert_batch_input_matches_scalar(&size, "abcdef", |_| {});
+    // Cover both cut pairs, full interior pairs and the previous row's
+    // leading spacer, on compact as well as combining-mark rows.
+    for (start, text) in [(0, "abcdef"), (1, "abcdef"), (1, "a界b文"), (0, "界abc")] {
+        for combining in [false, true] {
+            assert_batch_input_matches_scalar(&size, text, |term| {
+                term.goto(0, 7);
+                for c in "甲乙丙丁".chars() {
+                    term.input(c);
+                    if combining { term.input('\u{301}'); }
+                }
+                term.goto(1, start);
+            });
+        }
+    }
     assert_batch_input_matches_scalar(&size, "0123456789abcdefghijklmnopqrstuvwxyz", |term| {
         term.grid.cursor.template.fg = Color::Indexed(42);
         term.grid.cursor.template.bg = Color::Indexed(17);
@@ -137,6 +161,18 @@ fn insert_and_delete_move_overlapping_spans_and_clear_with_current_background() 
     assert!(row.iter().skip(6).all(|cell| cell == Cell::from(Color::Indexed(37))));
     term.erase_chars(2);
     assert_eq!(text(&term.grid[Line(0)]), "ab  fg    ");
+
+    term.clear_line(ansi::LineClearMode::All);
+    let stamp = term.grid.history_revision();
+    term.erase_chars(3);
+    term.clear_line(ansi::LineClearMode::Right);
+    assert_eq!(term.grid.history_revision(), stamp);
+    assert!(term.grid[Line(0)].iter().all(|cell| cell == Cell::from(Color::Indexed(37))));
+    term.grid.cursor.template.bg = Cell::default().bg;
+    term.clear_line(ansi::LineClearMode::Right);
+    let row = &term.grid[Line(0)];
+    assert!(row.iter().take(2).all(|cell| cell == Cell::from(Color::Indexed(37))));
+    assert!(row.iter().skip(2).all(|cell| cell == Cell::default()));
 }
 
 #[test]
@@ -171,6 +207,39 @@ fn wide_pair_overwrite_repairs_both_neighbors_and_wraps_combining_text() {
     assert_eq!((glyph.c, glyph.flags, glyph.zerowidth()), ('語', Flags::WIDE_CHAR, Some(&['\u{301}'][..])));
     assert_eq!(row.cell(Column(1)).flags, Flags::WIDE_CHAR_SPACER);
     assert_eq!(term.grid.cursor.point, Point::new(Line(1), Column(2)));
+
+    // Erasing the head alone used to leave a spacer which erased the next
+    // packet's freshly written 'A'. Check the wire result, not just parity.
+    for edit in ["\x1b[1K", "\x1b[1J", "\x1b[X", "\x1b[P", "\x1b[C\x1b[@\r"] {
+        let input = format!("界\r{edit}ABCD");
+        for cut in 0..=input.len() {
+            let mut term = Term::new(Config::default(), &TermSize::new(8, 2), VoidListener);
+            let mut parser: ansi::Processor = ansi::Processor::new();
+            parser.advance(&mut term, &input.as_bytes()[..cut]);
+            parser.advance(&mut term, &input.as_bytes()[cut..]);
+            let row = &term.grid[Line(0)];
+            assert_eq!(row.iter().map(|cell| cell.c).collect::<String>(), "ABCD    ", "{edit:?} at {cut}");
+            assert!(row.iter().all(|c| !c.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)));
+        }
+    }
+    for edit in ["\x1b[K", "\x1b[J", "\x1b[X", "\x1b[P", "\x1b[@"] {
+        let mut term = Term::new(Config::default(), &TermSize::new(8, 2), VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, format!("A界B\x1b[3G{edit}").as_bytes());
+        let row = &term.grid[Line(0)];
+        assert_eq!(row.cell(Column(0)).c, 'A');
+        assert_eq!(row.cell(Column(1)).c, ' ', "{edit:?}");
+        assert!(row.iter().all(|c| !c.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)));
+    }
+    // A pre-existing orphan has no authority over its unrelated neighbor.
+    for text in ["X", "WXYZ"] {
+        let mut term = Term::new(Config::default(), &TermSize::new(8, 2), VoidListener);
+        term.input('a');
+        term.grid[Line(0)].cell_mut(Column(1)).flags.insert(Flags::WIDE_CHAR_SPACER);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        assert_eq!(term.grid[Line(0)].cell(Column(0)).c, 'a');
+    }
 }
 
 #[test]
@@ -255,6 +324,94 @@ fn batch_ascii_lines_match_scalar_scrolling_history_and_style() {
 }
 
 #[test]
+fn rep_matches_literal_input_across_wide_wraps_styles_and_cluster_boundaries() {
+    let size = TermSize::new(7, 3);
+    for (prefix, ch, count) in [
+        ("abc界\r\x1b[4G\x1b[32m", 'x', 31),
+        ("\x1b[58;5;9m", '界', 17),
+        ("\x1b(0", 'q', 12),
+        ("abcde\r\x1b[4h", 'X', 3),
+        ("\x1b[?7l", '界', 9),
+        ("A", '\u{301}', 4),
+        ("", '🇺', 5),
+    ] {
+        let make = || {
+            let config = Config { unicode_width_policy: UnicodeWidthPolicy::Grapheme, ..Config::default() };
+            let mut term = Term::new(config, &size, VoidListener);
+            let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+            parser.advance(&mut term, prefix.as_bytes());
+            (parser, term)
+        };
+        let (mut parser, mut actual) = make();
+        let (_, mut expected) = make();
+        let wire = format!("{ch}\x1b[{count}b");
+        let mut observed = String::new();
+        parser.advance_inner(&mut actual, wire.as_bytes(), Some(&wire), &mut observed);
+        assert_eq!(observed, ch.to_string());
+        for _ in 0..=count { expected.input(ch); }
+        // A subsequent mark must attach to the last repeated glyph.
+        actual.input('\u{301}');
+        expected.input('\u{301}');
+        assert_eq!(actual.grid.cursor, expected.grid.cursor, "{ch:?}");
+        assert_eq!(actual.history_size(), expected.history_size());
+        for i in -(expected.history_size() as i32)..3 {
+            assert_eq!(actual.grid[Line(i)], expected.grid[Line(i)], "{ch:?} row {i}");
+        }
+    }
+}
+
+#[test]
+fn batch_sgr_records_preserve_erase_colors_boundaries_and_rep() {
+    // A byte at a time forces the incremental CSI path instead of record lookahead.
+    let block = concat!(
+        "\x1b[48;2;7;8;9mcolored  \x1b[0m\r\n",
+        "prefix \x1b[38:2::12:34:56mcolored\x1b[m tail\r\n",
+        "\x1b[1;32mfinalZ\x1b[0m\r\n",
+    );
+    let stream = format!(
+        "{}\x1b[44mblue\r\n\x1b[0mclear\r\n\x1b[58;5;7m界\x1b[0m\r\n{}\x1b[3b",
+        block.repeat(5), block.repeat(8),
+    );
+    let make = || {
+        let mut term = Term::new(
+            Config { scrolling_history: 14, ..Config::default() }, &TermSize::new(32, 3), VoidListener,
+        );
+        term.goto(2, 0);
+        term.input_text("old界 remainder");
+        term.carriage_return();
+        term
+    };
+    let mut scalar = make();
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    for byte in stream.as_bytes() {
+        parser.advance(&mut scalar, std::slice::from_ref(byte));
+    }
+    for chunk in [stream.len(), 257, 131] {
+        let mut batch = make();
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let mut printable = String::new();
+        for bytes in stream.as_bytes().chunks(chunk) {
+            let valid = (chunk == stream.len()).then_some(stream.as_str());
+            parser.advance_inner(&mut batch, bytes, valid, &mut printable);
+        }
+        let plain = "colored  \r\nprefix colored tail\r\nfinalZ\r\n";
+        assert_eq!(printable, format!("{}blue\r\nclear\r\n界\r\n{}", plain.repeat(5), plain.repeat(8)));
+        assert_eq!(batch.grid.cursor, scalar.grid.cursor);
+        assert_eq!(batch.grid.scrolled_out_lines(), scalar.grid.scrolled_out_lines());
+        assert_eq!(batch.history_size(), scalar.history_size());
+        for i in -(scalar.history_size() as i32)..3 {
+            let row = &batch.grid[Line(i)];
+            let expected = &scalar.grid[Line(i)];
+            assert_eq!(row, expected, "chunk={chunk} line={i}");
+            assert_eq!(row.occupied_len(), expected.occupied_len());
+        }
+        assert_eq!(batch.grid[Line(-4)].cell(Column(8)).bg, Color::Spec(Rgb { r: 7, g: 8, b: 9 }));
+        assert_eq!(batch.grid[Line(-4)].cell(Column(9)), Cell::default());
+        assert_eq!(batch.grid[Line(2)].cell(Column(2)).c, 'Z');
+    }
+}
+
+#[test]
 fn batch_ascii_lines_match_scalar_without_scrollback() {
     let size = TermSize::new(6, 2);
     let config = Config { scrolling_history: 0, ..Config::default() };
@@ -329,6 +486,50 @@ fn char_width_fast_matches_unicode_width_for_all_scalars() {
 }
 
 #[test]
+fn placeholder_rows_follow_scroll_and_screen_switch_without_dirtying_plain_output() {
+    use graphics::GraphicsGridChange::Placeholders;
+    let mut term = Term::new(
+        Config { scrolling_history: 8, ..Config::default() }, &TermSize::new(20, 3), VoidListener,
+    );
+    let events = term.graphics_events();
+    term.grid.cursor.template.fg = Color::Indexed(42);
+    term.input_text("a\u{10eeee}中");
+    term.capture_graphics_placeholders();
+    assert!(events.drain().iter().any(|change| matches!(change,
+        Placeholders { alternate: false, line: 0, runs }
+            if runs.len() == 1 && runs[0].col == 1 && runs[0].image == 42)));
+
+    term.swap_alt();
+    term.input_text("alternate文字");
+    term.capture_graphics_placeholders();
+    assert!(!events.drain().iter().any(|change| matches!(change,
+        Placeholders { alternate: true, .. })));
+    term.swap_alt();
+    term.goto(2, 0);
+    term.capture_graphics_placeholders();
+    let _ = events.drain();
+    term.input_utf8_lines("1界\r\n2界\r\n", 2);
+    term.capture_graphics_placeholders();
+    assert!(!events.drain().iter().any(|change| matches!(change, Placeholders { .. })));
+    events.invalidate_placeholders();
+    term.capture_graphics_placeholders();
+    assert!(events.drain().iter().any(|change| matches!(change,
+        Placeholders { alternate: false, line: -2, runs }
+            if runs.len() == 1 && runs[0].image == 42)));
+
+    term.clear_screen(ansi::ClearMode::Saved);
+    term.input('\u{10eeee}');
+    term.capture_graphics_placeholders();
+    let _ = events.drain();
+    term.carriage_return();
+    term.input_text("中文");
+    term.capture_graphics_placeholders();
+    assert!(events.drain().iter().any(|change| matches!(change,
+        Placeholders { alternate: false, line: 2, runs } if runs.is_empty())));
+    assert!(!events.has_placeholders());
+}
+
+#[test]
 fn batch_utf8_lines_match_scalar_scrolling_history_and_style() {
     use crate::grid::CellView;
     use UnicodeWidthPolicy::{Codepoint, Grapheme};
@@ -337,6 +538,7 @@ fn batch_utf8_lines_match_scalar_scrolling_history_and_style() {
         "e\u{301} combining\r\n超长一行超过十六列宽度测试汉字\r\nend中文\r\n",
         "🇫🇷 👩\u{200d}💻\r\n\u{0605}x\r\nक\u{093e} \u{1100}가\r\n",
         "ЖΩ 🌿中\r\nעברית\r\nالعربية\r\nΔ🌐\r\n終わり\r\n",
+        "界éŁΔοκιμήЖ🚀\r\nα\u{301}Ж界\r\n\u{0605}Ω\r\nAБВΓΔE界\r\n",
     );
     // Cross several lookahead windows before and after a cluster.
     // Different records expose off-by-one history rotation.
@@ -369,14 +571,23 @@ fn batch_utf8_lines_match_scalar_scrolling_history_and_style() {
     // Combining marks follow a wide glyph at and before the right margin.
     let fragmented = concat!(
         "0\r\n1\r\na中b文c字d🚀界  \r\nA一B二C三D四E五\r\n2\r\n3\r\n",
+        "一a二b三c四d五e六f七g\r\n中a文b語c🚀d界e字\r\n",
         "12345678901234界\u{301}尾\r\n123456789012345界x\r\n",
         "12345678界\u{301}end\r\na中b文c字d🚀終e界\r\n",
     );
     // Independent glyphs outside the cheap ranges must remain batchable.
     let independent = measure_utf8_prefix("ЖΩ 🌿中", 7, true);
     assert_eq!((independent.text(), independent.cols, independent.wide_count), ("ЖΩ 🌿中", 7, 2));
+    let long = format!("first\r\n{}界a中b字c語d🚀\r\ntail\r\n", "p".repeat(251)).repeat(4);
+    let transitions = "a甲b乙c丙d丁e戊f己g庚h辛中文混排测试终端abcdefghij🚀Ω界\u{301}\r\n".repeat(8);
+    // Overflow the interval index, then alternate ambiguous narrow and
+    // wide scalars through the last bit of the tail and into the next span.
+    let tail = format!("a甲b乙c丙d丁e戊f己€中{}end\r\n", "€🚀中".repeat(12)).repeat(8);
+    let overflow = format!("{}end\r\n", "🚀€".repeat(40)).repeat(4);
     for (history, text, columns) in [0, 1, 5, 30].into_iter().flat_map(|h| {
-        [(h, text, 16), (h, windowed, 16), (h, wide_rows, 16), (h, log_rows, 48), (h, fragmented, 16)]
+        [(h, text, 16), (h, windowed, 16), (h, wide_rows, 16), (h, log_rows, 48),
+         (h, fragmented, 24), (h, fragmented, 16), (h, long.as_str(), 280),
+         (h, transitions.as_str(), 64), (h, tail.as_str(), 96), (h, overflow.as_str(), 160)]
     }) {
         let size = TermSize::new(columns, 3);
         for (styled, unicode_width_policy) in [

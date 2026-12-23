@@ -153,11 +153,12 @@ impl ConnectionFlowEntity {
     fn persist_ssh(
         &mut self,
         store: &mut ConnectionStore,
+        runtime: &oxideterm_ssh::NodeRuntimeStore,
         prefix: anyhow::Result<Vec<crate::form_state::NewConnectionProxyHop>>,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) -> Option<SavedConnectionRuntimeHandoff> {
-        let handoff = persist_ssh_form(self.form.form.as_mut()?, store, prefix, i18n);
+        let handoff = persist_ssh_form(self.form.form.as_mut()?, store, runtime, prefix, i18n);
         cx.notify();
         handoff
     }
@@ -355,8 +356,19 @@ impl ConnectionFlowEntity {
             return None;
         }
         let expected = (!duplicate).then_some(form.saved_identity).flatten();
+        let actions = if duplicate {
+            None
+        } else {
+            match form.login_editor.save(i18n) {
+                Ok(plan) => Some(plan),
+                Err(message) => {
+                    self.set_form_feedback(None, Some(message), cx);
+                    return None;
+                }
+            }
+        };
         match prepare_ssh_profile_update(form, store, &source, duplicate, i18n)
-            .and_then(|request| store.upsert_confirmed_profile_edit(request, expected))
+            .and_then(|request| store.upsert_profile_with_login_actions(request, expected, actions))
         {
             Ok(saved) => {
                 let reconnect_node = self
@@ -1018,6 +1030,7 @@ struct SavedConnectionRuntimeHandoff {
 fn persist_ssh_form(
     form: &mut NewConnectionForm,
     store: &mut ConnectionStore,
+    runtime: &oxideterm_ssh::NodeRuntimeStore,
     prefix: anyhow::Result<Vec<crate::NewConnectionProxyHop>>,
     i18n: &I18n,
 ) -> Option<SavedConnectionRuntimeHandoff> {
@@ -1081,7 +1094,30 @@ fn persist_ssh_form(
                 AuthMethod::password_secret(take_zeroizing_secret(&mut form.password))
             }
         });
-    match store.upsert_with_runtime_secrets(request) {
+    // A draft may outlive the node, or be edited to connect to another endpoint.
+    let source = form.host_tool_source_node.as_ref().and_then(|node| {
+        let live = runtime.metadata_snapshot(node)?;
+        if live.host != request.host
+            || live.port != request.port
+            || live.username != request.username
+        {
+            return None;
+        }
+        let (owner, overrides) = runtime.host_tool_preferences(node)?;
+        owner.is_none().then_some((node, overrides))
+    });
+    let saved = match source {
+        Some((node, overrides)) => {
+            store
+                .save_temporary_ssh_profile(request, overrides)
+                .map(|saved| {
+                    runtime.sync_host_tool_profile(node, store.get(&saved.0.id));
+                    saved
+                })
+        }
+        None => store.upsert_with_runtime_secrets(request),
+    };
+    match saved {
         Ok((connection, secrets)) => Some(SavedConnectionRuntimeHandoff {
             connection_id: connection.id,
             secrets,
@@ -1095,6 +1131,64 @@ fn persist_ssh_form(
             None
         }
     }
+}
+
+#[test]
+fn saving_a_temporary_node_binds_host_tool_overrides_only_to_its_new_profile() {
+    use oxideterm_settings::{HostToolChange, HostToolId};
+    use oxideterm_ssh::{NodeId, NodeRouter, SshConnectionRegistry};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.json");
+    let mut store = ConnectionStore::load(&path).unwrap();
+    let router = NodeRouter::new(SshConnectionRegistry::default());
+    let runtime = router.runtime_store();
+    let node = NodeId::new("temporary");
+    let i18n = I18n::default();
+    let mut config = SshConfig {
+        host: "compile.test".into(),
+        username: "ops".into(),
+        auth: AuthMethod::Agent,
+        ..Default::default()
+    };
+    config
+        .host_tool_preferences
+        .1
+        .set(HostToolId::Gpu, HostToolChange::Enabled(Some(false)))
+        .unwrap();
+    router.upsert_node(node.clone(), config);
+    let mut changed = form_for_runtime_node(&router, &node, "Different", true, &i18n).unwrap();
+    changed.host = "other.test".into();
+    let other =
+        persist_ssh_form(&mut changed, &mut store, &runtime, Ok(Vec::new()), &i18n).unwrap();
+    assert!(
+        store
+            .get(&other.connection_id)
+            .unwrap()
+            .options
+            .host_tool_overrides
+            .is_empty()
+    );
+    assert!(runtime.host_tool_preferences(&node).unwrap().0.is_none());
+
+    let mut form = form_for_runtime_node(&router, &node, "Build", true, &i18n).unwrap();
+    let saved = persist_ssh_form(&mut form, &mut store, &runtime, Ok(Vec::new()), &i18n).unwrap();
+    let (owner, _) = runtime.host_tool_preferences(&node).unwrap();
+    assert_eq!(owner.as_deref(), Some(saved.connection_id.as_str()));
+    store
+        .rename_connection(&saved.connection_id, "Renamed".into())
+        .unwrap();
+    let reloaded = ConnectionStore::load_read_only(&path).unwrap();
+    let profile = reloaded.get(&saved.connection_id).unwrap();
+    assert_eq!(profile.name, "Renamed");
+    assert_eq!(
+        profile
+            .options
+            .host_tool_overrides
+            .get(HostToolId::Gpu)
+            .enabled,
+        Some(false)
+    );
 }
 
 pub fn prepare_ssh_profile_update(
@@ -2280,19 +2374,18 @@ pub fn prepare_ftp_form(
         } else {
             FtpSecurity::Plain
         };
-        let mut profile = form
-            .ftp_profile_id
-            .as_deref()
-            .and_then(|id| store.get_ftp_profile(id))
-            .cloned()
-            .unwrap_or_else(|| {
-                FtpProfile::new(
-                    form.name.clone(),
-                    form.host.clone(),
-                    form.username.clone(),
-                    security,
-                )
-            });
+        let mut profile = match form.ftp_profile_id.as_deref() {
+            Some(id) => store
+                .get_ftp_profile(id)
+                .cloned()
+                .ok_or_else(|| i18n.t("modals.new_connection.ftp_profile_missing"))?,
+            None => FtpProfile::new(
+                form.name.clone(),
+                form.host.clone(),
+                form.username.clone(),
+                security,
+            ),
+        };
         profile.name = form.name.clone();
         profile.host = form.host.trim().into();
         profile.username = form.username.trim().into();
@@ -2324,51 +2417,54 @@ pub fn prepare_ftp_form(
         if form.password.contains(['\r', '\n', '\0']) {
             return Err(i18n.t("modals.new_connection.ftp_invalid"));
         }
-        profile.upstream_proxy =
-            saved_upstream_proxy_policy_from_form(form).map_err(|e| e.to_string())?;
-        let password = if form.password.is_empty() && profile.password_keychain_id.is_some() {
-            store
-                .get_ftp_password(&profile.id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default()
-        } else {
-            SecretString::from(std::mem::take(&mut form.password))
-        };
+        let connecting = action != NewConnectionSubmitAction::Save;
         let should_save =
             action != NewConnectionSubmitAction::Connect || form.ftp_profile_id.is_some();
-        let password = if should_save && form.save_password {
+        let unavailable = || i18n.t("modals.new_connection.ftp_password_unavailable");
+        let read_password = |store: &ConnectionStore, profile: &FtpProfile| {
+            store
+                .get_ftp_password(&profile.id)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)
+        };
+        // An intentionally empty password is valid. A missing or replaced reference
+        // from an open editor must not turn into either an empty login or a new secret.
+        if form.password.is_empty()
+            && form.saved_password_keychain_id != profile.password_keychain_id
+            && (connecting || form.save_password)
+        {
+            return Err(unavailable());
+        }
+        let reuse = form.password.is_empty() && profile.password_keychain_id.is_some();
+        let saved = (reuse && connecting)
+            .then(|| read_password(store, &profile))
+            .transpose()?;
+        // Do not consume a typed proxy password until the saved FTP secret is available.
+        profile.upstream_proxy = saved_upstream_proxy_policy_from_form(form)
+            .map_err(|_| i18n.t("modals.new_connection.ftp_proxy_failed"))?;
+        let mut password =
+            saved.unwrap_or_else(|| SecretString::from(std::mem::take(&mut form.password)));
+        if should_save {
+            let replace = form.save_password && !reuse;
             profile = store
                 .upsert_ftp_profile(SaveFtpProfileRequest {
                     profile,
-                    password: Some(password),
-                    clear_password: false,
+                    password: replace.then(|| std::mem::take(&mut password)),
+                    clear_password: !form.save_password,
                 })
-                .map_err(|e| e.to_string())?;
-            store
-                .get_ftp_password(&profile.id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default()
-        } else {
-            if should_save {
-                profile = store
-                    .upsert_ftp_profile(SaveFtpProfileRequest {
-                        profile,
-                        password: None,
-                        clear_password: true,
-                    })
-                    .map_err(|e| e.to_string())?;
+                .map_err(|_| i18n.t("modals.new_connection.ftp_save_failed"))?;
+            form.ftp_profile_id = Some(profile.id.clone());
+            form.saved_password_keychain_id = profile.password_keychain_id.clone();
+            if replace && connecting {
+                password = read_password(store, &profile)?;
             }
-            password
-        };
+        }
         let proxy = oxideterm_session_adapter::upstream_proxy_config_from_saved_policy(
             store,
             settings,
             &profile.upstream_proxy,
-        )?;
-        if should_save {
-            form.ftp_profile_id = Some(profile.id.clone());
-            form.saved_password_keychain_id = profile.password_keychain_id.clone();
-        }
+        )
+        .map_err(|_| i18n.t("modals.new_connection.ftp_proxy_failed"))?;
         let options = oxideterm_ftp::ConnectOptions {
             host: profile.host.clone(),
             port: profile.port,

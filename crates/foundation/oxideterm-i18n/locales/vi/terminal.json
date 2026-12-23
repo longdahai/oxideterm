@@ -146,7 +146,8 @@
       "clear_screen": "Xóa màn hình",
       "copy_edit_submenu": "Sao chép & chỉnh sửa",
       "commands_submenu": "Khối lệnh",
-      "session_view_submenu": "Phiên & hiển thị"
+      "session_view_submenu": "Phiên & hiển thị",
+      "encoding_submenu": "Mã hóa"
     },
     "modem": {
       "timeout": "Thiết bị bên kia không phản hồi kịp thời. Hãy khởi động chương trình truyền tệp trên thiết bị đó rồi thử lại.",
@@ -235,7 +236,10 @@
       "stop": "Dừng nhật ký phiên",
       "open_file": "Mở nhật ký hiện tại",
       "open_directory": "Mở thư mục nhật ký",
-      "open_failed": "Không thể mở nhật ký phiên"
+      "open_failed": "Không thể mở nhật ký phiên",
+      "save_output_to_file": "Lưu đầu ra phiên ra tệp...",
+      "output_saved": "Đã lưu đầu ra terminal",
+      "output_save_failed": "Không thể lưu đầu ra terminal"
     },
     "highlight_override": {
       "title": "Tô sáng",
@@ -746,6 +750,9 @@
       "timestamps": "Dấu thời gian dòng",
       "long_line": "Xem dòng dài",
       "back": "Quay lại"
+    },
+    "encoding_hint": {
+      "detected": "Phát hiện đầu ra không phải UTF-8"
     }
   },
   "search": {

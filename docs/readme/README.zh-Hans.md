@@ -85,11 +85,11 @@ OxideTerm 是一款免费开源的原生 SSH 客户端，支持 macOS、Windows 
 
 ![组合 SSH、本地终端、笔记和 SFTP 的四窗格工作区](../../docs/screenshots/mixed-workspace.png)
 
-### 会话管理器
+### 连接管理器
 
 按分组整理已保存的连接，也可以从 SSH 配置或其他客户端导入。
 
-![按分组展示演示连接的会话管理器](../../docs/screenshots/session-manager.png)
+![连接管理器中的演示主机分组](../../docs/screenshots/session-manager.png)
 
 ### 终端
 
@@ -148,7 +148,7 @@ OxideTerm 会列出服务器上正在监听的端口。点一下就能转发其�
 
 ### 工作区
 
-- 会话管理器：搜索、排序、分组、导入和导出已保存的连接，支持嵌套分组、标签、颜色、图标和备注
+- 连接管理器：搜索、排序、分组、导入和导出已保存的连接，支持嵌套分组、标签、颜色、图标和备注
 - 从 `~/.ssh/config` 导入，支持 `Match` 块、`ProxyJump` 链和 `RemoteCommand`，导入的主机会随配置文件保持更新
 - 从 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal（SSH）导入，保存前可预览
 - 标签页范围：只显示全部标签页、全局页面、本地终端或某一台服务器，隐藏的会话照常运行
@@ -177,7 +177,8 @@ OxideTerm 会列出服务器上正在监听的端口。点一下就能转发其�
 - 原生 `tmux -CC` 控制模式，支持窗格布局和可拖动的分隔线
 - 同步组可以把你的输入同时发到多个终端；命令发送器能按节奏、间隔和重复次数发送文本或十六进制数据
 - 快捷命令支持分组、置顶、文本/选项/保密参数，以及控制在哪些主机上显示的规则
-- 会话日志支持文件名模板、大小和保留期限以及可选的 ANSI 控制码；另有 `.cast` 录制和内置播放器
+- [会话日志](../user-guide/zh-Hans/desktop.md#会话日志)在连接期间自动写入文件，支持文件名模板、大小上限和保留期限，可选保留 ANSI 控制码
+- 支持 `.cast` 录制和内置播放器回放
 - 复制、剪切和粘贴可以直接作用于 Vim、Neovim 或 Emacs 中的选区，本地和受支持的 SSH 会话都能用
 - 按连接设置 Backspace 和 Delete 键发送的序列以及文本编码
 
@@ -379,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### 快速上手
 
-1. 打开 **会话管理器** 添加服务器，或从 `~/.ssh/config` 导入主机。
+1. 打开 **连接管理器** 添加服务器，或从 `~/.ssh/config` 导入主机。
 2. 连接服务器，打开终端。
 3. 在同一台服务器上打开 SFTP、端口转发或 IDE。
 4. 如需使用 OxideSens，请在 **设置** 中添加 AI 服务商。

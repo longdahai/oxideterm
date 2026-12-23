@@ -38,6 +38,9 @@ impl WorkspaceApp {
         &self,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        if self.settings_store.settings().sidebar_ui.zen_mode {
+            return div().flex_none();
+        }
         div().flex_none().on_mouse_down(
             MouseButton::Right,
             Self::sidebar_placement_menu_listener(cx),
@@ -276,12 +279,44 @@ impl WorkspaceApp {
 }
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn shell_environment(&self) -> ShellEnvironment {
+    pub(in crate::workspace) fn shell_environment(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> ShellEnvironment {
+        let notices = &self.notification_center.notifications;
+        let settings = self.settings_store.settings();
+        let zen_mode = settings.sidebar_ui.zen_mode;
+        let ai = settings.ai.enabled;
+        let unread = self.rails.left.hidden()
+            && !notices.dnd_enabled
+            && notices.unread_count != 0
+            && notices.entries.iter().any(|entry| {
+                let duplicate = ai
+                    && entry.kind == WorkspaceNotificationKind::Agent
+                    && entry.dedupe_key.as_deref().is_some_and(|key| {
+                        key.starts_with("agent-attention:")
+                            && (key.ends_with(":ai.agents.approval")
+                                || key.ends_with(":ai.questions.waiting"))
+                    });
+                !duplicate
+                    && entry.status == oxideterm_notification_center::NotificationStatus::Unread
+            });
         ShellEnvironment {
-            swap_sidebars: self.settings_store.settings().sidebar_ui.swap_sidebars,
+            swap_sidebars: settings.sidebar_ui.swap_sidebars,
+            attention: [
+                !self.detached_local_terminals.is_empty() || unread,
+                ai && self.ai.state.read(cx).sidebar_attention(),
+            ],
+            tab_leading_inset: if cfg!(target_os = "macos") && zen_mode && !window.is_fullscreen() {
+                self.tokens.metrics.titlebar_label_x()
+            } else {
+                0.
+            },
             tokens: self.tokens,
             i18n: self.i18n.clone(),
-            zen_mode: self.settings_store.settings().sidebar_ui.zen_mode,
+            zen_mode,
+            tabbar_visible: !zen_mode || settings.appearance.zen_mode_keep_tabbar,
             chrome_locked: self.onboarding_disclaimer_locked(),
             chrome_background: self.workspace_chrome_background(self.tokens.ui.shell_bg()),
             divider: self.workspace_chrome_divider(),
@@ -296,6 +331,9 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> ShellContent {
         self.advance_theme_transition(window, cx);
+        self.rails
+            .fit(window.viewport_size().width.into(), &self.tokens);
+        self.rails.remember_focus(window, cx);
         let window_id = window.window_handle().window_id();
         let previous_tab = self.active_tab_id(cx);
         self.sync_tab_scope(cx);
@@ -509,10 +547,9 @@ impl WorkspaceApp {
                 )
             })
         };
-        let environment = self.shell_environment();
-        let settings = self.settings_store.settings();
+        let environment = self.shell_environment(window, cx);
         let zen_mode = environment.zen_mode;
-        let tabbar_visible = !zen_mode || settings.appearance.zen_mode_keep_tabbar;
+        let tabbar_visible = environment.tabbar_visible;
         let titlebar_visible = self.window_titlebar_visible(window);
         let effective_titlebar_height = self.window_titlebar_height(window);
         let sidebar_resize_cursor_active =
@@ -524,6 +561,9 @@ impl WorkspaceApp {
 
         let mut key_context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add(oxideterm_gpui_shell::shortcuts::WORKSPACE_CONTEXT);
+        if let Some(keys) = cx.try_global::<crate::keybindings::TerminalCtrlKeys>() {
+            keys.extend_context(&mut key_context);
+        }
         #[cfg(target_os = "macos")]
         if self
             .settings_views
@@ -648,7 +688,14 @@ impl WorkspaceApp {
                 cx.stop_propagation();
                 return;
             }
-            if this.audit.read(cx).owns_keyboard(window) {
+            if this.audit.read(cx).owns_keyboard(window)
+                || this
+                    .host_tools_panel
+                    .read(cx)
+                    .toolbar()
+                    .read(cx)
+                    .owns_keyboard(window)
+            {
                 return;
             }
             if this.search_editor_focused(window, cx) {
@@ -743,6 +790,9 @@ impl WorkspaceApp {
             } else if this.handle_cloud_sync_select_key(event, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
+            } else if crate::keybindings::TerminalCtrlKeys::forwards(&event.keystroke, window, cx) {
+                // Let the original event bubble to the focused pane, including repeat and IME flags.
+                return;
             } else if !this.command_palette.read(cx).is_open()
                 && this
                     .settings_workspace
@@ -787,6 +837,22 @@ impl WorkspaceApp {
                 window.prevent_default();
                 cx.stop_propagation();
             } else if this.handle_transient_workspace_overlay_escape(event, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if event.keystroke.key == "escape"
+                && this.rails.overlay().is_some()
+                && !this.ai.state.read(cx).sidebar_keyboard_target_focused()
+                && !matches!(
+                    this.active_ime_target(cx),
+                    Some(ime::WorkspaceImeTarget::ActiveSessionSearch)
+                )
+                && this.active_session_manager_input(cx).is_none()
+                && !this.sftp_input_owns_keys(cx)
+                && !this.session_sort_menu_open
+                && this.context_tools_menu.is_none()
+            {
+                this.dismiss_sidebar_overlay(cx);
+                this.rails.restore_focus(&this.focus_handle, window, cx);
                 window.prevent_default();
                 cx.stop_propagation();
             } else if this.handle_privilege_prompt_helper_key(event, window, cx) {
@@ -881,7 +947,7 @@ impl WorkspaceApp {
                 let _ = this.handle_graphics_key(event, cx);
                 window.prevent_default();
                 cx.stop_propagation();
-            } else if this.sftp_view().read(cx).focused_input().is_some()
+            } else if this.sftp_input_owns_keys(cx)
                 || this
                     .active_content_tab(cx)
                     .is_some_and(|tab| tab.kind == TabKind::Sftp)
@@ -968,9 +1034,7 @@ impl WorkspaceApp {
             MouseButton::Left,
             cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                 this.release_active_remote_desktop_inputs(cx);
-                this.dismiss_transient_workspace_overlays_from_outside_pointer(window, cx);
-                this.blur_text_inputs(cx);
-                this.clear_read_only_ime_selection(cx);
+                this.dismiss_workspace_overlays_and_blur_inputs(window, cx);
             }),
         )
         .on_mouse_down(
@@ -1309,18 +1373,31 @@ impl WorkspaceApp {
                 this.go_to_tab(8, window, cx);
             }))
         });
-        let title_row = titlebar_visible.then(|| self.render_title_bar(window, cx));
-        let left_rail = (!zen_mode).then(|| self.render_activity_bar(&environment, cx));
-        let left_body = (!zen_mode && self.rails.left.mounted())
+        let title_row = titlebar_visible.then(|| self.render_title_bar(window, &environment, cx));
+        let left_rail = self
+            .rails
+            .left
+            .rail_mounted()
+            .then(|| self.render_activity_bar(&environment, cx));
+        let left_body = self
+            .rails
+            .left
+            .mounted()
             .then(|| self.render_sidebar_region(window, cx));
         let left_panel = self.rails.left.present(
             left_body,
             !self.rails.left.collapsed(),
             &environment,
-            effective_titlebar_height,
+            effective_titlebar_height
+                + if self.rails.left.floating() && tabbar_visible {
+                    self.tokens.metrics.tabbar_height
+                } else {
+                    0.
+                },
             cx,
         );
-        let (tab_bar, content) = self.render_tab_groups(content, tabbar_visible, window, cx);
+        let (tab_bar, content) =
+            self.render_tab_groups(content, tabbar_visible, &environment, window, cx);
         let owner = cx.entity().downgrade();
         // Both columns must finish measuring before a drag target can be invalidated.
         let content = div()
@@ -1332,18 +1409,29 @@ impl WorkspaceApp {
                 });
             })
             .into_any_element();
-        let right_body = (!zen_mode && self.rails.right.mounted())
+        let right_body = self
+            .rails
+            .right
+            .mounted()
             .then(|| self.render_context_right_sidebar_frame(cx));
         let right_visible = self.context_sidebar_visible();
         let right_panel = self.rails.right.present(
             right_body,
             right_visible,
             &environment,
-            effective_titlebar_height,
+            effective_titlebar_height
+                + if self.rails.right.floating() && tabbar_visible {
+                    self.tokens.metrics.tabbar_height
+                } else {
+                    0.
+                },
             cx,
         );
-        let right_rail =
-            (!zen_mode).then(|| self.render_context_activity_bar(window, &environment, cx));
+        let right_rail = self
+            .rails
+            .right
+            .rail_mounted()
+            .then(|| self.render_context_activity_bar(window, &environment, cx));
         let rail = |body| {
             self.sidebar_placement_menu_target(cx)
                 .h_full()
@@ -1381,7 +1469,7 @@ impl WorkspaceApp {
                 root.child(self.zen_exit.hot_zone(top, cx))
                     .when(self.zen_exit.visible(), |root| {
                         let shortcut = tabs::effective_shortcut_label("app.zenMode", &self.settings_store.settings().keybindings.overrides).unwrap_or_default();
-                        let pill = self.zen_exit.pill(top, &root.environment, shortcut, cx);
+                        let pill = self.zen_exit.pill(top, &root.environment, shortcut, &self.rails, cx);
                         root.child(pill)
                     })
             })

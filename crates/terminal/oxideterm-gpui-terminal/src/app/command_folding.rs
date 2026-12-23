@@ -42,8 +42,15 @@ impl FoldMarkerRotation {
     }
 }
 
+struct FoldedMatches {
+    source: std::sync::Weak<[TerminalSearchMatch]>,
+    history: usize,
+    hits: Arc<[TerminalSearchMatch]>,
+}
+
 #[derive(Default)]
 pub(super) struct CommandFolding {
+    search: Option<Box<FoldedMatches>>,
     // Pane-local presentation state; the emulator, recording and copied output stay intact.
     collapsed: HashSet<String>,
     ranges: Vec<FoldedOutput>,
@@ -57,6 +64,7 @@ pub(super) struct CommandFolding {
 impl CommandFolding {
     pub(super) fn release_snapshot(&mut self) {
         self.snapshot = None;
+        self.search = None;
     }
 
     pub(super) fn snapshot(&self) -> Option<&TerminalSnapshot> {
@@ -242,6 +250,7 @@ impl TerminalPane {
                 self.smooth_scroll_snapshot_cache = None;
                 self.command_marks_render_cache_dirty = true;
             }
+            self.command_folding.search = None;
             self.command_folding.ranges.clear();
             self.command_folding.snapshot = None;
             return;
@@ -251,6 +260,7 @@ impl TerminalPane {
                 self.smooth_scroll_snapshot_cache = None;
                 self.command_marks_render_cache_dirty = true;
             }
+            self.command_folding.search = None;
             self.command_folding.ranges.clear();
             self.command_folding.snapshot = None;
             return;
@@ -299,6 +309,7 @@ impl TerminalPane {
             return;
         }
         if self.command_folding.ranges != ranges {
+            self.command_folding.search = None;
             self.smooth_scroll_snapshot_cache = None;
             self.command_marks_render_cache_dirty = true;
         }
@@ -314,6 +325,7 @@ impl TerminalPane {
         if !self.command_folding.ranges.is_empty() && self.command_folding.snapshot.is_none() {
             // A background parser moved the buffer during segment reads. Render the
             // coherent original frame and refresh, rather than hiding unrelated rows.
+            self.command_folding.search = None;
             self.command_folding.ranges.clear();
             self.command_marks_render_cache_dirty = true;
             self.snapshot_dirty = true;
@@ -593,13 +605,21 @@ impl TerminalPane {
     }
 
     pub(super) fn displayed_search_matches(
-        &self,
+        &mut self,
         matches: Arc<[TerminalSearchMatch]>,
     ) -> Arc<[TerminalSearchMatch]> {
-        if !self.folding_active() {
+        if !self.folding_active() || matches.is_empty() {
+            self.command_folding.search = None;
             return matches;
         }
-        matches
+        let history = self.snapshot.scrollback_lines;
+        if let Some(cache) = &self.command_folding.search
+            && cache.history == history
+            && std::ptr::eq(cache.source.as_ptr(), Arc::as_ptr(&matches))
+        {
+            return cache.hits.clone();
+        }
+        let hits: Arc<[TerminalSearchMatch]> = matches
             .iter()
             .cloned()
             .map(|mut found| {
@@ -618,7 +638,13 @@ impl TerminalPane {
                 found.line = self.displayed_grid_line(found.line);
                 found
             })
-            .collect()
+            .collect();
+        self.command_folding.search = Some(Box::new(FoldedMatches {
+            source: Arc::downgrade(&matches),
+            history,
+            hits: hits.clone(),
+        }));
+        hits
     }
 
     pub(super) fn displayed_command_mark(
@@ -1232,6 +1258,7 @@ mod semantic_context_tests {
 
             let before = pane.displayed_snapshot().lines.iter().map(|line| line.text()).collect::<Vec<_>>();
             pane.set_render_cache_visible(false, cx);
+            assert_eq!(pane.smooth_scroll_offset_px, gpui::px(0.0));
             assert!(pane.smooth_scroll_snapshot_cache.is_none());
             assert!(pane.command_folding.snapshot().is_none());
             pane.set_render_cache_visible(true, cx);
@@ -1241,8 +1268,21 @@ mod semantic_context_tests {
                 before
             );
 
-            let _ = pane.render_snapshot_for_smooth_scroll();
+            // Hiding ends interpolation. A new fractional gesture needs overscan again.
+            pane.handle_scroll(
+                &gpui::ScrollEvent {
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(4.0))),
+                    touch_phase: gpui::TouchPhase::Started,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let (restored, _, _) = pane.render_snapshot_for_smooth_scroll();
             assert!(pane.smooth_scroll_snapshot_cache.is_some());
+            assert_eq!(
+                restored.lines.iter().map(|line| line.text()).collect::<Vec<_>>(),
+                first_overscan.lines.iter().map(|line| line.text()).collect::<Vec<_>>()
+            );
             pane.toggle_command_fold("cmd-fold", cx);
             assert!(pane.smooth_scroll_snapshot_cache.is_none());
         });

@@ -15,7 +15,7 @@ pub(super) struct SessionDisplay<'a> {
     pub(super) line_endings: Option<(&'a mut LineEndingIngress, SerialLineEnding)>,
     pub(super) prompts: Option<&'a mut crate::privilege_prompt::TerminalPrivilegePromptStream>,
     pub(super) recording: Option<&'a oxideterm_audit::RecordingSink>,
-    pub(super) emit_output: bool,
+    pub(super) capture: crate::OutputCapture,
 }
 
 /// Host notices are complete UTF-8, not wire fragments. Keep them separate
@@ -25,9 +25,25 @@ pub(super) fn display_notice(
     term: &FairMutex<Term<LocalEventListener>>,
     events: &mut Vec<TerminalEvent>,
     bytes: &[u8],
+    capture: crate::OutputCapture,
 ) {
     TerminalEngine::dispatch_notice(&mut term.lock(), bytes, |parser, term, bytes| {
-        shell.advance(parser, term, bytes, |event| events.push(event));
+        if !capture.printable && !capture.raw {
+            shell.advance(parser, term, bytes, |event| events.push(event));
+            return;
+        }
+        let wire = shell.advance_display(
+            parser,
+            term,
+            oxideterm_terminal_engine::ShellInput::new(bytes, None, None),
+            capture.raw,
+            None,
+            capture.printable,
+            &mut crate::output::Delivery::new(None, &mut |event| events.push(event)),
+        );
+        if !wire.is_empty() {
+            events.push(TerminalEvent::Output(wire));
+        }
     });
 }
 
@@ -35,11 +51,23 @@ impl SessionDisplay<'_> {
     /// Return protocol replies in wire order, after releasing the grid lock.
     #[must_use]
     pub(super) fn dispatch(
+        self,
+        engine: &mut TerminalEngine,
+        grid: &FairMutex<Term<LocalEventListener>>,
+        resize: TerminalResize,
+        input: Input<'_>,
+        record: impl FnMut(&[u8]),
+    ) -> Vec<Vec<u8>> {
+        self.dispatch_with_login(engine, grid, resize, input, None, record)
+    }
+
+    pub(super) fn dispatch_with_login(
         mut self,
         engine: &mut TerminalEngine,
         grid: &FairMutex<Term<LocalEventListener>>,
         resize: TerminalResize,
         input: Input<'_>,
+        login: Option<&mut crate::login::Run>,
         mut record: impl FnMut(&[u8]),
     ) -> Vec<Vec<u8>> {
         let size = TerminalSize {
@@ -51,12 +79,17 @@ impl SessionDisplay<'_> {
         let mut local_decoder = None;
         if matches!(input, Input::Local(_)) {
             self.recording = None;
-            self.emit_output = false;
+            self.capture = crate::OutputCapture::default();
             if let Some((_, decoder)) = &self.decoder {
                 local_decoder = Some(TerminalOutputDecoder::new(decoder.encoding()));
             }
         }
         let mut replies = Vec::new();
+        let mut emit = |event| self.events.push(event);
+        let mut delivery = crate::output::Delivery::new(self.triggers, &mut emit);
+        if !matches!(input, Input::Local(_)) {
+            delivery.login = login;
+        }
         let mut term = grid.lock();
         engine.dispatch(
             &mut term,
@@ -77,7 +110,7 @@ impl SessionDisplay<'_> {
                         let (hint, checked) = detector.observe_checked(bytes);
                         valid = checked;
                         if let Some(hint) = hint {
-                            self.events.push(TerminalEvent::EncodingHint(hint));
+                            delivery.emit(TerminalEvent::EncodingHint(hint));
                         }
                         decoder.decode_to_utf8_bytes(bytes)
                     } else {
@@ -91,41 +124,43 @@ impl SessionDisplay<'_> {
                         decoded = Cow::Owned(ingress.normalize(&decoded, *ending));
                         valid = None;
                     }
-                    if let Some(stream) = &mut self.triggers {
-                        let matched = |m| self.events.push(TerminalEvent::TriggerMatched(m));
-                        match valid {
-                            Some(text) => stream.observe_validated(text, matched),
-                            None => stream.observe_bytes(&decoded, matched),
-                        }
-                    }
-                    if let Some(prompts) = &mut self.prompts {
-                        let changes = match valid {
-                            Some(text) => prompts.observe_validated(text),
-                            None => prompts.observe(&decoded),
-                        };
-                        for change in changes {
-                            self.events.push(TerminalEvent::PrivilegePrompt(change));
-                        }
-                    }
-                    let emit = |event| self.events.push(event);
-                    let capture = self.emit_output
+                    let input = oxideterm_terminal_engine::ShellInput::new(&decoded, valid, proof);
+                    let capture = self.capture.raw
                         || self
                             .recording
                             .is_some_and(oxideterm_audit::RecordingSink::is_enabled);
-                    let input = oxideterm_terminal_engine::ShellInput::new(&decoded, valid, proof);
-                    let output = self
-                        .shell
-                        .advance_observed(parser, term, input, capture, emit);
+                    let output = self.shell.advance_display(
+                        parser,
+                        term,
+                        input,
+                        capture,
+                        self.prompts.as_deref_mut(),
+                        self.capture.printable,
+                        &mut delivery,
+                    );
                     if !output.is_empty() {
                         record(&output);
-                        if self.emit_output {
-                            self.events.push(TerminalEvent::Output(output));
+                        if self.capture.raw {
+                            delivery.emit(TerminalEvent::Output(output));
                         }
                     }
+                }
+                Dispatch::Flush { parser, term } => {
+                    self.shell.advance_display(
+                        parser,
+                        term,
+                        oxideterm_terminal_engine::ShellInput::sync_flush(),
+                        false,
+                        self.prompts.as_deref_mut(),
+                        self.capture.printable,
+                        &mut delivery,
+                    );
                 }
                 Dispatch::Reply(bytes) => replies.push(bytes),
             },
         );
+        drop(term);
+        delivery.finish();
         replies
     }
 }

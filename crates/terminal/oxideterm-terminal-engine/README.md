@@ -11,7 +11,7 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
                     ↓                 ↓
                     ↓       oxideterm-terminal-graphics
                     ↓                 ↓
-                  oxideterm-terminal-engine-core → VTE（内部解析实现）
+                  oxideterm-terminal-engine-core → 内置字节解析器
                     ↑
         oxideterm-pty（仅原生进程与 PTY）
 ```
@@ -25,7 +25,7 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 ## 输入与分派（E1）
 
 - 在持有对应网格时调用 `TerminalEngine::dispatch`。普通输入使用 `Input::Bytes`；本地 PTY 可在锁外调用 `prepare_input`。将返回的 `Prepared` 或 `Ordered` 交给同一引擎一次，后者表示预检已完成，不再重试。图形事件先更新网格光标；引擎分派文字和有序回复。
-- 文本段在回调内完成字符集转换和触发器观察。具有 Shell 集成的流通过 `TerminalParser::advance_shell` 处理元数据、历史坐标与录制，宿主只持久化过滤后的输出。Web 与已分离的内部 ANSI 序列使用 `TerminalParser::advance`。回复由原通道按序发回。
+- 文本段在回调内完成字符集转换。具有 Shell 集成的流通过 `TerminalParser::advance_shell_observed` 处理元数据、历史坐标与录制，宿主只持久化过滤后的输出。Web 与已分离的内部 ANSI 序列使用 `TerminalParser::advance`。回复由原通道按序发回。
 - 宿主用 `sync_deadline` 安排唤醒。正常输入、空唤醒和明确的同步提交不同；到期或 EOF 用 `Input::Flush`，不再次执行传输过滤。短读、失焦、隐藏或线程交接均不重建解析器。SSH 重连重置流，回放重置重建引擎，tmux 每个窗格独立。
 
 ## 新增输入源时接在哪里
@@ -39,7 +39,7 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 
 [解析器](core/src/parser.rs)只向宿主借出 OSC 负载。宿主处理后标记 `handled`；普通未处理的 OSC 按原字节送入 ANSI。私有 OSC 7719 无论能否识别或是否跨片，都不进入录制或 ANSI。图形和文本按[分派器](src/dispatch.rs)的同步回调顺序消费，禁止保存借用片段或在回调中等待传输。
 
-验收时核对显示链中只有引擎构造 ANSI 处理器，测试分片、同步末帧、图文光标顺序、私有 OSC 过滤与快照等价。日志文本提取器和基准中的底层参照不属于显示流。
+验收时核对显示链中只有引擎构造 ANSI 处理器，测试分片、同步末帧、图文光标顺序、私有 OSC 过滤与快照等价。单独接收原始字节的日志接口和基准中的底层参照不属于显示流。
 
 ## 屏幕和历史（E2）
 
@@ -63,13 +63,15 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 
 ## 外部依赖（E5）
 
-屏幕、历史、事件、选区和锁来自引擎；[显示属性](attributes/src/lib.rs)由解析器、图形和快照共同引用，不在单元格热路径做转换。[流观察器](core/src/stream.rs)只向日志提供可打印文本，向 Mosh 状态同步提供控制序列与 UTF-8 边界。解析器对象和回调协议留在引擎内部。
+屏幕、历史、事件、选区和锁来自引擎；[显示属性](attributes/src/lib.rs)由解析器、图形和快照共同引用，不在单元格热路径做转换。[流观察器](core/src/stream.rs)将 ANSI 已提交的文本和行尾索引借给触发器、提权提示和纯文本日志，向 Mosh 状态同步提供控制序列与 UTF-8 边界。解析器对象和回调协议留在引擎内部。
 
-[原生 PTY](../oxideterm-pty/src/lib.rs)保留 Unix、ConPTY、子进程退出和轮询令牌。桌面会话负责调度它，Web 不依赖它。VTE 仍是引擎内部使用的解析器，变更见[清单](../../vendor/vte/OXIDETERM_PATCHES.md)。
+[原生 PTY](../oxideterm-pty/src/lib.rs)保留 Unix、ConPTY、子进程退出和轮询令牌。桌面会话负责调度它，Web 不依赖它。Engine Core 和 [Fernomade](../../fernomade/state/UPSTREAM.md) 共用字节解析器，屏幕模型各自独立。来源与变更见[清单](UPSTREAM.md)。
 
 ## ANSI 控制语义（E6–E10）
 
-`TerminalParser` 持有 [ANSI Processor](core/src/ansi/processor.rs)。VTE 负责字节状态机、跨片 UTF-8、参数和批量扫描；Processor 将回调解释为 [Handler](core/src/ansi/handler.rs) 操作，由[屏幕](core/src/screen/handler.rs)执行。本地终端、参考用例和历史基准使用同一套控制语义。修改控制语义时从 [ansi](core/src/ansi/mod.rs) 入手，不需要修改 VTE。
+`TerminalParser` 持有 [ANSI Processor](core/src/ansi/processor.rs)。[字节解析器](core/src/parser/backend.rs)负责流式扫描、跨片恢复与批量分派，通过引擎的借用式事件和参数接口分派。Processor 将事件解释为 [Handler](core/src/ansi/handler.rs) 操作，由[屏幕](core/src/screen/handler.rs)执行。本地终端、参考用例和历史基准使用同一套控制语义。修改控制语义时从 [ansi](core/src/ansi/mod.rs) 入手。
+
+[字节解析器兼容合同](PARSER_CONTRACT.md)列出 P0–P8 的状态归属、快路径、录制差分与工作区依赖检查方法。
 
 | 控制序列 | 处理范围 |
 | --- | --- |
@@ -79,10 +81,12 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 | [OSC](core/src/ansi/osc.rs) | 标题 0/2、调色板 4/104、超链接 8、动态颜色 10–12/110–112、光标形状 50、受原有权限限制的剪贴板 52 |
 | 专用协议 | 图形入口按顺序处理受支持的 DCS、APC 和图像 OSC；Shell 路径在通用 OSC 解释前截取私有 7719 帧。 |
 
-以下五个回调沿用空实现：`CSI > 4 ; Ps m` 和 `CSI ? 4 m`（设置和查询 modifyOtherKeys）、`OSC 22`（鼠标指针）、`CSI Ps ; Ps SP k`（字符显示方向）、`CSI ? 5 W`（重设制表位）。识别这些序列不会启用对应功能。
+xterm `modifyOtherKeys` 支持设置（`CSI > 4 ; Ps m`，级别 0、1、2）、查询（`CSI ? 4 m`）和关闭（`CSI > 4 m` 或 `CSI > 4 n`）。终端视图按会话模式编码，Win32 输入和 Kitty 键盘协议优先。未协商时保留传统按键序列。
+
+以下三个回调沿用空实现：`OSC 22`（鼠标指针）、`CSI Ps ; Ps SP k`（字符显示方向）、`CSI ? 5 W`（重设制表位）。识别这些序列不会启用对应功能。
 
 - 已验证的输入通过 `advance_utf8_until_terminated` 直接消费原切片。遇到同步开始序列时按精确字节数停下；跨字符边界或重放自有缓冲时用字节路径。短 SGR 仍走同一 CSI 解释器。
-- 行尾偏移从 VTE 借给 Handler，屏幕按偏移取行；REP 从同一组偏移反向跳过空行，保留最后一个可打印字符。只有未提供行索引的直接调用需要重新定位行尾。
+- 行尾偏移从解析器借给 Handler，屏幕按偏移取行；REP 从同一组偏移反向跳过空行，保留最后一个可打印字符。只有未提供行索引的直接调用需要重新定位行尾。
 - [ANSI 同步](core/src/ansi/synchronized.rs)和[图文同步](../oxideterm-terminal-graphics/src/graphics/ingress.rs)共用 DEC 2026 起止标记、150 ms 超时和 2 MiB 上限，各自拥有缓冲和截止时间。引擎按较早的截止时间唤醒；ANSI 结束同步后最多保留 64 KiB 缓冲容量。
 
 ## 控制序列与图文混排（E11–E16）
@@ -92,7 +96,7 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 - **E13 · OSC**：完整帧借用原文，图形入口先识别 iTerm2 图片。普通帧经解码后仍是同一切片时，[Shell](core/src/parser.rs) 和显示宿主复用帧边界；跨包才暂存，编码转换后重新识别。Shell 保留 7719 隔离和录制过滤，未消费的帧交给 ANSI。图形入口按原约定把 ST 转为 BEL；直接进入 Shell 的流保留原终止符。含 C0、未完成的字节状态或待提交的 ANSI 帧仍走流式解析。
 - **E14 · 复合 SGR**：短数字参数与冒号子参数直接填入原参数表。分片、长数字、溢出与其他控制指令从未消费的位置继续；颜色和属性仍只由 [SGR 解释器](core/src/ansi/sgr.rs) 决定。
 - **E15 · 回调生命周期**：普通文本、完整的七位 DCS/APC 和同步回放可以直接借用。回调返回前先应用光标和图形事件；跨包重组、改写终止符和需要延长临时缓冲生命周期的收集接口仍保留必要的复制。
-- **E16 · 缓冲回收**：VTE 在完成 OSC 分派后释放容量超过 64 KiB 的动态缓冲，不截断消息。固定容量的 no_std 路径不变。
+- **E16 · 缓冲回收**：解析器在完成 OSC 分派后释放容量超过 64 KiB 的动态缓冲，这是回收阈值。P4 对普通 OSC 元数据设 1 MiB 输入上限，OSC 52 为 128 MiB，超限整帧丢弃。
 
 ## 批次内复用（R0–R6）
 
@@ -103,9 +107,17 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 
 ## 混合文本批写（E17）
 
-- 在单行内按字节推进，连续 ASCII 每次最多检查 8 字节。双宽区间保存在批次的行描述符内（64 位最多 3 段，32 位最多 2 段），不增加行描述符大小。超过容量时仍复用已记录的区间，只有剩余部分需要重新分类。超出 16 位偏移范围的混排行使用逐字符路径。
+- 在单行内按字节推进，连续 ASCII 每次最多检查 8 字节。双宽区间保存在批次的行描述符内。E43 起，255 字节以内的行采用单字节偏移（64 位最多 6 段，32 位最多 4 段）；更长的行使用双字节偏移，段数减半。超过容量时仍复用已记录的区间，只有剩余部分需要重新分类。超出 16 位偏移范围的混排行使用逐字符路径。
 - 遇到折行、组合字符或图形占位符，先提交前面的完整行。空白光标行可直接写入已测前缀，保留右边界待折行状态与字素锚点；其余字符继续由常规输入处理。已有内容、活动 Sixel 或跨段字素状态仍走原有修复路径。
-- 行滚入历史时，ASCII 编码未能覆盖整行就把已经复制的前缀交给 UTF-8 编码器。宽字符配对检查同时计算剩余字节数，样式分段仍以整行为准。
+- 行滚入历史时，ASCII 编码未能覆盖整行就把已复制的同样式前缀交给 UTF-8 编码器。宽字符配对检查同时计算剩余字节数与样式边界。短双宽段直接复制原 UTF-8 字节并写入占位符。
+- 连续的拉丁、希腊和西里尔单宽字母可按双字节区间推进。未确认独立的字符、组合标记和跨片字素仍由原来的边界检查处理。
+- 默认样式的 UTF-8 历史只保留文本和列数，双宽占位编码为 NUL。直接批写和屏幕滚出使用同一布局。字面 NUL、独立样式、链接、组合字符和不完整的宽字符对不能使用这个布局。若缩窄窗口正好切掉宽字符的占位格，仅将该行转为显式样式，保留剩余字符的双宽标记。
+
+## 带样式的行批处理（E39–E46）
+
+- 屏幕底部从第零列开始的 ASCII 日志可以跨 SGR 批写。字节解析器只提供完整参数、文本和 CRLF，属性由同一套 ANSI 解释器处理。每批最多借用 256 段文本，每行预读至多 16 条 SGR。换行时清屏背景色变化、折行、超链接、独立下划线颜色或其他控制序列会结束批次，未提交的行交回普通解析。
+- 首行沿用光标覆盖和宽字符修复；后续行复用批量滚动、损伤与选区处理。屏外行可直接编码为带前景色、背景色的 ASCII 或分段历史，末尾默认空格不会继承正文颜色。复杂样式保留原有的按成本选择存储格式的路径。
+- 用历史基准的 `--batch-lines` 比较 4 KiB 和 16 KiB 分片的批滚、直写、堆占用和吞吐；`--plain`、`--ansi`、`--unicode`、`--long-csi` 测量内核而非应用 PTY。应用侧仍用 `benchmark/benchmark.sh` 做独立对比。
 
 ## 上游兼容性与历史基准（E19）
 
@@ -117,3 +129,27 @@ cargo bench --locked -p oxideterm-terminal-engine-core --features bench --bench 
 ```
 
 [历史基准](core/benches/history.rs)的输入、计量方式和采样次数不变。迁移后基准驱动本身的优化等级从 `s` 变为 `3`，内核原本就是 `3`。跨迁移版本比较时，应统一驱动和优化等级，或重新建立基线。
+
+## 文本扫描与图形负载（E20–E25）
+
+- **E20 / E23**：原始输入先找可打印 ASCII 和 CRLF 行边界，遇到 ESC 直接分派。非 ASCII 或其他控制字符只在未分类的余段寻找 ESC，非法字节不会触发对整个余段的重复搜索。已验证文本沿用直接分派入口。向量路径和回退条件见 [扫描实现](core/src/parser/backend/scan.rs)。
+- **E21 / E22**：跨片 APC、DCS 和 OSC 各自按协议边界批量追加。APC 和 DCS 在 CAN、SUB 或 ESC 处停止，DCS 还处理 C1 ST，图形入口的 OSC 遇 BEL 或 ESC 停止。字节解析器解释 OSC 时另行处理 C0 和参数分隔符。容量边界、取消、光标与图文事件顺序仍由原状态机处理。
+- **E24**：编码探测和原始输入使用能报告错误位置的 UTF-8 校验。测宽时在混排行的双宽区间起点也尝试向量测量，沿用行描述符中的区间，不分配 UTF-32 整行缓冲。
+- **E25**：OSC 52、Kitty、iTerm2 共用严格填充的标准 Base64 引擎。Kitty 多包传输按完整四元组增量解码，保留不足四字节的尾部。只在最终包发布图像或报告编码错误。重置、关闭和删除将释放会话内的解码缓冲；本地文件读取仍须先授权。单个跨 PTY 读取的 APC 仍由图形入口组帧。
+
+## 光标与文本分离（E26–E31）
+
+- **E26–E27**：光标定位、相对移动、换行与位置查询仍在输入流中按顺序执行。选区检查读取原始损伤；增量快照在尺寸、视口、历史和调色板匹配时，按行身份及修订号筛掉仅由光标移动标记的行。位置、形状属于快照，不写入单元格。跨行移动可单独更新活动输入行的语义签名。
+- **E28–E29**：文本布局缓存与光标的列、形状和闪烁相位无关。方块光标在文本上覆盖背景，再按单元格裁剪并反色绘制同一字形串。竖线、下划线和空心框独立绘制。活动输入范围、命令标记范围或选区发生变化时，相关布局仍会更新。
+- **E30–E31**：光标、输入法定位、拖尾和响铃使用相同的双向文本列映射和宽字符跨度。闪烁复用原有定时器，通过 [GPUI 可见性分组](../../gpui/gpui/OXIDETERM_PATCHES.md#window-local-paint-visibility) 请求一次呈现。光标移动仍会发布快照并更新绘制位置，单纯闪烁无需重建视图。
+
+`cargo bench -p oxideterm-terminal-emulator --bench cursor` 测量从 CSI 定位到增量快照的耗时和单元格缓冲替换次数，不包含 GPU 呈现。
+
+## 终端绘制与交互更新（E32–E38）
+
+- **E32–E33**：基础帧缓存文本、字形与固定装饰。选区不再改变文本缓存键。普通拖选只替换列范围变化的行；块选、宽字符、双向文本和长行切片仍按实际显示列着色。
+- **E34–E35**：搜索结果与选中文本匹配分别缓存。切换当前结果只更新旧、新匹配的可见矩形和滚动条标记。长行保留裁剪前的结果索引，折叠映射随折叠范围和历史变化失效。悬停在已有字形上按列裁剪绘制，不拆开缓存文本；持续可见的链接仍随内容排版。
+- **E36**：窗格只缓存当前光标行的列映射，光标、输入法、拖尾、响铃与锚点共用。光标闪烁仍由原时钟驱动。
+- **E37–E38**：每个窗格独立记录[上一帧的绘制区间](../../gpui/gpui/OXIDETERM_PATCHES.md#paint-segment-replay)。未变行复用 GPUI 场景指令；受影响的行、动态图片和光标按原层次绘制。隐藏时释放可重建资源。此处减少 CPU 排版和准备绘制指令的工作，不增加离屏纹理，也不假定 GPU 只提交局部像素。
+
+启用性能计量时，`TerminalLayoutPerformance` 分开统计基础帧复用、重建次数和文本行重放、绘制次数。现有 `terminal_render` 语义历史基准同时输出这四项；纯呈现不计入文本行计数。

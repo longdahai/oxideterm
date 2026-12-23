@@ -3234,8 +3234,9 @@ name = "fernomade-state"
 version = "0.0.0"
 dependencies = [
  "fernomade-wire",
+ "itoa",
  "oxideterm-terminal-engine-core",
- "vt100",
+ "unicode-width",
 ]
 
 [[package]]
@@ -7423,7 +7424,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-cli"
-version = "2.5.6"
+version = "2.5.7"
 dependencies = [
  "chrono",
  "clap",
@@ -7530,6 +7531,7 @@ dependencies = [
  "oxideterm-portable-runtime",
  "oxideterm-remote-desktop",
  "oxideterm-secret-store",
+ "oxideterm-settings",
  "oxideterm-ssh-launch",
  "parking_lot",
  "pbkdf2 0.12.2",
@@ -7809,7 +7811,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-gpui-app"
-version = "2.5.6"
+version = "2.5.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8127,6 +8129,7 @@ dependencies = [
  "oxideterm-audit",
  "oxideterm-connection-monitor",
  "oxideterm-editor-core",
+ "oxideterm-gpui-shell",
  "oxideterm-gpui-ui",
  "oxideterm-i18n",
  "oxideterm-settings",
@@ -8464,6 +8467,7 @@ dependencies = [
  "oxideterm-gpui-ui",
  "oxideterm-i18n",
  "oxideterm-notification-center",
+ "oxideterm-settings",
  "oxideterm-theme",
  "oxideterm-workspace",
  "serde",
@@ -8615,7 +8619,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-gpui-web"
-version = "2.5.6"
+version = "2.5.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -9260,6 +9264,7 @@ dependencies = [
 name = "oxideterm-ssh"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dashmap",
  "dirs 5.0.1",
@@ -9275,6 +9280,7 @@ dependencies = [
  "oxideterm-network-proxy",
  "oxideterm-portable-runtime",
  "oxideterm-security-key",
+ "oxideterm-settings",
  "oxideterm-sftp",
  "oxideterm-topology",
  "oxideterm-x11-forwarding",
@@ -9392,6 +9398,7 @@ name = "oxideterm-terminal-encoding"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "simdutf8",
  "unicode-segmentation",
  "zeroize",
 ]
@@ -9410,9 +9417,10 @@ name = "oxideterm-terminal-engine-core"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bitflags 2.13.2",
  "cursor-icon",
+ "flate2",
  "log",
  "memchr",
  "oxideterm-terminal-attributes",
@@ -9420,9 +9428,9 @@ dependencies = [
  "regex-automata",
  "serde",
  "serde_json",
+ "simdutf8",
  "unicode-segmentation",
  "unicode-width",
- "vte",
  "web-time",
  "zeroize",
 ]
@@ -9431,7 +9439,7 @@ dependencies = [
 name = "oxideterm-terminal-graphics"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "criterion 0.5.1",
  "flate2",
  "icy_sixel",
@@ -9494,6 +9502,7 @@ version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
  "oxideterm-atomic-file",
+ "oxideterm-terminal-engine-core",
  "regex",
  "serde",
  "serde_json",
@@ -12653,8 +12662,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suppaftp"
 version = "12.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c6978f1b04fc86f122f767b88a9d1d89e80cfe3dc97d670598507d713c4ce48"
 dependencies = [
  "async-trait",
  "chrono",
@@ -12665,6 +12672,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -14177,25 +14185,6 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
-]
-
-[[package]]
-name = "vt100"
-version = "0.16.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
-dependencies = [
- "itoa",
- "unicode-width",
- "vte",
-]
-
-[[package]]
-name = "vte"
-version = "0.15.0"
-dependencies = [
- "arrayvec",
- "memchr",
 ]
 
 [[package]]

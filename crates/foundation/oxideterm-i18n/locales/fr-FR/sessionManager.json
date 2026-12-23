@@ -3,7 +3,7 @@
     "browser_load_failed": "Impossible de charger les connexions enregistrées. Les modifications resteront dans cet onglet.",
     "browser_not_saved": "Les modifications restent dans cet onglet. Autorisez le stockage du site et réessayez d’enregistrer.",
     "browser_conflict": "Un autre onglet a modifié les connexions. Vos changements n’ont pas été enregistrés. Rechargez la page pour voir les versions enregistrées.",
-    "title": "Gestionnaire de sessions",
+    "title": "Gestionnaire de connexions",
     "toolbar": {
       "search_placeholder": "Rechercher des connexions...",
       "new_connection": "Nouvelle connexion",
@@ -30,7 +30,7 @@
       "delete_group": "Supprimer le groupe",
       "new_subgroup": "Nouveau sous-groupe",
       "connect_group": "Connecter le groupe",
-      "confirm_delete_group": "Supprimer le groupe \"{{name}}\" ? Les sessions enregistrées de ce groupe et de ses sous-groupes seront déplacées dans Non groupées."
+      "confirm_delete_group": "Supprimer le groupe \"{{name}}\" ? Les connexions enregistrées de ce groupe et de ses sous-groupes seront déplacées dans Non groupées."
     },
     "table": {
       "name": "Nom",
@@ -142,7 +142,7 @@
       "default_icon": "Icône par défaut",
       "auto_icon": "Détection automatique",
       "custom_icon": "Choisir une icône",
-      "auto_icon_hint": "Après la connexion, les sessions actives affichent l’icône du système détecté. Si aucune icône ne correspond, une icône de serveur générique est utilisée.",
+      "auto_icon_hint": "Les sessions actives et les connexions enregistrées affichent l’icône du système distant. Cet appareil mémorise la dernière icône reconnue. Avant la première détection, une icône de serveur générique s’affiche.",
       "color": "Couleur",
       "icon_color": "Couleur de l’icône",
       "icon_background_color": "Couleur d’arrière-plan de l’icône",
@@ -236,7 +236,7 @@
       "groups": "Groupes",
       "hosts": "Hôtes",
       "group_count": "{{count}} hôte(s)",
-      "list_header": "Sessions enregistrées",
+      "list_header": "Connexions enregistrées",
       "expand_all": "Tout développer",
       "collapse_all": "Tout réduire"
     },

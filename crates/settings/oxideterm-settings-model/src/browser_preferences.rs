@@ -108,6 +108,10 @@ pub struct BrowserPreferences {
     custom_themes: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     keybindings: Map<String, Value>,
+    #[serde(default)]
+    shortcut_priority: ShortcutPriority,
+    #[serde(default)]
+    terminal_actions: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +206,20 @@ impl Default for CommandBar {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Rails {
+    #[serde(default)]
+    navigation_hidden: bool,
+    #[serde(default)]
+    tools_hidden: bool,
+    #[serde(default)]
+    navigation_floating: bool,
+    #[serde(default)]
+    tools_floating: bool,
+    #[serde(default)]
+    context_panel: String,
+    #[serde(default)]
+    host_tool: String,
+    #[serde(default)]
+    active_section: String,
     width: i64,
     ai_sidebar_width: i64,
     collapsed: bool,
@@ -294,6 +312,13 @@ impl BrowserPreferences {
                 command_bar: CommandBar::from(&settings.terminal.command_bar),
             },
             sidebar_ui: Rails {
+                navigation_hidden: settings.sidebar_ui.navigation_hidden,
+                tools_hidden: settings.sidebar_ui.tools_hidden,
+                navigation_floating: settings.sidebar_ui.navigation_floating,
+                tools_floating: settings.sidebar_ui.tools_floating,
+                context_panel: settings.sidebar_ui.context_panel.clone(),
+                host_tool: settings.sidebar_ui.host_tool.clone(),
+                active_section: settings.sidebar_ui.active_section.clone(),
                 width: settings.sidebar_ui.width,
                 ai_sidebar_width: settings.sidebar_ui.ai_sidebar_width,
                 collapsed: settings.sidebar_ui.collapsed,
@@ -305,6 +330,8 @@ impl BrowserPreferences {
             custom_themes: display_palettes(&settings.custom_themes),
             sftp: FileBrowser::from(&settings.sftp),
             keybindings,
+            shortcut_priority: settings.keybindings.priority,
+            terminal_actions: settings.keybindings.terminal_actions.clone(),
         }
     }
 
@@ -387,6 +414,13 @@ impl BrowserPreferences {
         bar.quick_bar_category = saved.quick_bar_category;
         bar.quick_commands_confirm_before_run = saved.quick_commands_confirm_before_run;
         bar.quick_commands_show_toast = saved.quick_commands_show_toast;
+        settings.sidebar_ui.navigation_hidden = self.sidebar_ui.navigation_hidden;
+        settings.sidebar_ui.tools_hidden = self.sidebar_ui.tools_hidden;
+        settings.sidebar_ui.navigation_floating = self.sidebar_ui.navigation_floating;
+        settings.sidebar_ui.tools_floating = self.sidebar_ui.tools_floating;
+        settings.sidebar_ui.context_panel = self.sidebar_ui.context_panel;
+        settings.sidebar_ui.host_tool = self.sidebar_ui.host_tool;
+        settings.sidebar_ui.active_section = self.sidebar_ui.active_section;
         settings.sidebar_ui.width = self.sidebar_ui.width;
         settings.sidebar_ui.ai_sidebar_width = self.sidebar_ui.ai_sidebar_width;
         settings.sidebar_ui.collapsed = self.sidebar_ui.collapsed;
@@ -398,6 +432,8 @@ impl BrowserPreferences {
         }
         settings.custom_themes = display_palettes(&self.custom_themes);
         settings.keybindings.overrides = self.keybindings;
+        settings.keybindings.priority = self.shortcut_priority;
+        settings.keybindings.terminal_actions = self.terminal_actions;
         settings.sftp.presentation = self.sftp.presentation;
         settings.sftp.conflict_action = self.sftp.conflict_action;
         settings.sftp.sidebar_view_mode = self.sftp.view_mode;
@@ -409,14 +445,6 @@ impl BrowserPreferences {
         self.disclaimer_accepted = true;
         self.ai_enabled = enable_ai;
         self.ai_confirmed = enable_ai;
-    }
-
-    pub fn set_rails(&mut self, left: (i64, bool), right: (i64, bool)) {
-        (self.sidebar_ui.width, self.sidebar_ui.collapsed) = left;
-        (
-            self.sidebar_ui.ai_sidebar_width,
-            self.sidebar_ui.ai_sidebar_collapsed,
-        ) = right;
     }
 }
 
@@ -456,6 +484,12 @@ mod tests {
         settings.appearance.theme = "custom:night".into();
         settings.terminal.font_size = 19;
         settings.sidebar_ui.collapsed = true;
+        settings.sidebar_ui.navigation_hidden = true;
+        settings.sidebar_ui.tools_floating = true;
+        settings.sidebar_ui.zen_mode = true;
+        settings.sidebar_ui.context_panel = "host_tools".into();
+        settings.sidebar_ui.host_tool = "logs".into();
+        settings.sidebar_ui.active_section = "session_manager".into();
         settings.sftp.presentation = SftpPresentationPreference::Sidebar;
         settings.sftp.sidebar_view_mode = SftpSidebarViewMode::Tree;
         settings.sftp.sidebar_session_fraction = 0.6;
@@ -529,6 +563,12 @@ mod tests {
             serde_json::json!({"mac":null,"other":{"key":"f6"}})
         );
         assert!(restored.sidebar_ui.collapsed);
+        assert!(restored.sidebar_ui.navigation_hidden && !restored.sidebar_ui.tools_hidden);
+        assert!(restored.sidebar_ui.tools_floating && !restored.sidebar_ui.navigation_floating);
+        assert!(restored.sidebar_ui.zen_mode);
+        assert_eq!(restored.sidebar_ui.active_section, "session_manager");
+        assert_eq!(restored.sidebar_ui.context_panel, "host_tools");
+        assert_eq!(restored.sidebar_ui.host_tool, "logs");
         assert_eq!(
             restored.sftp.presentation,
             SftpPresentationPreference::Sidebar

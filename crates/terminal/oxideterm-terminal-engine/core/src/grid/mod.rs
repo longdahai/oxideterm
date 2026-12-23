@@ -19,6 +19,7 @@ mod storage;
 mod tests;
 
 pub use self::row::Row;
+pub(crate) use self::row::StyledLine;
 pub use crate::history::{CellView, HistoryCursor, HistoryStorage};
 use self::storage::Storage;
 
@@ -430,28 +431,32 @@ impl<T: GridCell + Default> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
-        self.history_revision = self.history_revision.wrapping_add(1);
         // Preserve cleared screen rows in scrollback; scroll_up reports any actual eviction.
-        // Determine how many lines to scroll up by.
-        let end = Point::new(Line(self.lines as i32 - 1), Column(self.columns()));
-        let mut iter = self.iter_from(end);
-        while let Some(cell) = iter.prev() {
-            if !cell.is_empty() || cell.point.line < 0 {
-                break;
-            }
-        }
-        debug_assert!(iter.point.line >= -1);
-        let positions = (iter.point.line.0 + 1) as usize;
+        // Inspect each uniform tail once. An empty viewport need not touch history.
+        let positions = (0..self.lines)
+            .rfind(|&i| !self.raw[Line(i as i32)].is_clear())
+            .map_or(0, |i| i + 1);
         let region = Line(0)..Line(self.lines as i32);
 
-        // Clear the viewport.
-        self.scroll_up(&region, positions);
-
-        // Reset rotated lines.
-        for line in (0..(self.lines - positions)).map(Line::from) {
-            self.raw[line].reset(&self.cursor.template);
+        if positions != 0 {
+            self.scroll_up(&region, positions);
         }
+        self.erase_rows(Line(0)..Line((self.lines - positions) as i32));
         positions
+    }
+
+    fn erase_rows<D>(&mut self, lines: Range<Line>)
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
+        let mut changed = false;
+        for line in (lines.start.0..lines.end.0).map(Line) {
+            changed |= self.raw[line].erase_in_place(&self.cursor.template);
+        }
+        if changed {
+            self.history_revision = self.history_revision.wrapping_add(1);
+        }
     }
 
     /// Completely reset the grid state.
@@ -476,6 +481,26 @@ impl<T: GridCell + Default> Grid<T> {
 }
 
 impl Grid<crate::screen::cell::Cell> {
+    /// Avoid invalidating history captures for an erase on an already blank tail.
+    pub(crate) fn erase_cells(&mut self, line: Line, columns: Range<usize>) {
+        debug_assert!(line.0 >= 0);
+        if self.raw[line].clear_cells(columns, self.cursor.template.bg) {
+            self.history_revision = self.history_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn scroll_up_styled<'a>(
+        &mut self, region: &Range<Line>, positions: usize,
+        line_at: impl Fn(usize) -> Option<StyledLine<'a>>,
+    ) {
+        let blank = crate::screen::cell::Cell::from(self.cursor.template.bg);
+        self.prepare_scroll_up(region, positions);
+        self.scroll_up_packing(region, positions, |row, reuse, index| match line_at(index) {
+            Some(line) => row.pack_styled(line, &blank, reuse),
+            None => row.compact_reusing(reuse),
+        });
+    }
+
     pub(crate) fn scroll_up_ascii<'a>(
         &mut self, region: &Range<Line>, positions: usize, style: &crate::screen::cell::Cell,
         text_at: impl Fn(usize) -> Option<&'a str>,
@@ -521,7 +546,6 @@ impl<T: GridCell> Grid<T> {
         T: ResetDiscriminant<D> + GridCell + Default,
         D: PartialEq,
     {
-        self.history_revision = self.history_revision.wrapping_add(1);
         self.history_cleared = self.history_cleared.wrapping_add(1);
         let start = match bounds.start_bound() {
             Bound::Included(line) => *line,
@@ -538,9 +562,7 @@ impl<T: GridCell> Grid<T> {
         debug_assert!(start < self.screen_lines() as i32);
         debug_assert!(end <= self.screen_lines() as i32);
 
-        for line in (start.0..end.0).map(Line::from) {
-            self.raw[line].reset(&self.cursor.template);
-        }
+        self.erase_rows(start..end);
     }
 
     #[inline]

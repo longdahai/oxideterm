@@ -256,9 +256,14 @@ impl WorkspaceApp {
                     }),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Right,
-                Self::sidebar_placement_menu_listener(cx),
+            .when(
+                !self.settings_store.settings().sidebar_ui.zen_mode,
+                |region| {
+                    region.on_mouse_down(
+                        MouseButton::Right,
+                        Self::sidebar_placement_menu_listener(cx),
+                    )
+                },
             )
             .child(content)
             .into_any_element()
@@ -316,6 +321,7 @@ impl WorkspaceApp {
     pub(in crate::workspace) fn render_title_bar(
         &self,
         window: &mut Window,
+        env: &ShellEnvironment,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
@@ -396,6 +402,7 @@ impl WorkspaceApp {
                 .render_window_drag_region("workspace-titlebar-drag-right", cx)
                 .into_any_element(),
             background_tasks: Some((background_count, tasks)),
+            sidebar_controls: self.rails.titlebar_controls(style, env, cx),
         }
         .render(
             &self.tokens,

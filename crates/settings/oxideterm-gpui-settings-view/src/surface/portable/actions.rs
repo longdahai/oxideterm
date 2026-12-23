@@ -113,7 +113,8 @@ pub(super) fn ai_providers_view(
                             s.changed(cx);
                         }
                     },
-                    AiProviderRequest::RefreshModels(_)
+                    AiProviderRequest::SaveProxyPassword { .. }
+                    | AiProviderRequest::RefreshModels(_)
                     | AiProviderRequest::LoadKeyStatus(_)
                     | AiProviderRequest::ClearModelDraft(_) => {}
                 });
@@ -477,6 +478,8 @@ impl PageState {
             KeybindingRequest::CloseReset { apply } => {
                 self.reset_open = false;
                 if apply {
+                    self.settings.keybindings.priority = Default::default();
+                    self.settings.keybindings.terminal_actions.clear();
                     for action in &self.catalog {
                         self.settings
                             .keybindings

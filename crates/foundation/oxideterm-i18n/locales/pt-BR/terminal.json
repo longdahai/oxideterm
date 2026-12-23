@@ -146,7 +146,8 @@
       "clear_screen": "Limpar tela",
       "copy_edit_submenu": "Copiar e editar",
       "commands_submenu": "Blocos de comando",
-      "session_view_submenu": "Sessão e visualização"
+      "session_view_submenu": "Sessão e visualização",
+      "encoding_submenu": "Codificação"
     },
     "modem": {
       "timeout": "O outro dispositivo não respondeu a tempo. Inicie o programa de transferência nele e tente novamente.",
@@ -235,7 +236,10 @@
       "stop": "Parar registro de sessão",
       "open_file": "Abrir registro atual",
       "open_directory": "Abrir pasta de registros",
-      "open_failed": "Não foi possível abrir o registro de sessão"
+      "open_failed": "Não foi possível abrir o registro de sessão",
+      "save_output_to_file": "Salvar saída da sessão em arquivo...",
+      "output_saved": "Saída do terminal salva",
+      "output_save_failed": "Falha ao salvar a saída do terminal"
     },
     "highlight_override": {
       "title": "Destaque",
@@ -746,6 +750,9 @@
       "timestamps": "Carimbo de hora por linha",
       "long_line": "Modo linha longa",
       "back": "Voltar"
+    },
+    "encoding_hint": {
+      "detected": "Saída não UTF-8 detectada"
     }
   },
   "search": {

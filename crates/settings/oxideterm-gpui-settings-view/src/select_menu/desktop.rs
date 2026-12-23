@@ -173,6 +173,7 @@ impl<'a> SettingsSelectMenu<'a> {
                 SettingsTab::Ai,
                 SettingsSelect::IdeAgentMode
                 | SettingsSelect::AiProviderTemplate
+                | SettingsSelect::AiProviderProxy(_)
                 | SettingsSelect::AiWebSearchProvider
                 | SettingsSelect::AiSubagentModel
                 | SettingsSelect::AiMcpTransport
@@ -572,6 +573,32 @@ impl<'a> SettingsSelectMenu<'a> {
                             this.send(
                                 SelectMenuRequest::Edit(Box::new(move |settings| {
                                     settings.terminal.session_log.file_mode = mode
+                                })),
+                                _window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+                Some(popup)
+            }
+            (SettingsTab::Terminal, SettingsSelect::TerminalSessionLogSizeLimitPolicy) => {
+                let mut popup = select_overlay_popup(&self.tokens, width);
+                for &policy in terminal_session_log_size_limit_policy_options() {
+                    popup = popup.child(select_option_action(
+                        select_option(
+                            &self.tokens,
+                            terminal_session_log_size_limit_policy_label(policy, &self.i18n),
+                            policy == settings.terminal.session_log.size_limit_policy,
+                        ),
+                        false,
+                        false,
+                        self.action(move |this, _event, _window, cx| {
+                            this.send(SelectMenuRequest::Close, _window, cx);
+                            this.send(
+                                SelectMenuRequest::Edit(Box::new(move |settings| {
+                                    settings.terminal.session_log.size_limit_policy = policy
                                 })),
                                 _window,
                                 cx,

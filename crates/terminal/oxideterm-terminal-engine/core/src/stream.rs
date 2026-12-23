@@ -1,5 +1,45 @@
 //! Streaming observers for consumers that do not own a screen.
 
+use crate::parser::{ByteParser, EventSink};
+
+/// Only committed display input reaches this sink. Borrowed spans never
+/// include OSC, APC, DCS, escape parameters or screen-generated replies.
+pub trait TextObserver {
+    fn enabled(&self) -> bool { true }
+
+    fn text(&mut self, text: &str, ascii: bool);
+    fn control(&mut self, byte: u8);
+    fn lines(&mut self, text: &str, ends: &[usize], ascii: bool) {
+        let mut start = 0;
+        for &end in ends {
+            self.text(&text[start..end - 2], ascii);
+            self.control(b'\r');
+            self.control(b'\n');
+            start = end;
+        }
+    }
+}
+
+impl TextObserver for () {
+    fn enabled(&self) -> bool { false }
+
+    #[inline]
+    fn text(&mut self, _: &str, _: bool) {}
+    #[inline]
+    fn control(&mut self, _: u8) {}
+    #[inline]
+    fn lines(&mut self, _: &str, _: &[usize], _: bool) {}
+}
+
+/// Shared, strict padded standard alphabet for terminal protocols. Detect
+/// AVX2 or NEON once per process, not once per Kitty continuation packet.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub static BASE64: std::sync::LazyLock<base64::engine::simd::Simd> =
+    std::sync::LazyLock::new(|| base64::engine::simd::Simd::standard(base64::engine::general_purpose::PAD));
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use base64::engine::general_purpose::STANDARD as BASE64;
+
 /// The exact input inspected by ingress. A decoder or newline transform
 /// cannot carry this proof to a different buffer.
 #[derive(Clone, Copy)]
@@ -48,66 +88,148 @@ impl<'a> Verbatim<'a> {
     }
 }
 
-/// Tracks incomplete controls and UTF-8 across transport fragments without
-/// injecting sentinel bytes into the stream or retaining any screen cells.
-#[derive(Default)]
-pub struct StreamBoundary(vte::Parser);
+/// C1 controls can be decoded scalars as well as raw bytes. The display
+/// keeps its existing C1 behavior; no observer may see the enclosed data.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    #[default]
+    Text,
+    Csi,
+    Osc,
+    String,
+}
 
-impl StreamBoundary {
-    pub fn advance(&mut self, bytes: &[u8]) {
-        struct Ignore;
-        impl vte::Perform for Ignore {
-            fn print_indexed_lines(&mut self, _: &str, _: &[usize], _: Option<usize>) {}
+pub(crate) struct Visible<'a> {
+    pub(crate) state: &'a mut Visibility,
+    pub(crate) sink: &'a mut dyn TextObserver,
+}
+
+impl TextObserver for Visible<'_> {
+    fn enabled(&self) -> bool { self.sink.enabled() }
+
+    #[inline]
+    fn text(&mut self, mut text: &str, ascii: bool) {
+        match *self.state {
+            Visibility::Text => (),
+            Visibility::Csi => {
+                let Some(i) = text.bytes().position(|b| (0x40..=0x7e).contains(&b)) else { return };
+                *self.state = Visibility::Text;
+                text = &text[i + 1..];
+            },
+            _ => return,
         }
-        self.0.advance(&mut Ignore, bytes);
+        if !text.is_empty() {
+            self.sink.text(text, ascii);
+        }
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.0.at_boundary()
+    #[inline]
+    fn control(&mut self, byte: u8) {
+        match (*self.state, byte) {
+            (_, 0x9c) | (Visibility::Osc, 7) => *self.state = Visibility::Text,
+            (Visibility::Text, 0x9b) => *self.state = Visibility::Csi,
+            (Visibility::Text, 0x9d) => *self.state = Visibility::Osc,
+            (Visibility::Text, 0x90 | 0x98 | 0x9e | 0x9f) => *self.state = Visibility::String,
+            (Visibility::Text, _) => self.sink.control(byte),
+            _ => (),
+        }
+    }
+
+    #[inline]
+    fn lines(&mut self, text: &str, ends: &[usize], ascii: bool) {
+        match *self.state {
+            Visibility::Text => self.sink.lines(text, ends, ascii),
+            Visibility::Csi => {
+                let mut start = 0;
+                for &end in ends {
+                    self.text(&text[start..end - 2], ascii);
+                    self.control(b'\r');
+                    self.control(b'\n');
+                    start = end;
+                }
+            },
+            _ => (),
+        }
     }
 }
 
+/// For standalone wire consumers only. Live sessions attach directly to
+/// ANSI dispatch and never allocate a parallel byte scanner.
 #[derive(Default)]
-pub struct PrintableTextFilter {
-    parser: vte::Parser,
-    output: String,
+pub struct TextStream {
+    parser: ByteParser,
+    visibility: Visibility,
 }
 
-impl PrintableTextFilter {
-    pub fn filter(&mut self, bytes: &[u8]) -> String {
-        let mut performer = PrintableTextCollector {
-            output: &mut self.output,
-        };
-        self.parser.advance(&mut performer, bytes);
-        std::mem::take(&mut self.output)
+impl TextStream {
+    pub fn advance(&mut self, bytes: &[u8], sink: &mut dyn TextObserver) {
+        self.parser.advance(&mut Visible { state: &mut self.visibility, sink }, bytes);
+    }
+
+    pub fn advance_validated(&mut self, text: &str, sink: &mut dyn TextObserver) {
+        let used = self.parser.advance_utf8_until_terminated(
+            &mut Visible { state: &mut self.visibility, sink }, text,
+        );
+        debug_assert_eq!(used, text.len());
     }
 }
 
-struct PrintableTextCollector<'a> {
-    output: &'a mut String,
-}
+impl EventSink for Visible<'_> {
+    const CAPTURE_OSC: bool = false;
 
-impl vte::Perform for PrintableTextCollector<'_> {
-    fn print(&mut self, character: char) {
-        self.output.push(character);
+    fn print(&mut self, c: char) {
+        self.text(c.encode_utf8(&mut [0; 4]), c.is_ascii());
     }
 
     fn print_text(&mut self, text: &str) {
-        self.output.push_str(text);
+        self.text(text, false);
     }
 
-    fn print_indexed_lines(&mut self, text: &str, _: &[usize], _: Option<usize>) {
-        // Every byte in this batch, including both CR and LF, survives filtering.
-        self.output.push_str(text);
+    fn print_ascii(&mut self, text: &str) {
+        self.text(text, true);
+    }
+
+    fn print_indexed_lines(&mut self, text: &str, ends: &[usize], max: Option<usize>) {
+        self.lines(text, ends, max.is_some());
     }
 
     fn execute(&mut self, byte: u8) {
-        if matches!(byte, b'\n' | b'\r' | b'\t') {
-            self.output.push(byte as char);
+        self.control(byte);
+    }
+
+    fn esc_dispatch(&mut self, inter: &[u8], _: bool, byte: u8) {
+        if inter.is_empty() && byte == b'\\' {
+            self.control(0x9c);
         }
     }
 }
 
+#[derive(Default)]
+pub struct PrintableTextFilter(TextStream);
+
+impl PrintableTextFilter {
+    pub fn filter(&mut self, bytes: &[u8]) -> String {
+        let mut output = String::new();
+        self.0.advance(bytes, &mut output);
+        output
+    }
+}
+
+impl TextObserver for String {
+    fn text(&mut self, text: &str, _: bool) {
+        self.push_str(text);
+    }
+
+    fn lines(&mut self, text: &str, _: &[usize], _: bool) {
+        self.push_str(text);
+    }
+
+    fn control(&mut self, byte: u8) {
+        if matches!(byte, b'\n' | b'\r' | b'\t') {
+            self.push(byte as char);
+        }
+    }
+}
 
 #[cfg(feature = "bench")]
 mod benchmark;

@@ -69,7 +69,7 @@ fn terminal_span(bytes: &[u8], pending: u8) -> usize {
     bytes.len()
 }
 
-// C1 ST and cancellation have DCS-specific semantics. Only the canonical
+// C1 ST has DCS-specific semantics. Only the canonical
 // seven-bit form can be passed through or decoded from the original slice.
 fn complete_graphics_string(bytes: &[u8]) -> Option<&[u8]> {
     let body = match bytes {
@@ -77,11 +77,11 @@ fn complete_graphics_string(bytes: &[u8]) -> Option<&[u8]> {
         _ => return None,
     };
     let limit = encoded_storage_limit();
-    let end = memchr::memchr(0x1b, &body[..body.len().min(limit)])?;
-    if end > limit.saturating_sub(2) || body.get(end + 1) != Some(&b'\\') {
+    let end = memchr::memchr3(0x18, 0x1a, 0x1b, &body[..body.len().min(limit)])?;
+    if end > limit.saturating_sub(2) || !body[end..].starts_with(b"\x1b\\") {
         return None;
     }
-    if bytes[1] == b'P' && memchr::memchr3(0x18, 0x1a, 0x9c, &body[..end]).is_some() {
+    if bytes[1] == b'P' && memchr::memchr(0x9c, &body[..end]).is_some() {
         return None;
     }
     Some(&bytes[..end + 4])
@@ -153,7 +153,7 @@ impl GraphicsIngress {
     pub fn clear_pending_stream(&mut self) {
         self.state = ParserState::Ground;
         self.utf8_remaining = 0;
-        self.kitty_chunks.clear();
+        self.kitty_chunks = None;
         self.sync_buffer = None;
         self.sync_deadline = None;
     }
@@ -164,7 +164,7 @@ impl GraphicsIngress {
             state: ParserState::Ground,
             utf8_remaining: 0,
             next_image_id: u64::from(u32::MAX) + 1,
-            kitty_chunks: HashMap::new(),
+            kitty_chunks: None,
             kitty_images: HashMap::new(),
             kitty_numbers: HashMap::new(),
             kitty_wire_ids: HashMap::new(),
@@ -370,18 +370,27 @@ impl GraphicsIngress {
                 }
                 continue;
             }
-            if let ParserState::Osc(data) = &mut self.state {
-                // OSC payload is opaque until BEL or ESC. Keep the scalar path's
-                // exact admission boundary so its next byte still triggers discard.
-                let available = encoded_storage_limit()
+            // Leave the first control and the byte that crosses the admission
+            // limit to advance_byte. Each string kind has its own stop set.
+            if matches!(self.state, ParserState::Osc(_) | ParserState::Apc(_) | ParserState::Dcs(_)) {
+                let remaining = encoded_storage_limit()
                     .saturating_sub(1)
-                    .saturating_sub(data.len().saturating_sub(2));
-                let end = index + available.min(bytes.len() - index);
-                let run_len = memchr::memchr2(0x07, 0x1b, &bytes[index..end])
-                    .unwrap_or(end - index);
-                if run_len != 0 {
-                    data.extend_from_slice(&bytes[index..index + run_len]);
-                    index += run_len;
+                    .saturating_sub(parser_state_len(&self.state));
+                let run = &bytes[index..index + remaining.min(bytes.len() - index)];
+                let (data, stop): (&mut Vec<u8>, _) = match &mut self.state {
+                    ParserState::Osc(data) => (data, memchr::memchr2(7, 0x1b, run)),
+                    ParserState::Apc(data) => (data, memchr::memchr3(0x18, 0x1a, 0x1b, run)),
+                    ParserState::Dcs(data) => {
+                        let esc = memchr::memchr(0x1b, run);
+                        let before = &run[..esc.unwrap_or(run.len())];
+                        (data, memchr::memchr3(0x18, 0x1a, 0x9c, before).or(esc))
+                    }
+                    _ => unreachable!(),
+                };
+                let len = stop.unwrap_or(run.len());
+                if len != 0 {
+                    data.extend_from_slice(&run[..len]);
+                    index += len;
                     continue;
                 }
             }
@@ -707,18 +716,20 @@ impl GraphicsIngress {
                 }
             },
             ParserState::Apc(mut data) => match byte {
+                0x18 | 0x1a => {}
                 0x1b => self.state = ParserState::ApcEsc(data),
                 _ => {
                     data.push(byte);
                     self.state = self.parser_state_or_size_error(ParserState::Apc(data), result);
                 }
             },
-            ParserState::ApcEsc(mut data) => match byte {
+            ParserState::ApcEsc(data) => match byte {
                 b'\\' => self.dispatch_apc(data, cursor(), result),
                 _ => {
-                    data.push(0x1b);
-                    data.push(byte);
-                    self.state = self.parser_state_or_size_error(ParserState::Apc(data), result);
+                    // A new escape cancels the partial command, just as in
+                    // the byte parser. Never feed its suffix to Kitty.
+                    self.state = ParserState::Esc;
+                    self.advance_byte(byte, cursor, result, emit);
                 }
             },
             ParserState::DiscardString { osc, escape } => {
@@ -860,7 +871,7 @@ impl GraphicsIngress {
         data: &[u8],
         cursor: GraphicsCursor,
     ) -> Result<(TerminalImageData, TerminalImagePlacement, Vec<u8>), GraphicsError> {
-        let Some(separator) = data.iter().position(|byte| *byte == b':') else {
+        let Some(separator) = memchr::memchr(b':', data) else {
             return Err(GraphicsError::UnsupportedImage);
         };
         let params = parse_semicolon_params(&data[..separator]);

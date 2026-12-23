@@ -592,6 +592,7 @@ pub struct TerminalCommandSelectionLabels {
     pub replace_command_with_selection: String,
     pub find: String,
     pub long_line_view: String,
+    pub save_output_to_file: String,
     pub manage_triggers: String,
     pub select_command: String,
     pub collapse_output: String,
@@ -605,6 +606,9 @@ pub struct TerminalCommandSelectionLabels {
     pub copy_edit_submenu: String,
     pub commands_submenu: String,
     pub session_view_submenu: String,
+    pub encoding_submenu: String,
+    pub encoding_hint_detected: String,
+    pub encoding_hint_dismiss: String,
 }
 
 impl Default for TerminalCommandSelectionLabels {
@@ -630,6 +634,7 @@ impl Default for TerminalCommandSelectionLabels {
             replace_command_with_selection: "Replace command with selection".to_string(),
             find: "Find...".to_string(),
             long_line_view: "Long-line view (no wrap)".to_string(),
+            save_output_to_file: i18n.t("terminal.session_log.save_output_to_file"),
             manage_triggers: "Manage triggers...".to_string(),
             select_command: "Select command".to_string(),
             collapse_output: "Collapse output".to_string(),
@@ -643,6 +648,9 @@ impl Default for TerminalCommandSelectionLabels {
             copy_edit_submenu: i18n.t("terminal.command_selection.copy_edit_submenu"),
             commands_submenu: i18n.t("terminal.command_selection.commands_submenu"),
             session_view_submenu: i18n.t("terminal.command_selection.session_view_submenu"),
+            encoding_submenu: i18n.t("terminal.command_selection.encoding_submenu"),
+            encoding_hint_detected: i18n.t("terminal.encoding_hint.detected"),
+            encoding_hint_dismiss: i18n.t("window_controls.close"),
         }
     }
 }
@@ -780,6 +788,7 @@ pub struct TerminalSerialControlLabels {
     pub line_ending_crlf: String,
     pub line_ending_cr: String,
     pub line_ending_none: String,
+    pub encoding: String,
 }
 
 #[derive(Clone, Debug)]
@@ -878,6 +887,7 @@ impl Default for TerminalSerialControlLabels {
             line_ending_crlf: "CRLF".to_string(),
             line_ending_cr: "CR".to_string(),
             line_ending_none: "Raw".to_string(),
+            encoding: "Encoding".to_string(),
         }
     }
 }

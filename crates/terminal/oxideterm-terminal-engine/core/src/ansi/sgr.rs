@@ -7,9 +7,9 @@
 
 use std::iter;
 
-use vte::ParamsIter;
+use crate::parser::ParamsIter;
 
-use super::{Color, Handler, NamedColor, Rgb};
+use super::{Color, NamedColor, Rgb};
 
 /// Terminal character attributes.
 #[derive(Debug, Eq, PartialEq)]
@@ -67,7 +67,7 @@ pub enum Attr {
 }
 
 #[inline]
-pub(super) fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIter<'_>) {
+pub(crate) fn attrs_from_sgr_parameters(params: &mut ParamsIter<'_>, mut apply: impl FnMut(Attr)) {
     while let Some(param) = params.next() {
         let attr = match param {
             [0] => Some(Attr::Reset),
@@ -149,7 +149,7 @@ pub(super) fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mu
         };
 
         match attr {
-            Some(attr) => handler.terminal_attribute(attr),
+            Some(attr) => apply(attr),
             None => continue,
         }
     }
@@ -166,7 +166,8 @@ fn handle_colon_rgb(params: &[u16]) -> Option<Color> {
 }
 
 /// Parse a color specifier from list of attributes.
-fn parse_sgr_color(params: &mut dyn Iterator<Item = u16>) -> Option<Color> {
+#[inline]
+fn parse_sgr_color(params: &mut impl Iterator<Item = u16>) -> Option<Color> {
     match params.next() {
         Some(2) => Some(Color::Spec(Rgb {
             r: u8::try_from(params.next()?).ok()?,

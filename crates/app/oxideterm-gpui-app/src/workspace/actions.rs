@@ -282,10 +282,15 @@ mod terminal_search_tests {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string("/other".into()));
         });
         cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-v"));
-        workspace.read_with(cx, |ws, cx| {
+        workspace.update(cx, |ws, cx| {
             let sender = ws.terminal_command_sender.read(cx);
             assert!(!sender.compact_focused());
             assert_eq!(sender.active_compact_draft(), Some("one\ntwo"));
+            assert_eq!(ws.sftp_view.read(cx).remote_path_input, "/other");
+            assert!(ws.sftp_input_owns_keys(cx));
+            ws.toggle_whole_sidebar(RailSide::Left, cx);
+            assert!(!ws.sftp_input_owns_keys(cx));
+            assert_eq!(ws.sftp_view.read(cx).focused_input(), None);
             assert_eq!(ws.sftp_view.read(cx).remote_path_input, "/other");
         });
     }
@@ -1271,13 +1276,10 @@ impl WorkspaceApp {
         let settings = self.settings_store.settings_mut();
         let entering = !settings.sidebar_ui.zen_mode;
         settings.sidebar_ui.zen_mode = entering;
-        // The exit affordance belongs to zen mode only; both directions reset it
-        // so a pending hover hide can never resurrect it after leaving.
         self.zen_exit.reset();
-        let right_available =
-            self.rails.context_panel == ContextSidebarPanel::HostTools || settings.ai.enabled;
-        self.rails
-            .set_zen_mode(entering, right_available, &self.tokens);
+        self.dismiss_sidebar_overlay(cx);
+        self.restore_sidebar_layout(cx);
+        self.persist_sidebar_settings_store(cx);
         if entering {
             self.clear_ai_sidebar_keyboard_focus(cx);
             const ZEN_HINT_TTL: Duration = Duration::from_millis(2500);
@@ -1499,6 +1501,19 @@ impl WorkspaceApp {
                 let _ = self.cut(cx);
             }
             "terminal.paste" => self.paste(cx),
+            // Windows may return focus to the workspace instead of the terminal surface.
+            // Resolve the configured alternate binding here without making it a global edit key.
+            "terminal.pasteAlternate" if cfg!(target_os = "windows") => {
+                if self
+                    .active_ime_target_for_window(window.window_handle().window_id(), cx)
+                    .is_some()
+                    || self.active_ide_surface(cx).is_some()
+                    || self.active_pane(cx).is_none()
+                {
+                    return false;
+                }
+                self.paste(cx);
+            }
             "terminal.clearScreen" => {
                 self.clear_active_terminal_screen(cx);
             }
@@ -1928,7 +1943,7 @@ impl WorkspaceApp {
             return;
         }
 
-        if self.sftp_view().read(cx).focused_input().is_some()
+        if self.sftp_input_owns_keys(cx)
             || (self.sftp_focused_surface == sftp::SftpSurfaceId::Sidebar
                 && self.focus_handle.is_focused(window)
                 && !self.rails.left.collapsed()
@@ -2696,9 +2711,17 @@ impl WorkspaceApp {
     }
 
     pub(super) fn confirm_keybinding_recording(&mut self, cx: &mut Context<Self>) {
-        let Some(commit) = self.settings_workspace.update(cx, |settings, cx| {
-            settings.take_keybinding_recording_commit(cx)
-        }) else {
+        let Some((commit, replaces_windows_paste)) =
+            self.settings_workspace.update(cx, |settings, cx| {
+                let replaces_windows_paste = settings
+                    .keybinding_conflicts()
+                    .iter()
+                    .any(|id| id == crate::keybindings::WINDOWS_PASTE);
+                settings
+                    .take_keybinding_recording_commit(cx)
+                    .map(|commit| (commit, replaces_windows_paste))
+            })
+        else {
             return;
         };
         let Some(definition) = self.keybinding_definition(&commit.action_id, cx) else {
@@ -2719,6 +2742,14 @@ impl WorkspaceApp {
 
         self.edit_settings(
             move |settings| {
+                // A confirmed override must not leave a second paste fallback behind.
+                if replaces_windows_paste {
+                    crate::keybindings::set_unbound_override(
+                        &mut settings.keybindings.overrides,
+                        crate::keybindings::WINDOWS_PASTE,
+                        side,
+                    );
+                }
                 crate::keybindings::set_definition_override(
                     &mut settings.keybindings.overrides,
                     &definition,
@@ -2809,7 +2840,7 @@ impl WorkspaceApp {
                 })
                 .collect::<Vec<_>>()
         };
-        self.edit_settings(|settings| settings.keybindings.overrides.clear(), cx);
+        self.edit_settings(|settings| settings.keybindings = Default::default(), cx);
         self.cancel_keybinding_recording(cx);
         Self::apply_runtime_key_bindings(runtime_bindings, cx);
     }
@@ -3287,6 +3318,31 @@ impl WorkspaceApp {
             .map(|id| id.0.to_string())
             .unwrap_or_else(|| pane_id.0.to_string());
         self.stop_capture(pane, session_label, cx);
+    }
+
+    pub(super) fn save_active_terminal_output_to_file(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_terminal_recording_menu();
+        let Some(pane_id) = self.active_pane_id(cx) else {
+            return;
+        };
+        let Some(pane) = self.tab_host.read(cx).panes().get(&pane_id).cloned() else {
+            return;
+        };
+        self.save_terminal_output_for_pane(pane_id, pane, cx);
+    }
+
+    pub(super) fn save_terminal_output_for_pane(
+        &mut self,
+        pane_id: PaneId,
+        pane: Entity<TerminalPane>,
+        cx: &mut Context<Self>,
+    ) {
+        let session_label = self
+            .active_tab(cx)
+            .map(|tab| tab.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| pane_id.0.to_string());
+        self.save_terminal_output_to_file(pane, session_label, cx);
     }
 
     fn send_terminal_command_to_pane(

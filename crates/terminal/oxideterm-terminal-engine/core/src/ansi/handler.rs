@@ -14,6 +14,21 @@ use super::{
 /// Screen operations emitted by the ANSI interpreter. A handler can ignore
 /// unsupported controls without changing how the byte stream is consumed.
 pub trait Handler {
+    /// Do not reinterpret opaque APC bytes as terminal text or Kitty images.
+    fn apc(&mut self, _event: crate::parser::Apc<'_>) {}
+
+    /// Commit only complete styled records and return the last glyph for REP.
+    fn input_sgr_lines(&mut self, _lines: &mut crate::parser::SgrLines<'_>) -> Option<char> {
+        None
+    }
+
+    /// Handlers without a separate styled batch consumer retain scalar dispatch.
+    fn input_observed_sgr_lines(
+        &mut self, lines: &mut crate::parser::SgrLines<'_>, _observer: &mut dyn crate::stream::TextObserver,
+    ) -> Option<char> {
+        self.input_sgr_lines(lines)
+    }
+
     /// Offsets point just past each CRLF, relative to this text slice.
     fn input_indexed_lines(&mut self, text: &str, ends: &[usize], ascii_max: Option<usize>) {
         let mut start = 0;
@@ -41,6 +56,13 @@ pub trait Handler {
 
     /// A character to be displayed.
     fn input(&mut self, _c: char) {}
+
+    /// REP replays a graphic character, not new bytes on the input stream.
+    fn repeat_character(&mut self, c: char, count: usize) {
+        for _ in 0..count {
+            self.input(c);
+        }
+    }
 
     /// Printable text to display, with scalar behavior retained for existing handlers.
     fn input_text(&mut self, text: &str) {

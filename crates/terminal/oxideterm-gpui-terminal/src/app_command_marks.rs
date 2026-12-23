@@ -1315,6 +1315,8 @@ fn prompt_identity(prompt: &str) -> Option<PromptIdentity<'_>> {
     None
 }
 
+const AI_PROMPT_QUIET: Duration = Duration::from_millis(750);
+
 impl AiCommandPrompt {
     fn returned(
         &self,
@@ -1323,7 +1325,7 @@ impl AiCommandPrompt {
         quiet: Duration,
         blocked: bool,
     ) -> bool {
-        if blocked || quiet < Duration::from_millis(750) {
+        if blocked || quiet < AI_PROMPT_QUIET {
             return false;
         }
         let line = snapshot
@@ -1476,6 +1478,24 @@ fn ai_idle_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zeroizing<Stri
 }
 
 impl TerminalPane {
+    /// Quiet output can be collected before a prompt is stable. Keep observing
+    /// a candidate until the input guard can make the same decision.
+    pub fn ai_command_prompt_settling(&self, command_id: &str) -> bool {
+        self.last_terminal_activity.elapsed() < AI_PROMPT_QUIET
+            && self
+                .ai_command_prompt
+                .as_ref()
+                .is_some_and(|p| p.command_id == command_id)
+            && !self.ai_waiting_for_secret()
+            && !self.ai_screen_is_alternate_buffer()
+            && ai_idle_prompt(&self.terminal.lock().snapshot_with_display_offset(
+                0,
+                self.snapshot.rows,
+                Some(&self.snapshot),
+            ))
+            .is_some()
+    }
+
     pub fn ai_command_prompt_returned(&self, command_id: &str) -> bool {
         let Some(prompt) = self
             .ai_command_prompt
@@ -1484,6 +1504,9 @@ impl TerminalPane {
         else {
             return false;
         };
+        if self.last_terminal_activity.elapsed() < AI_PROMPT_QUIET {
+            return false;
+        }
         let blocked = self.ai_waiting_for_secret()
             || self.ai_screen_is_alternate_buffer()
             || !self.ai_accepts_input();
@@ -1501,11 +1524,18 @@ impl TerminalPane {
     }
 
     pub fn ai_command_input_pending(&self) -> bool {
-        self.ai_command_prompt.as_ref().is_some_and(|prompt| {
-            self.ai_command_status(&prompt.command_id)
-                == Some(crate::TerminalCommandFactStatus::Open)
-                && !self.ai_command_prompt_returned(&prompt.command_id)
-        })
+        self.ai_pending_command_id().is_some()
+    }
+
+    pub fn ai_pending_command_id(&self) -> Option<&str> {
+        self.ai_command_prompt
+            .as_ref()
+            .filter(|prompt| {
+                self.ai_command_status(&prompt.command_id)
+                    == Some(crate::TerminalCommandFactStatus::Open)
+                    && !self.ai_command_prompt_returned(&prompt.command_id)
+            })
+            .map(|prompt| prompt.command_id.as_str())
     }
 }
 

@@ -241,6 +241,12 @@ pub enum NewConnectionField {
     StandaloneSftpSecondaryUpstreamProxyUsername,
     StandaloneSftpSecondaryUpstreamProxyPassword,
     PostConnectCommand,
+    #[cfg(not(target_family = "wasm"))]
+    LoginExpect,
+    #[cfg(not(target_family = "wasm"))]
+    LoginText,
+    #[cfg(not(target_family = "wasm"))]
+    LoginTimeout,
     DefaultProjectDirectory,
     PreConnectCommand,
     ProxyCommand,
@@ -923,6 +929,8 @@ pub enum ConnectionFormDrawer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalLaunchOrigin {
     Manual,
+    /// Only the originating sidebar may react to a deferred manual launch.
+    Sidebar(u64),
     #[default]
     Other,
 }
@@ -933,6 +941,8 @@ pub struct NewConnectionForm {
     pub discovery_origin: Option<oxideterm_discovery::DiscoveryOrigin>,
     #[cfg(not(target_family = "wasm"))]
     pub saved_identity: Option<oxideterm_connections::SavedSshIdentity>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) host_tool_source_node: Option<oxideterm_ssh::NodeId>,
     pub tunnel_target_host: String,
     pub tunnel_target_port: String,
     pub shared_credential_id: Option<String>,
@@ -1003,6 +1013,8 @@ pub struct NewConnectionForm {
     pub notes: String,
     pub sftp_initial_remote_path: String,
     pub post_connect_command: String,
+    #[cfg(not(target_family = "wasm"))]
+    pub login_editor: crate::login_actions::LoginEditor,
     pub default_project_directory: String,
     pub pre_connect_command: String,
     pub proxy_command_enabled: bool,
@@ -1732,6 +1744,8 @@ impl Default for NewConnectionForm {
             notes: String::new(),
             sftp_initial_remote_path: String::new(),
             post_connect_command: String::new(),
+            #[cfg(not(target_family = "wasm"))]
+            login_editor: Default::default(),
             default_project_directory: String::new(),
             pre_connect_command: String::new(),
             proxy_command_enabled: false,
@@ -1807,6 +1821,8 @@ impl Default for NewConnectionForm {
             discovery_origin: None,
             #[cfg(not(target_family = "wasm"))]
             saved_identity: None,
+            #[cfg(not(target_family = "wasm"))]
+            host_tool_source_node: None,
             field_focused: true,
             focused_field: NewConnectionField::Name,
             selected_field: None,

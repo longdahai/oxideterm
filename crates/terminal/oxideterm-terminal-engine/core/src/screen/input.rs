@@ -15,7 +15,7 @@ impl<T: EventListener> Term<T> {
     }
 
     #[inline]
-    fn last_grapheme_may_continue_with_fast_path_char(&self) -> bool {
+    pub(super) fn last_grapheme_may_continue_with_fast_path_char(&self) -> bool {
         let Some(anchor) = self.last_grapheme_anchor else {
             return false;
         };
@@ -67,6 +67,7 @@ impl<T: EventListener> Term<T> {
         if self.mode.contains(TermMode::INSERT) && self.grid.cursor.point.column + width < columns {
             let line = self.grid.cursor.point.line;
             let col = self.grid.cursor.point.column;
+            self.split_wide_at(line, col.0);
             self.shift_sixel_columns(line.0, col.0, width, true);
             let row = self.grid[line].as_mut_slice();
             if width == 2 {
@@ -487,15 +488,69 @@ impl<T: EventListener> Term<T> {
         true
     }
 
+    /// Only extend a cut across a verified pair. An orphan spacer must
+    /// never erase unrelated text on its left.
+    #[inline]
+    pub(super) fn wide_bounds(&mut self, line: Line, start: usize, end: usize) -> (usize, usize) {
+        let row = &self.grid[line];
+        let occupied = row.occupied_len();
+        if start >= occupied || start == end {
+            return (start, end);
+        }
+        let first = row.cell(Column(start)).flags;
+        let left = start > 0 && first.contains(Flags::WIDE_CHAR_SPACER)
+            && row.cell(Column(start - 1)).flags.contains(Flags::WIDE_CHAR);
+        let right = end < occupied && row.cell(Column(end - 1)).flags.contains(Flags::WIDE_CHAR)
+            && row.cell(Column(end)).flags.contains(Flags::WIDE_CHAR_SPACER);
+        let pair = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER;
+        let leading = start <= 1 && (first.intersects(pair)
+            || (start == 0 && end > 1 && row.cell(Column(1)).flags.intersects(pair)));
+        if leading { self.clear_leading_spacer(line); }
+        (start - usize::from(left), end + usize::from(right))
+    }
+
+    /// Insertion and deletion move the two sides independently. Clear a
+    /// glyph straddling either cut before its halves can move apart.
+    pub(super) fn split_wide_at(&mut self, line: Line, col: usize) {
+        if col == 0 || col >= self.grid[line].occupied_len()
+            || !self.grid[line].cell(Column(col)).flags.contains(Flags::WIDE_CHAR_SPACER)
+        {
+            return;
+        }
+        let (left, right) = self.wide_bounds(line, col, col + 1);
+        self.erase_sixel(line.0, line.0 + 1, left, right);
+        self.grid.erase_cells(line, left..right);
+    }
+
+    #[inline]
+    pub(super) fn prepare_overwrite(&mut self, line: Line, start: usize, end: usize) -> (usize, usize) {
+        let (left, right) = self.wide_bounds(line, start, end);
+        if left < start {
+            if let Some(cells) = self.grid[line].core_cells_mut(start - 1..start) {
+                cells[0].c = ' ';
+                cells[0].flags.remove(Flags::WIDE_CHAR);
+            } else {
+                self.grid[line].cell_mut(Column(start - 1)).clear_wide();
+            }
+        }
+        if right > end {
+            if let Some(cells) = self.grid[line].core_cells_mut(end..end + 1) {
+                cells[0].flags.remove(Flags::WIDE_CHAR_SPACER);
+            } else {
+                self.grid[line].cell_mut(Column(end)).flags.remove(Flags::WIDE_CHAR_SPACER);
+            }
+        }
+        (left, right)
+    }
+
     #[inline(never)]
     pub(super) fn input_mixed_text(&mut self, text: &str) {
-        let mut chars = text.chars();
+        let chars = text.chars();
         let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
         if !self.mode.contains(TermMode::LINE_WRAP)
             || self.mode.contains(TermMode::INSERT)
             || self.grid.cursor.charsets[self.active_charset] != StandardCharset::Ascii
             || self.grid.cursor.template.flags.intersects(wide)
-            || self.damage.graphics.is_some()
             || self.graphics_events.as_ref().is_some_and(|events| {
                 events.has_sixel(self.mode.contains(TermMode::ALT_SCREEN))
             })
@@ -504,77 +559,72 @@ impl<T: EventListener> Term<T> {
             return;
         }
 
+        if self.mode.contains(TermMode::GRAPHEME_CLUSTER) {
+            self.write_mixed::<true>(chars);
+        } else {
+            self.write_mixed::<false>(chars);
+        }
+    }
+
+    // Specialize once per slice so Codepoint never runs a grapheme check.
+    fn write_mixed<const GRAPHEME: bool>(&mut self, mut chars: str::Chars<'_>) {
         let columns = self.columns();
         let template = self.grid.cursor.template.clone();
-        if !self.mode.contains(TermMode::GRAPHEME_CLUSTER) {
-            // Keep the default Codepoint hot path completely free of grapheme checks.
-            while !chars.as_str().is_empty() {
-                let point = self.grid.cursor.point;
-                let mut slow = None;
-                if self.grid.cursor.input_needs_wrap {
-                    slow = chars.next();
-                } else {
-                    let written = write_mixed_prefix::<false>(
-                        &mut self.grid[point.line], point.column.0, &template, &mut chars, &mut slow, &mut 0,
-                    );
-                    let end = point.column.0 + written;
-                    self.grid.cursor.point.column = Column(end.min(columns - 1));
-                    self.grid.cursor.input_needs_wrap = end == columns;
-                }
-                if let Some(c) = slow {
-                    self.input(c);
-                    if c == '\u{10eeee}' && self.damage.graphics.is_some() {
-                        chars.for_each(|c| self.input(c));
-                        return;
-                    }
-                }
-            }
-            return;
-        }
-
         while !chars.as_str().is_empty() {
             let point = self.grid.cursor.point;
+            if self.grid.cursor.input_needs_wrap || (GRAPHEME && (
+                !self.pending_grapheme_prepend.is_empty()
+                    || self.last_grapheme_may_continue_with_fast_path_char()
+            )) {
+                self.input(chars.next().unwrap());
+                continue;
+            }
+
+            let start = point.column.0;
+            if start < self.grid[point.line].occupied_len() {
+                // Determine both cuts before overwriting an existing row. A
+                // nontrivial first scalar may still attach to a prior packet.
+                let text = chars.as_str();
+                if !GRAPHEME || grapheme::is_grapheme_fast_path_safe(text.chars().next().unwrap()) {
+                    let line = measure_utf8_prefix(text, columns - start, GRAPHEME);
+                    if line.cols != 0 {
+                        self.commit_measured(line, &template);
+                        chars = text[line.text().len()..].chars();
+                        if chars.as_str().is_empty() { return; }
+                    }
+                }
+                // The first rejected scalar owns wrapping or cluster repair.
+                self.input(chars.next().unwrap());
+                continue;
+            }
+
+            // On a fresh tail the writer needs no target reads or width prepass.
             let mut slow = None;
-            if self.grid.cursor.input_needs_wrap
-                || !self.pending_grapheme_prepend.is_empty()
-                || self.last_grapheme_may_continue_with_fast_path_char()
-            {
-                // A combining mark, pending Prepend, Hangul L, Indic Virama, RI, or ZWJ
-                // follower still belongs to the scalar grapheme path.
-                slow = chars.next();
-            } else {
-                let mut last_char_width = 0usize;
-                let written = write_mixed_prefix::<true>(
-                    &mut self.grid[point.line], point.column.0, &template, &mut chars,
-                    &mut slow, &mut last_char_width,
-                );
-                let end = point.column.0 + written;
-                self.grid.cursor.point.column = Column(end.min(columns - 1));
-                self.grid.cursor.input_needs_wrap = end == columns;
-                if written > 0 {
-                    let last_cell_col = Column(end.saturating_sub(last_char_width));
-                    self.record_grapheme_anchor(point.line, last_cell_col);
-                }
+            let mut last_width = 0;
+            let written = write_mixed_prefix::<GRAPHEME>(
+                &mut self.grid[point.line], start, &template, &mut chars, &mut slow, &mut last_width,
+            );
+            let end = start + written;
+            self.grid.cursor.point.column = Column(end.min(columns - 1));
+            self.grid.cursor.input_needs_wrap = end == columns;
+            if GRAPHEME && written > 0 {
+                self.record_grapheme_anchor(point.line, Column(end - last_width));
             }
-            if let Some(c) = slow {
-                self.input(c);
-                if c == '\u{10eeee}' && self.damage.graphics.is_some() {
-                    chars.for_each(|c| self.input(c));
-                    return;
-                }
-            }
+            if let Some(c) = slow { self.input(c); }
         }
     }
 
     // Keep placeholder bookkeeping out of the ordinary scalar writer.
     pub(super) fn input_graphics_character(&mut self, c: char) {
-        if c == '\u{10eeee}' && let Some(events) = &self.graphics_events {
-            events.enable_placeholders();
-            self.damage.graphics = Some(events.clone());
-        }
         if let Some(events) = &self.damage.graphics { events.dirty_row(self.grid.cursor.point.line.0); }
         self.input_character(c);
-        if let Some(events) = &self.damage.graphics { events.dirty_row(self.grid.cursor.point.line.0); }
+        if c == '\u{10eeee}' && let Some(events) = &self.graphics_events {
+            // Wrapping can move the placeholder onto a different row.
+            events.placeholder_written(self.grid.cursor.point.line.0);
+            if self.damage.graphics.is_none() { self.damage.graphics = Some(events.clone()); }
+        } else if let Some(events) = &self.damage.graphics {
+            events.dirty_row(self.grid.cursor.point.line.0);
+        }
     }
 
     // Direct Handler users have no parser index. Production batches arrive
@@ -609,28 +659,23 @@ impl<T: EventListener> Term<T> {
         let grapheme = self.mode.contains(TermMode::GRAPHEME_CLUSTER);
         for i in start..lines.ends.len() {
             let text = lines.get(i);
-            if self.damage.graphics.is_some() {
-                // A placeholder in the previous exceptional row enabled tracking.
-                self.input_record(text, false);
-                continue;
-            }
             let line = measure_utf8_prefix(text, columns, grapheme);
             if line.text().len() == text.len() {
                 measured.push(line);
                 if !measured.is_full() {
                     continue;
                 }
-                self.scroll_records::<false>(measured.len(), |j| measured[j]);
+                self.scroll_measured(&measured);
             } else {
                 // Commit older rows before applying an exception at the cursor.
                 // The suffix still owns the wrapping glyph or cluster continuation.
-                self.scroll_records::<false>(measured.len(), |j| measured[j]);
+                self.scroll_measured(&measured);
                 let consumed = if self.write_measured_prefix(line) { line.text().len() } else { 0 };
                 self.input_record(&text[consumed..], false);
             }
             measured.clear();
         }
-        self.scroll_records::<false>(measured.len(), |j| measured[j]);
+        self.scroll_measured(&measured);
     }
 
     /// Only the first row of a deferred scroll, or an interrupted record,
@@ -640,7 +685,6 @@ impl<T: EventListener> Term<T> {
         if line.cols == 0
             || point.column != Column(0)
             || self.grid.cursor.input_needs_wrap
-            || self.grid[point.line].occupied_len() != 0
             || !self.pending_grapheme_prepend.is_empty()
             || self.last_grapheme_anchor.is_some()
             || self.graphics_events.as_ref().is_some_and(|events| {
@@ -649,37 +693,170 @@ impl<T: EventListener> Term<T> {
         {
             return false;
         }
-        let columns = self.columns();
         let template = self.grid.cursor.template.clone();
-        write_fresh_line(&mut self.grid[point.line], line, &template);
-        self.grid.cursor.input_needs_wrap = line.cols == columns;
-        self.grid.cursor.point.column = Column(line.cols.min(columns - 1));
-        if self.mode.contains(TermMode::GRAPHEME_CLUSTER) {
-            let last = Column(line.cols - 1);
-            let spacer = self.grid[point.line].cell(last).flags.contains(Flags::WIDE_CHAR_SPACER);
-            self.record_grapheme_anchor(point.line, last - usize::from(spacer));
-        }
+        self.commit_measured(line, &template);
         true
     }
 
-    pub(super) fn scroll_records<'a, const ASCII: bool>(
-        &mut self, count: usize, line_at: impl Fn(usize) -> MeasuredLine<'a>,
-    ) {
+    fn commit_measured(&mut self, line: MeasuredLine<'_>, template: &Cell) {
+        let point = self.grid.cursor.point;
+        let columns = self.columns();
+        let end = point.column.0 + line.cols;
+        if let Some(events) = &self.damage.graphics { events.dirty_row(point.line.0); }
+        self.prepare_overwrite(point.line, point.column.0, end);
+        write_measured_line(&mut self.grid[point.line], point.column.0, line, template);
+        self.grid.cursor.input_needs_wrap = end == columns;
+        self.grid.cursor.point.column = Column(end.min(columns - 1));
+        if self.mode.contains(TermMode::GRAPHEME_CLUSTER) {
+            let last = Column(end - 1);
+            let spacer = self.grid[point.line].cell(last).flags.contains(Flags::WIDE_CHAR_SPACER);
+            self.record_grapheme_anchor(point.line, last - usize::from(spacer));
+        }
+    }
+
+    /// Build records only for this parser slice. The first row may overwrite
+    /// existing cells; subsequent rows are exposed by the grouped scroll.
+    #[inline(never)]
+    pub(super) fn styled_records(
+        &mut self, lines: &mut crate::parser::SgrLines<'_>, observer: Option<&mut dyn crate::stream::TextObserver>,
+    ) -> Option<char> {
+        use crate::grid::StyledLine;
+        use crate::parser::LINE_BATCH_LIMIT;
+        use arrayvec::ArrayVec;
+
+        let columns = self.columns();
+        let mut spans = ArrayVec::<_, LINE_BATCH_LIMIT>::new();
+        let mut records = ArrayVec::<_, LINE_BATCH_LIMIT>::new();
+        let mut scratch = crate::parser::ParamBuffer::default();
+        let mut template = self.grid.cursor.template.clone();
+        let mut max_cols = 0;
+        'record: while !spans.is_full() {
+            let mut trial = *lines;
+            let mut style = template.clone();
+            let start = spans.len();
+            let mut cols = 0;
+            let mut controls = 0;
+            loop {
+                let text = trial.take_ascii();
+                if !text.is_empty() {
+                    cols += text.len();
+                    if cols > columns || spans.try_push((text, style.clone())).is_err() {
+                        break 'record;
+                    }
+                }
+                if trial.take_crlf() {
+                    break;
+                }
+                // Bound speculative work on TUI streams without line breaks.
+                if controls == 16 {
+                    break 'record;
+                }
+                let Some(params) = trial.take_sgr(&mut scratch) else { break 'record };
+                controls += 1;
+                ansi::attrs_from_sgr_parameters(&mut params.iter(), |attr| style.apply_attr(attr));
+                if style.extra.is_some() {
+                    break 'record;
+                }
+            }
+            // Every recycled row in a scroll shares one erase color. Changing
+            // it, or returning to plain records, resumes normal dispatch.
+            if cols == 0 || (!records.is_empty() && (controls == 0 || style.bg != template.bg)) {
+                break;
+            }
+            records.push((start..spans.len(), cols));
+            max_cols = max_cols.max(cols);
+            template = style;
+            *lines = trial;
+        }
+        let (range, _) = records.last()?;
+        let last = spans[range.end - 1].0.as_bytes().last().copied().map(char::from);
+        let at = |i: usize| StyledLine { spans: &spans[records[i].0.clone()], cols: records[i].1 };
+        // A rejected trial can leave extra spans. Only committed ranges
+        // belong to this batch; ordinary CSI will revisit the remainder.
+        if let Some(observer) = observer {
+            for (range, _) in &records {
+                for (text, _) in &spans[range.clone()] {
+                    observer.text(text, true);
+                }
+                observer.control(b'\r');
+                observer.control(b'\n');
+            }
+        }
+        let first = at(0);
+        let bottom = self.bottommost_line();
+        let (left, right) = self.prepare_overwrite(bottom, 0, first.cols);
+        self.erase_sixel(bottom.0, bottom.0 + 1, left, right);
+        self.grid[bottom].write_styled(first);
+        self.grid.cursor.template = template;
+        // Every accepted record starts at column zero and includes its CRLF.
+        self.clear_grapheme_state();
+        self.damage.damage_line(bottom.0 as usize, 0, max_cols.min(columns - 1));
+        self.scroll_batches(
+            records.len(),
+            |grid, region, batch, original, previous| {
+                grid.scroll_up_styled(region, batch, |i| (i >= original).then(|| at(previous + i)));
+            },
+            |i| (records[i].1, at(i)),
+            |row, line| row.write_styled(line),
+        );
+        last
+    }
+
+    // Plain records need neither width descriptors nor per-span style storage.
+    pub(super) fn scroll_ascii(&mut self, lines: Lines<'_>, start: usize, count: usize) {
         if count == 0 { return; }
+        self.input_ascii(lines.get(start));
+        self.carriage_return();
+        let template = self.grid.cursor.template.clone();
+        self.scroll_batches(
+            count,
+            |grid, region, batch, original, previous| {
+                grid.scroll_up_ascii(region, batch, &template, |i| {
+                    (i >= original).then(|| lines.get(start + previous + i))
+                });
+            },
+            |i| {
+                let text = lines.get(start + i);
+                (text.len(), text)
+            },
+            |row, text| row.write_fresh_ascii(0, text, &template),
+        );
+    }
+
+    fn scroll_measured(&mut self, lines: &[MeasuredLine<'_>]) {
+        let Some(&first) = lines.first() else { return };
         // Only the existing cursor row can have a suffix or wide cell to repair.
-        let first = line_at(0);
-        if ASCII || first.wide_count == 0 && first.text().len() == first.cols {
+        if first.wide_count == 0 && first.text().len() == first.cols {
             self.input_ascii(first.text());
         } else if !self.write_measured_prefix(first) {
             self.input_mixed_text(first.text());
         }
         self.carriage_return();
 
+        let template = self.grid.cursor.template.clone();
+        self.scroll_batches(
+            lines.len(),
+            |grid, region, batch, original, previous| {
+                grid.scroll_up_utf8(region, batch, &template, |i| {
+                    (i >= original).then(|| lines[previous + i])
+                });
+            },
+            |i| (lines[i].cols, lines[i]),
+            |row, line| write_measured_line(row, 0, line, &template),
+        );
+    }
+
+    #[inline]
+    fn scroll_batches<R>(
+        &mut self, count: usize,
+        pack: impl Fn(&mut Grid<Cell>, &Range<Line>, usize, usize, usize),
+        record: impl Fn(usize) -> (usize, R),
+        write: impl Fn(&mut crate::grid::Row<Cell>, R),
+    ) {
         let height = self.screen_lines();
         let capacity = height - 1;
         let region = Line(0)..Line(height as i32);
         let bottom = self.bottommost_line();
-        let template = self.grid.cursor.template.clone();
         let mut base = 0;
         while base < count {
             let remaining = count - base;
@@ -691,15 +868,7 @@ impl<T: EventListener> Term<T> {
                 // The row evicted by this scroll was deferred exactly one
                 // window earlier. It still borrows the original input slice.
                 let previous = base - capacity;
-                if ASCII {
-                    self.grid.scroll_up_ascii(&region, batch, &template, |i| {
-                        (i >= original).then(|| line_at(previous + i).text())
-                    });
-                } else {
-                    self.grid.scroll_up_utf8(&region, batch, &template, |i| {
-                        (i >= original).then(|| line_at(previous + i))
-                    });
-                }
+                pack(&mut self.grid, &region, batch, original, previous);
                 self.finish_scroll_up(region.clone(), batch);
             }
             #[cfg(feature = "bench")]
@@ -709,18 +878,19 @@ impl<T: EventListener> Term<T> {
             }
             let hidden = remaining.saturating_sub(capacity).min(batch);
             let prewritten = usize::from(base == 0);
-            let start = if self.graphics_events.is_some() || self.damage.graphics.is_some() {
+            let start = if self.graphics_events.as_ref()
+                .is_some_and(|events| events.has_sixel(self.mode.contains(TermMode::ALT_SCREEN)))
+            {
                 prewritten
             } else {
                 prewritten.max(hidden)
             };
             for i in start..batch {
-                let line = line_at(base + i);
+                let (cols, line) = record(base + i);
                 let index = bottom - (batch - i) as i32;
-                self.erase_sixel(index.0, index.0 + 1, 0, line.cols);
-                if let Some(events) = &self.damage.graphics { events.dirty_row(index.0); }
+                self.erase_sixel(index.0, index.0 + 1, 0, cols);
                 if i >= hidden {
-                    write_fresh_line(&mut self.grid[index], line, &template);
+                    write(&mut self.grid[index], line);
                 }
             }
             base += batch;

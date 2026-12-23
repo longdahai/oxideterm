@@ -51,15 +51,6 @@ impl ViewportShift {
             .filter(|dirty| !**dirty)
             .map(|_| source)
     }
-
-    pub fn map_cursor(&self, previous_row: usize) -> Option<usize> {
-        let distance = self.previous_offset.abs_diff(self.current_offset);
-        if self.current_offset >= self.previous_offset {
-            previous_row.checked_add(distance)
-        } else {
-            previous_row.checked_sub(distance)
-        }
-    }
 }
 
 /// Establish a new baseline only after the full frame has been captured.
@@ -77,6 +68,7 @@ pub fn take_update<T: EventListener>(
     size: TerminalSize,
     previous: FrameBasis,
     request: Request,
+    row_changed: impl Fn(&Term<T>, usize) -> bool,
     selection_overwritten: impl FnOnce(&Term<T>, TermDamage<'_>) -> bool,
 ) -> FrameUpdate {
     let offset = term.grid().display_offset();
@@ -91,7 +83,9 @@ pub fn take_update<T: EventListener>(
             TermDamage::Partial(entries) if compatible && previous.scrollback_lines == history => {
                 let rows = entries
                     .map(|entry| entry.line)
-                    .filter(|&row| row < size.rows);
+                    // The core also tracks cursor travel for legacy consumers and
+                    // selection checks. Only changed source rows need cell conversion.
+                    .filter(|&row| row < size.rows && row_changed(term, row));
                 match request {
                     Request::Output => FrameUpdate::Rows(rows.collect()),
                     Request::Scroll(_) => {
@@ -115,9 +109,13 @@ pub fn take_update<T: EventListener>(
             {
                 let mut rebuild = vec![false; size.rows];
                 rebuild[size.rows - lines..].fill(true);
+                let mut covered = 0;
                 for entry in damage.filter(|entry| entry.line < size.rows) {
                     // Writes can precede or follow any of the accumulated scrolls.
-                    rebuild[entry.line.saturating_sub(lines)..=entry.line].fill(true);
+                    // Entries arrive in row order; overlapping spans only need one fill.
+                    let start = entry.line.saturating_sub(lines).max(covered);
+                    covered = entry.line + 1;
+                    rebuild[start..covered].fill(true);
                 }
                 FrameUpdate::ScrollUp { lines, rebuild }
             }

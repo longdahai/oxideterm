@@ -262,9 +262,12 @@ pub(super) fn render_section(
                 page.section(section, cx)
             }
         }
-        SftpOpening | SftpEditing | SftpPerformance | SftpConflict => {
-            c.settings_sftp_section(section, None, cx)
-        }
+        SftpOpening | SftpEditing | SftpPerformance | SftpConflict => c.settings_sftp_section(
+            section,
+            #[cfg(not(target_family = "wasm"))]
+            None,
+            cx,
+        ),
         IdeEditing | IdeTypography | IdeAgent | IdeAgentPrivacy => {
             c.settings_ide_section(section, state.ide_custom, false, cx)
         }
@@ -345,7 +348,8 @@ pub(super) fn render_section(
                     .into_any_element(),
             ],
         ),
-        TerminalCommandBarControls
+        TerminalCommandHistory
+        | TerminalCommandBarControls
         | TerminalCommandBarFocusHandoff
         | TerminalCommandBarQuickCommands
         | TerminalAwarenessControls => c.command_bar_section(
@@ -431,6 +435,7 @@ fn keybindings(
         catalog: &state.catalog,
         search: &search,
         label: &label,
+        edit: c.dispatch.clone(),
         dispatch: Rc::new(move |req: KeybindingRequest, cx| {
             let _ = weak.update(cx, |s, cx| s.shortcut(req, cx));
         }),

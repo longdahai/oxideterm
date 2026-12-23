@@ -141,6 +141,7 @@ async fn cold_jump_chain_returns_only_the_ready_target_lease() {
     let call = || {
         PublicToolCall::ConnectNode(oxideterm_public_mcp::calls::ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         })
     };
     let (request, mut response) = queued_request(&host, &mut requests, &client, call()).await;
@@ -237,6 +238,107 @@ async fn cold_jump_chain_returns_only_the_ready_target_lease() {
 }
 
 #[tokio::test]
+async fn background_node_connect_survives_sync_deadlines_and_can_be_cancelled() {
+    use oxideterm_public_mcp::calls::{CancelOperationArgs, ConnectNodeArgs, OperationStateArgs};
+    use oxideterm_ssh::{
+        ConnectionChainProgress, ConnectionState, ConnectionTraceStage, ConnectionTraceStatus,
+        SshConfig,
+    };
+
+    let (_dir, host, mut backend, client, mut requests) =
+        dispatch_fixture(&[ToolGroup::NodeSession]);
+    let registry = SshConnectionRegistry::default();
+    backend.node_router = NodeRouter::new(registry.clone());
+    let node = NodeId::new("direct");
+    backend
+        .node_router
+        .upsert_node(node.clone(), SshConfig::default());
+    let connect = || {
+        PublicToolCall::ConnectNode(ConnectNodeArgs {
+            connection_ref: ConnectionRef::new(),
+            background: true,
+        })
+    };
+    let state = |operation_ref: &OperationRef| {
+        PublicToolCall::OperationState(OperationStateArgs {
+            operation_ref: operation_ref.clone(),
+        })
+    };
+    tokio::time::pause();
+    for cancel in [true, false] {
+        let (tx, rx) = tokio::sync::watch::channel(ConnectionChainProgress::queued(1));
+        let (request, reply) = queued_request(&host, &mut requests, &client, connect()).await;
+        backend.acquire_node_lease(request, node.clone(), "saved".into(), Some(rx));
+        let data = reply.await.unwrap().data.unwrap();
+        let id: OperationRef = serde_json::from_value(data["operation_ref"].clone()).unwrap();
+        assert_eq!(data["stage"], "queued");
+        tokio::time::advance(Duration::from_secs(96)).await;
+        tx.send_modify(|step| step.stage = ConnectionTraceStage::Authentication);
+        let (request, reply) = queued_request(&host, &mut requests, &client, state(&id)).await;
+        assert!(backend.dispatch(request).is_ok());
+        let progress = reply.await.unwrap().data.unwrap();
+        assert_eq!(progress["stage"], "authenticating");
+        assert!(progress.get("node_ref").is_none());
+        if cancel {
+            let (request, reply) = queued_request(
+                &host,
+                &mut requests,
+                &client,
+                PublicToolCall::CancelOperation(CancelOperationArgs {
+                    operation_ref: id.clone(),
+                }),
+            )
+            .await;
+            assert!(backend.dispatch(request).is_ok());
+            assert_eq!(reply.await.unwrap().data.unwrap()["cancel_requested"], true);
+            tokio::time::timeout(Duration::from_secs(1), tx.closed())
+                .await
+                .unwrap();
+            let (request, reply) = queued_request(&host, &mut requests, &client, state(&id)).await;
+            assert!(backend.dispatch(request).is_ok());
+            assert_eq!(reply.await.unwrap().data.unwrap()["stage"], "cancelled");
+            assert!(host.runtime_handles.lock().nodes.is_empty());
+            continue;
+        }
+        let handle = registry.acquire(
+            SshConfig::default(),
+            ConnectionConsumer::NodeRouter(node.0.clone()),
+        );
+        handle.set_physical(Arc::new(()));
+        registry.mark_state(handle.connection_id(), ConnectionState::Active);
+        backend
+            .node_router
+            .bind_connection(&node, handle.connection_id())
+            .unwrap();
+        tx.send_modify(|step| {
+            step.stage = ConnectionTraceStage::Ready;
+            step.status = ConnectionTraceStatus::Ready;
+        });
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .unwrap();
+        let (request, reply) = queued_request(&host, &mut requests, &client, state(&id)).await;
+        assert!(backend.dispatch(request).is_ok());
+        let ready = reply.await.unwrap().data.unwrap();
+        assert_eq!(ready["stage"], "ready");
+        let lease: NodeRef = serde_json::from_value(ready["node_ref"].clone()).unwrap();
+        assert_eq!(
+            host.node_lease(&client, &lease)
+                .unwrap()
+                .physical_connection_id
+                .as_deref(),
+            Some(handle.connection_id())
+        );
+        let (request, reply) = queued_request(&host, &mut requests, &client, connect()).await;
+        backend.acquire_node_lease(request, node.clone(), "saved".into(), None);
+        let ready = reply.await.unwrap().data.unwrap();
+        assert_eq!(ready["state"], "ready");
+        let reused: NodeRef = serde_json::from_value(ready["node_ref"].clone()).unwrap();
+        assert_eq!(host.node_lease(&client, &reused).unwrap().node_id, node);
+    }
+}
+
+#[tokio::test]
 async fn live_lease_cannot_bypass_host_tools_revocation() {
     use oxideterm_public_mcp::calls::{
         ConnectNodeArgs, HostToolOperation, HostToolResource, HostToolsCaptureArgs,
@@ -271,12 +373,53 @@ async fn live_lease_cannot_bypass_host_tools_revocation() {
         &client,
         PublicToolCall::ConnectNode(ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         }),
     )
     .await;
     backend.acquire_node_lease(request, node.clone(), "saved".into(), None);
     let node_ref: NodeRef =
         serde_json::from_value(response.await.unwrap().data.unwrap()["node_ref"].clone()).unwrap();
+    let capture = |resource| {
+        PublicToolCall::HostToolsCapture(HostToolsCaptureArgs {
+            node_ref: node_ref.clone(),
+            resource,
+            log_preset: Default::default(),
+            limit: 10,
+        })
+    };
+    let restart = || {
+        PublicToolCall::HostToolsOperate(Box::new(HostToolsOperateArgs {
+            node_ref: node_ref.clone(),
+            operation: HostToolOperation::ServiceRestart {
+                service_id: "demo.service".into(),
+            },
+        }))
+    };
+    router
+        .runtime_store()
+        .update_temporary_host_tool(
+            &node,
+            handle.connection_id(),
+            oxideterm_settings::HostToolId::Services,
+            oxideterm_settings::HostToolChange::Enabled(Some(false)),
+        )
+        .unwrap();
+    let disabled = "The requested Host Tool is disabled";
+    for (call, expected) in [
+        (capture(HostToolResource::Services), disabled),
+        (restart(), disabled),
+        // The unrelated system read reaches the marker transport, which cannot run commands.
+        (
+            capture(HostToolResource::System),
+            "The remote command could not be completed",
+        ),
+    ] {
+        let (request, response) = queued_request(&host, &mut receiver, &client, call).await;
+        assert!(backend.dispatch(request).is_ok());
+        assert_eq!(response.await.unwrap().error.as_deref(), Some(expected));
+    }
+
     let mut tools = router.node_ssh_tools(&node).unwrap();
     tools.host_tools = false;
     router.update_node_ssh_tools(&node, tools);
@@ -284,18 +427,8 @@ async fn live_lease_cannot_bypass_host_tools_revocation() {
         PublicToolCall::HostToolsCatalog(HostToolsCatalogArgs {
             node_ref: node_ref.clone(),
         }),
-        PublicToolCall::HostToolsCapture(HostToolsCaptureArgs {
-            node_ref: node_ref.clone(),
-            resource: HostToolResource::Services,
-            log_preset: Default::default(),
-            limit: 10,
-        }),
-        PublicToolCall::HostToolsOperate(Box::new(HostToolsOperateArgs {
-            node_ref,
-            operation: HostToolOperation::ServiceRestart {
-                service_id: "demo.service".into(),
-            },
-        })),
+        capture(HostToolResource::Services),
+        restart(),
     ] {
         let (request, response) = queued_request(&host, &mut receiver, &client, call).await;
         assert!(backend.dispatch(request).is_ok());
@@ -338,6 +471,7 @@ async fn disconnecting_one_shared_node_releases_its_mcp_and_sftp_consumers() {
         &client,
         PublicToolCall::ConnectNode(oxideterm_public_mcp::calls::ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         }),
     )
     .await;
@@ -453,6 +587,7 @@ async fn file_handle_survives_node_release_and_immediate_idle_reconnect() {
         &client,
         PublicToolCall::ConnectNode(ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         }),
     )
     .await;
@@ -1404,6 +1539,7 @@ async fn local_path_file_transfer_streams_to_disk_and_enforces_overwrite() {
         &client,
         PublicToolCall::ConnectNode(ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         }),
     )
     .await;
@@ -1957,6 +2093,7 @@ async fn local_path_directory_transfer_streams_tar_archive_both_directions() {
         &client,
         PublicToolCall::ConnectNode(ConnectNodeArgs {
             connection_ref: ConnectionRef::new(),
+            background: false,
         }),
     )
     .await;

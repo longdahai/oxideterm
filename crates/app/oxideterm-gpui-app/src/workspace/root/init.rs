@@ -114,7 +114,6 @@ impl WorkspaceApp {
                 Default::default(),
             ),
         )?;
-        settings_store.settings_mut().sidebar_ui.zen_mode = false;
         if let Err(error) = ensure_bundled_workspace_backgrounds(settings_store.path()) {
             // A background-gallery failure must not prevent the workspace from opening.
             tracing::warn!(
@@ -167,6 +166,7 @@ impl WorkspaceApp {
             settings,
             &connection_store,
         );
+        oxideterm_ai::provider_proxy::configure(settings, &connection_store);
         // Native plugin discovery intentionally stops at manifest parsing.
         // Legacy Tauri ESM plugins remain visible in Plugin Manager, but
         // the native path never evaluates JS or creates a WebView runtime.
@@ -212,19 +212,13 @@ impl WorkspaceApp {
         );
         let tokens = tokens_from_settings(settings, system_dark);
         let audit = Self::mount_audit(audit_state, tokens, &i18n, cx);
-        let initial_viewport_width = current_window_size(window).0;
-        let initial_sidebar_width = sidebar::clamp_responsive_sidebar_width(
-            settings.sidebar_ui.width as f32,
-            initial_viewport_width,
-            tokens.metrics.sidebar_min_width,
-            tokens.metrics.sidebar_max_width,
-        );
-        let initial_context_sidebar_width = sidebar::clamp_responsive_sidebar_width(
-            settings.sidebar_ui.ai_sidebar_width as f32,
-            initial_viewport_width,
-            AI_SIDEBAR_ABSOLUTE_MIN_WIDTH,
-            AI_SIDEBAR_ABSOLUTE_MAX_WIDTH,
-        );
+        let mut rails =
+            WorkspaceRails::from_settings(&settings.sidebar_ui, settings.ai.enabled, true, &tokens);
+        // Extension panel identities belong to the running plugin registry.
+        if rails.section == SidebarSection::Extensions {
+            rails.section = SidebarSection::Sessions;
+        }
+        rails.fit(current_window_size(window).0, &tokens);
         let overlay_exit_duration = oxideterm_gpui_ui::motion::duration(
             &tokens,
             oxideterm_gpui_ui::motion::MotionDuration::Control,
@@ -341,6 +335,7 @@ impl WorkspaceApp {
                 tokens,
                 i18n: i18n.clone(),
             },
+            &connection_store,
             forwarding_runtime.handle().clone(),
             cx,
         );
@@ -542,6 +537,9 @@ impl WorkspaceApp {
         );
         let (profiler_update_tx, profiler_update_rx) = tokio::sync::mpsc::channel(1);
         let host_tools_messages = HostToolsMessages::from_i18n(&i18n);
+        node_router
+            .runtime_store()
+            .set_host_tool_defaults(&settings_store.settings().host_tools);
         let host_tools = cx.new(|cx| {
             let mut host_tools = HostToolsEntity::new(
                 profiler_update_tx,
@@ -555,6 +553,10 @@ impl WorkspaceApp {
                 ssh_consumer_managed_key_resolver.clone(),
             );
             host_tools.set_messages(host_tools_messages);
+            host_tools.select_tool(
+                ContextSidebarTool::from_preference(&settings.sidebar_ui.host_tool),
+                cx,
+            );
             host_tools
         });
         let host_tools_panel = Self::mount_host_tools_panel(host_tools.clone(), cx);
@@ -600,6 +602,7 @@ impl WorkspaceApp {
                     workspace.push_host_tools_notice(notice.clone(), cx);
                 }
                 HostToolsEvent::ToolSelected => {
+                    workspace.persist_sidebar_settings(cx);
                     workspace.clear_ime_selection();
                     workspace.ime_marked_text = None;
                     cx.notify();
@@ -1163,26 +1166,7 @@ impl WorkspaceApp {
             ),
             split_drag: None,
             disclosure_motions: disclosure_motion::DisclosureMotions::default(),
-            rails: WorkspaceRails::new(
-                RailState::new(
-                    RailSide::Left,
-                    initial_sidebar_width,
-                    settings.sidebar_ui.collapsed,
-                    !settings.sidebar_ui.collapsed,
-                    &tokens,
-                ),
-                RailState::new(
-                    RailSide::Right,
-                    initial_context_sidebar_width,
-                    settings.sidebar_ui.ai_sidebar_collapsed,
-                    !settings.sidebar_ui.ai_sidebar_collapsed
-                        && !settings.sidebar_ui.zen_mode
-                        && settings.ai.enabled,
-                    &tokens,
-                ),
-                SidebarSection::from_settings_key(&settings.sidebar_ui.active_section),
-                ContextSidebarPanel::Assistant,
-            ),
+            rails,
             embedded_sftp_sidebar_resizing: false,
             zen_exit: zen_exit::ZenExitAffordance::default(),
             ai: AiWorkspaceViews {
@@ -1348,7 +1332,7 @@ impl WorkspaceApp {
             _overlay_observation: overlay_observation,
         };
         let workspace_window_bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            this.clamp_sidebar_widths_to_viewport(current_window_size(window).0, cx);
+            this.rails.fit(current_window_size(window).0, &this.tokens);
             this.update_ai_sidebar_overlay_for_window_bounds(window, cx);
             this.capture_main_window_state(window, cx);
         });
@@ -1391,7 +1375,13 @@ impl WorkspaceApp {
             this.plugin_entity.read(cx).request_subscription_sample();
         })
         .detach();
-        cx.observe(&workspace.ai.state, |this, _, cx| {
+        let mut attention = workspace.ai.state.read(cx).sidebar_attention();
+        cx.observe(&workspace.ai.state, move |this, ai, cx| {
+            let next = ai.read(cx).sidebar_attention();
+            if attention != next {
+                attention = next;
+                cx.notify();
+            }
             this.plugin_entity.read(cx).request_subscription_sample();
         })
         .detach();
@@ -1840,12 +1830,21 @@ impl WorkspaceApp {
         )
     }
 
+    pub(in crate::workspace) fn rail_surface_background(&self, side: RailSide, color: u32) -> Rgba {
+        if self.rails.rail(side).floating() {
+            rgba(0x00000000)
+        } else {
+            self.workspace_sidebar_background(color)
+        }
+    }
+
     pub(in crate::workspace) fn context_sidebar_content_background(&self, color: u32) -> Rgba {
-        // The context sidebar frame owns the sole full-height tint. Nested AI
-        // and Host Tools roots stay transparent so opacity cannot stack.
+        // The context sidebar frame (or floating overlay) owns the sole full-height tint.
+        // Nested AI and Host Tools roots stay transparent so opacity cannot stack.
         context_sidebar_inner_surface_background(
             color,
-            self.window_background_preferences().is_some()
+            self.rails.right.floating()
+                || self.window_background_preferences().is_some()
                 || oxideterm_gpui_ui::in_app_frosted_glass_enabled(),
         )
     }
