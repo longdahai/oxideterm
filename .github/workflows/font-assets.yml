@@ -1,0 +1,163 @@
+# Publishes the immutable on-demand font artifacts that the native app fetches.
+#
+# The app pins every downloadable face's decoded digest in
+# crates/app/oxideterm-font-assets/src/manifest.rs and reads the bytes from
+# `<tag>/<file>` on the release channels. Changing a font means bumping the
+# manifest tag in code; this workflow then publishes that tag and mirrors it to
+# AtomGit. An existing tag is never rewritten, and a mismatch aborts the run
+# instead of republishing different bytes under a tag that clients already cache.
+name: Font Assets
+run-name: Font Assets ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'publish builds and uploads the manifest tag; verify only re-checks it'
+        required: false
+        default: publish
+        type: choice
+        options:
+          - publish
+          - verify
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: font-assets
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  ATOMGIT_OWNER: AnalyseDeCircuit
+  ATOMGIT_REPO: oxideterm
+
+jobs:
+  publish:
+    name: Publish font assets
+    if: github.repository == 'AnalyseDeCircuit/oxideterm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.manifest.outputs.tag }}
+      verify_only: ${{ steps.manifest.outputs.verify_only }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The mirror job needs the tag this job creates on GitHub.
+          fetch-depth: 0
+
+      - name: Install Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Read manifest tag
+        id: manifest
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 -c "
+          import pathlib, re
+          text = pathlib.Path('crates/app/oxideterm-font-assets/src/manifest.rs').read_text()
+          print(re.search(r'MANIFEST_TAG: &str = \"([^\"]+)\"', text).group(1))
+          ")"
+          verify_only=false
+          if [[ "${MODE}" == "verify" ]]; then verify_only=true; fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "verify_only=${verify_only}" >> "${GITHUB_OUTPUT}"
+          echo "Manifest tag: ${tag}"
+
+      - name: Publish artifacts
+        if: steps.manifest.outputs.verify_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/release/publish_font_assets.py --upload
+
+      - name: Verify published artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/release/publish_font_assets.py --verify-published
+
+  mirror:
+    name: Mirror font assets to AtomGit
+    needs: publish
+    if: github.repository == 'AnalyseDeCircuit/oxideterm' && needs.publish.outputs.verify_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      ASSET_TAG: ${{ needs.publish.outputs.tag }}
+    steps:
+      - name: Check out mirror scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Push asset tag to AtomGit
+        env:
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ATOMGIT_TOKEN}" ]]; then
+            echo "::error::ATOMGIT_TOKEN secret is not configured in GitHub repository secrets."
+            exit 1
+          fi
+
+          atomgit_url="https://atomgit.com/${ATOMGIT_OWNER}/${ATOMGIT_REPO}.git"
+          git fetch --no-tags origin "+refs/tags/${ASSET_TAG}:refs/tags/${ASSET_TAG}"
+          target_commit="$(git rev-parse "${ASSET_TAG}^{commit}")"
+
+          remote_tag_commit() {
+            git ls-remote "${atomgit_url}" "refs/tags/${ASSET_TAG}" "refs/tags/${ASSET_TAG}^{}" | tail -n 1 | awk '{print $1}'
+          }
+          remote_commit="$(remote_tag_commit)"
+          if [[ "${remote_commit}" == "${target_commit}" ]]; then
+            echo "AtomGit already has ${ASSET_TAG}."
+            exit 0
+          fi
+
+          askpass="$(mktemp)"
+          trap 'rm -f "${askpass}"' EXIT
+          cat <<'EOF' > "${askpass}"
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*|*username*) printf '%s\n' "${ATOMGIT_OWNER}" ;;
+            *) printf '%s\n' "${ATOMGIT_TOKEN}" ;;
+          esac
+          EOF
+          chmod 700 "${askpass}"
+
+          if ! push_log="$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${askpass}" \
+            git push "${atomgit_url}" "refs/tags/${ASSET_TAG}:refs/tags/${ASSET_TAG}" 2>&1)"; then
+            # Read-only mirrors import the tag asynchronously. Never retry the denied write.
+            if [[ "$push_log" != *CH.00905403* ]]; then
+              echo "::error::AtomGit rejected the tag push."
+              exit 1
+            fi
+            echo "Waiting for AtomGit's scheduled tag import..."
+            for delay in 10 20 30 60 90 90; do
+              sleep "$delay"
+              remote_commit="$(remote_tag_commit)"
+              if [[ "${remote_commit}" == "${target_commit}" ]]; then
+                echo "Verified mirrored tag ${ASSET_TAG}."
+                exit 0
+              fi
+              if [[ -n "${remote_commit}" ]]; then break; fi
+            done
+            echo "::error::AtomGit has not mirrored ${ASSET_TAG} at ${target_commit}."
+            exit 1
+          fi
+
+      - name: Mirror attachments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: python -u .github/scripts/sync_atomgit_assets.py

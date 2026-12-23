@@ -868,6 +868,15 @@ jobs:
           echo "version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
 
+      - name: Publish on-demand font assets
+        # The binaries pin these artifacts by digest, so publishing installers
+        # without them would ship terminals that can never render their fallback
+        # weights. Upload is idempotent: existing assets with the same bytes are
+        # kept, and any mismatch aborts the release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/release/publish_font_assets.py --upload
+
       - name: Resolve release notes
         id: release_notes
         shell: bash
