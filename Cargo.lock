@@ -7694,6 +7694,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideterm-font-assets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "oxideterm-atomic-file",
+ "oxideterm-environment",
+ "oxideterm-network-proxy",
+ "oxideterm-settings",
+ "oxideterm-update",
+ "reqwest",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "oxideterm-forwarding"
 version = "0.1.0"
 dependencies = [
@@ -7820,6 +7841,7 @@ dependencies = [
  "oxideterm-editor-syntax",
  "oxideterm-environment",
  "oxideterm-et",
+ "oxideterm-font-assets",
  "oxideterm-forwarding",
  "oxideterm-ftp",
  "oxideterm-gpui-ai",

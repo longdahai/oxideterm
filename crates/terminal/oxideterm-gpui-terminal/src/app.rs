@@ -537,6 +537,9 @@ pub struct TerminalPane {
     metrics: TerminalMetrics,
     metrics_dirty: bool,
     metrics_scale_factor_bits: u32,
+    /// Font set revision the current metrics were measured against. A lazily
+    /// registered face bumps the revision and must invalidate the cached metrics.
+    metrics_font_generation: usize,
     selection: Option<TerminalSelection>,
     paste_editor: Option<paste::PasteEditor>,
     line_paste_task: Option<gpui::Task<()>>,
@@ -1339,6 +1342,7 @@ impl TerminalPane {
         let focus_handle = cx.focus_handle();
         let metrics = TerminalMetrics::measure_with_preferences(window, &preferences);
         let metrics_scale_factor_bits = window.scale_factor().to_bits();
+        let metrics_font_generation = window.text_system().font_generation();
         window.focus(&focus_handle, cx);
         terminal.lock().set_focused(true)?;
         let trzsz_owner_id = format!(
@@ -1497,6 +1501,7 @@ impl TerminalPane {
             metrics,
             metrics_dirty: false,
             metrics_scale_factor_bits,
+            metrics_font_generation,
             selection: None,
             paste_editor: None,
             line_paste_task: None,

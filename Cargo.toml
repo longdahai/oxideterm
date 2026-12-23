@@ -11,6 +11,7 @@ members = [
 
   "crates/app/oxideterm-cli",
   "crates/app/oxideterm-desktop-presence",
+  "crates/app/oxideterm-font-assets",
   "crates/app/oxideterm-gpui-app",
   "crates/app/oxideterm-gpui-web",
   "crates/app/oxideterm-portable-runtime",
@@ -194,6 +195,7 @@ oxideterm-docker = { path = "crates/connection/oxideterm-docker" }
 oxideterm-editor-core = { path = "crates/editor/oxideterm-editor-core" }
 oxideterm-editor-syntax = { path = "crates/editor/oxideterm-editor-syntax" }
 oxideterm-environment = { path = "crates/foundation/oxideterm-environment" }
+oxideterm-font-assets = { path = "crates/app/oxideterm-font-assets" }
 oxideterm-et = { path = "crates/connection/oxideterm-et", default-features = false }
 oxideterm-forwarding = { path = "crates/connection/oxideterm-forwarding", default-features = false }
 oxideterm-ftp = { path = "crates/transfer/oxideterm-ftp" }

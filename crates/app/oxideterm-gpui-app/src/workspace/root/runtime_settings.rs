@@ -84,29 +84,7 @@ impl WorkspaceApp {
             // so unrelated form edits must not repeat that work.
             crate::app_icon::install_runtime_app_icon(settings.appearance.app_icon);
         }
-        let has_terminal = !self.tab_host.read(cx).panes().is_empty();
-        let load_fonts = if has_terminal {
-            bundled_fonts::load_terminal_font_open_critical
-        } else {
-            bundled_fonts::load_ui_startup_fonts
-        };
-        if let Err(error) = load_fonts(settings, &cx.text_system()) {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "failed to load selected bundled terminal font; falling back to system fonts"
-            );
-        }
-        if has_terminal
-            && let Err(error) = bundled_fonts::load_terminal_font_explicit_secondary_faces(
-                settings,
-                &cx.text_system(),
-            )
-        {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "failed to load selected secondary bundled terminal fonts; falling back to system fonts"
-            );
-        }
+        bundled_fonts::apply_terminal_font_settings(settings, cx);
         self.i18n
             .set_locale(locale_from_settings(settings.general.language));
         if previous_settings.terminal.autosuggest != settings.terminal.autosuggest {

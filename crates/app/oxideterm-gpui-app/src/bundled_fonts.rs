@@ -3,17 +3,19 @@
 
 //! Bundled terminal font registration for the native GPUI app.
 //!
-//! MapleMono faces are embedded as independent Zstd frames and decompressed
-//! only when registered. GPUI/font-kit still receives the original SFNT bytes.
-//! UI startup registers only borrowed faces. Auto loads its CJK fallback at first use.
+//! Every window needs a monospace face before the first frame, so the JetBrains
+//! family and the Maple CJK fallback are embedded. The remaining weights are
+//! large and rarely used, so they are resolved as "cache, then download" by
+//! [`oxideterm_font_assets`] and registered once verified bytes are available.
+//! A face that is not ready yet simply falls back to the embedded family.
 
-use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use std::{borrow::Cow, collections::HashSet, sync::Mutex};
 
 use anyhow::{Context as _, Result};
-use gpui::TextSystem;
-use oxideterm_settings::{FontFamily, PersistedSettings};
+use futures_util::future::join_all;
+use gpui::{App, TextSystem};
+use oxideterm_font_assets::{AcquiredFont, FontAsset, FontAssetStore};
+use oxideterm_settings::{FontFamily, PersistedSettings, UpdateSource};
 
 const JETBRAINS_REGULAR: &[u8] =
     include_bytes!("../resources/fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Subset-Regular.ttf");
@@ -24,29 +26,9 @@ const JETBRAINS_ITALIC: &[u8] =
 const JETBRAINS_BOLD_ITALIC: &[u8] = include_bytes!(
     "../resources/fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Subset-BoldItalic.ttf"
 );
-const MESLO_REGULAR: &[u8] =
-    include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-Regular.ttf");
-const MESLO_BOLD: &[u8] =
-    include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-Bold.ttf");
-const MESLO_ITALIC: &[u8] =
-    include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-Italic.ttf");
-const MESLO_BOLD_ITALIC: &[u8] =
-    include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-BoldItalic.ttf");
 const MAPLE_REGULAR: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/MapleMono-NF-CN-Subset-Regular.ttf.zst"
-));
-const MAPLE_BOLD: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-Bold.ttf.zst"
-));
-const MAPLE_ITALIC: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-Italic.ttf.zst"
-));
-const MAPLE_BOLD_ITALIC: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-BoldItalic.ttf.zst"
 ));
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -66,33 +48,56 @@ pub(crate) enum BundledTerminalFace {
 }
 
 impl BundledTerminalFace {
-    fn embedded_bytes(self) -> &'static [u8] {
+    /// Bytes compiled into the binary, or `None` for a downloaded face.
+    fn embedded(self) -> Option<&'static [u8]> {
         match self {
-            Self::JetBrainsRegular => JETBRAINS_REGULAR,
-            Self::JetBrainsBold => JETBRAINS_BOLD,
-            Self::JetBrainsItalic => JETBRAINS_ITALIC,
-            Self::JetBrainsBoldItalic => JETBRAINS_BOLD_ITALIC,
-            Self::MesloRegular => MESLO_REGULAR,
-            Self::MesloBold => MESLO_BOLD,
-            Self::MesloItalic => MESLO_ITALIC,
-            Self::MesloBoldItalic => MESLO_BOLD_ITALIC,
-            Self::MapleRegular => MAPLE_REGULAR,
-            Self::MapleBold => MAPLE_BOLD,
-            Self::MapleItalic => MAPLE_ITALIC,
-            Self::MapleBoldItalic => MAPLE_BOLD_ITALIC,
+            Self::JetBrainsRegular => Some(JETBRAINS_REGULAR),
+            Self::JetBrainsBold => Some(JETBRAINS_BOLD),
+            Self::JetBrainsItalic => Some(JETBRAINS_ITALIC),
+            Self::JetBrainsBoldItalic => Some(JETBRAINS_BOLD_ITALIC),
+            // The CJK fallback must exist on the first non-ASCII run, which can
+            // happen before any download could finish.
+            Self::MapleRegular => Some(MAPLE_REGULAR),
+            Self::MesloRegular
+            | Self::MesloBold
+            | Self::MesloItalic
+            | Self::MesloBoldItalic
+            | Self::MapleBold
+            | Self::MapleItalic
+            | Self::MapleBoldItalic => None,
         }
     }
 
-    fn is_maple(self) -> bool {
-        matches!(
-            self,
-            Self::MapleRegular | Self::MapleBold | Self::MapleItalic | Self::MapleBoldItalic
-        )
+    /// Manifest entry for a face that is fetched instead of embedded.
+    fn on_demand(self) -> Option<&'static FontAsset> {
+        let file_name = match self {
+            Self::MesloRegular => "MesloLGMNerdFontMono-Subset-Regular.ttf",
+            Self::MesloBold => "MesloLGMNerdFontMono-Subset-Bold.ttf",
+            Self::MesloItalic => "MesloLGMNerdFontMono-Subset-Italic.ttf",
+            Self::MesloBoldItalic => "MesloLGMNerdFontMono-Subset-BoldItalic.ttf",
+            Self::MapleBold => "MapleMono-NF-CN-Subset-Bold.ttf",
+            Self::MapleItalic => "MapleMono-NF-CN-Subset-Italic.ttf",
+            Self::MapleBoldItalic => "MapleMono-NF-CN-Subset-BoldItalic.ttf",
+            Self::JetBrainsRegular
+            | Self::JetBrainsBold
+            | Self::JetBrainsItalic
+            | Self::JetBrainsBoldItalic
+            | Self::MapleRegular => return None,
+        };
+        oxideterm_font_assets::asset_for_file_name(file_name)
     }
 
+    fn is_compressed(self) -> bool {
+        self == Self::MapleRegular
+    }
+
+    /// Decodes an embedded face. Downloaded faces report an error so a caller
+    /// cannot accidentally treat a missing face as an empty font.
     pub(crate) fn load(self) -> Result<Cow<'static, [u8]>> {
-        let bytes = self.embedded_bytes();
-        if self.is_maple() {
+        let bytes = self
+            .embedded()
+            .with_context(|| format!("{self:?} is not embedded in the binary"))?;
+        if self.is_compressed() {
             // The build script writes frames with their original length, allowing one allocation.
             let size = zstd::zstd_safe::get_frame_content_size(bytes)
                 .map_err(|error| anyhow::anyhow!("invalid bundled font {self:?}: {error}"))?
@@ -124,32 +129,56 @@ const ALL_TERMINAL_FACES: &[BundledTerminalFace] = &[
     BundledTerminalFace::MapleBoldItalic,
 ];
 
-static LOADED_TERMINAL_FACES: LazyLock<Mutex<HashSet<BundledTerminalFace>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static LOADED_TERMINAL_FACES: Mutex<Option<HashSet<BundledTerminalFace>>> = Mutex::new(None);
+static ON_DEMAND_STATE: Mutex<Option<OnDemandState>> = Mutex::new(None);
 
-fn ui_startup_faces(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
-    let mut faces = critical_faces_for_settings(settings);
-    faces.retain(|face| !face.is_maple());
-    faces
+/// Faces already registered plus faces with an in-flight transfer. Both are
+/// process wide: a second window must not start a duplicate download.
+#[derive(Default)]
+struct OnDemandState {
+    loaded: HashSet<BundledTerminalFace>,
+    pending: HashSet<BundledTerminalFace>,
+}
+
+/// Owner of the cache and the download runtime for lazily fetched faces.
+pub(crate) struct OnDemandFonts {
+    store: std::sync::Arc<FontAssetStore>,
+    runtime: tokio::runtime::Handle,
+    text_system: std::sync::Arc<TextSystem>,
+}
+
+impl gpui::Global for OnDemandFonts {}
+
+/// Installs the runtime owner used by [`request_on_demand_faces`].
+///
+/// The cache and the set of loaded faces are process wide because every window
+/// shares one text system; reinstalling only replaces the runtime handle.
+pub(crate) fn install_on_demand_fonts(
+    cx: &mut App,
+    settings_path: &std::path::Path,
+    runtime: tokio::runtime::Handle,
+) {
+    let store = match cx.try_global::<OnDemandFonts>() {
+        // Keep the existing cache owner and its cooldown history across windows.
+        Some(existing) => existing.store.clone(),
+        None => FontAssetStore::new(settings_path.to_path_buf()),
+    };
+    cx.set_global(OnDemandFonts {
+        store,
+        runtime,
+        text_system: cx.text_system().clone(),
+    });
 }
 
 pub(crate) fn load_ui_startup_fonts(
     settings: &PersistedSettings,
     text_system: &TextSystem,
 ) -> Result<()> {
-    register_faces(text_system, &ui_startup_faces(settings))
-}
-
-pub(crate) fn load_terminal_font_open_critical(
-    settings: &PersistedSettings,
-    text_system: &TextSystem,
-) -> Result<()> {
-    let faces = critical_faces_for_settings(settings);
-    register_faces(text_system, &faces)
+    register_embedded_faces(text_system, &embedded_faces_for_settings(settings))
 }
 
 pub(crate) fn load_terminal_cjk_fallback_regular(text_system: &TextSystem) {
-    if let Err(error) = register_faces(text_system, &[BundledTerminalFace::MapleRegular]) {
+    if let Err(error) = register_embedded_faces(text_system, &[BundledTerminalFace::MapleRegular]) {
         tracing::warn!(
             error = %format!("{error:#}"),
             "failed to load bundled CJK terminal fallback; falling back to system fonts"
@@ -157,40 +186,28 @@ pub(crate) fn load_terminal_cjk_fallback_regular(text_system: &TextSystem) {
     }
 }
 
-pub(crate) fn load_terminal_font_explicit_secondary_faces(
-    settings: &PersistedSettings,
-    text_system: &TextSystem,
-) -> Result<()> {
-    let faces = secondary_faces_for_explicit_settings(settings);
-    register_faces(text_system, &faces)
-}
-
-fn critical_faces_for_family(family: FontFamily) -> &'static [BundledTerminalFace] {
+fn embedded_faces_for_family(family: FontFamily) -> &'static [BundledTerminalFace] {
     match family {
         // Tauri prepares regular+bold for Latin bundled fonts before open.
         FontFamily::Jetbrains => &[
             BundledTerminalFace::JetBrainsRegular,
             BundledTerminalFace::JetBrainsBold,
         ],
-        FontFamily::Meslo => &[
-            BundledTerminalFace::MesloRegular,
-            BundledTerminalFace::MesloBold,
-        ],
-        // Maple is large: regular is the critical path; other weights stay
-        // deferred until native grows an idle/background font warmer.
-        FontFamily::Maple => &[BundledTerminalFace::MapleRegular],
+        // Meslo and the heavier Maple weights arrive from the font cache, so the
+        // embedded Latin family is the only guaranteed face at terminal open.
+        FontFamily::Meslo | FontFamily::Maple => &[BundledTerminalFace::JetBrainsRegular],
         FontFamily::Cascadia | FontFamily::Consolas | FontFamily::Menlo | FontFamily::Custom => &[],
     }
 }
 
-fn critical_faces_for_settings(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
+fn embedded_faces_for_settings(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
     // The editor and Markdown code surfaces always use the bundled JetBrains family,
     // independently of the terminal's selected family.
     let mut faces = vec![BundledTerminalFace::JetBrainsRegular];
-    let terminal_faces = critical_faces_for_family(settings.terminal.font_family);
+    let terminal_faces = embedded_faces_for_family(settings.terminal.font_family);
     let terminal_faces = if terminal_faces.is_empty() {
         // System and custom choices still need a bundled monospace fallback if lookup fails.
-        critical_faces_for_family(FontFamily::Jetbrains)
+        embedded_faces_for_family(FontFamily::Jetbrains)
     } else {
         terminal_faces
     };
@@ -209,31 +226,68 @@ fn critical_faces_for_settings(settings: &PersistedSettings) -> Vec<BundledTermi
     faces
 }
 
-fn secondary_faces_for_explicit_settings(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
-    let uses_maple_terminal = settings.terminal.font_family == FontFamily::Maple;
-    let uses_maple_cjk =
-        settings.terminal.cjk_font_family.trim() == oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY;
-    if !uses_maple_terminal && !uses_maple_cjk {
-        return Vec::new();
+fn on_demand_faces_for_settings(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
+    let mut faces = Vec::new();
+    let wants_maple = settings.terminal.font_family == FontFamily::Maple
+        || settings.terminal.cjk_font_family.trim() == oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY;
+    if wants_maple {
+        faces.extend([
+            BundledTerminalFace::MapleBold,
+            BundledTerminalFace::MapleItalic,
+            BundledTerminalFace::MapleBoldItalic,
+        ]);
     }
-
-    // Only explicit Maple selections need the larger, style-specific faces.
-    vec![
-        BundledTerminalFace::MapleBold,
-        BundledTerminalFace::MapleItalic,
-        BundledTerminalFace::MapleBoldItalic,
-    ]
+    if settings.terminal.font_family == FontFamily::Meslo {
+        faces.extend([
+            BundledTerminalFace::MesloRegular,
+            BundledTerminalFace::MesloBold,
+            BundledTerminalFace::MesloItalic,
+            BundledTerminalFace::MesloBoldItalic,
+        ]);
+    }
+    faces
 }
 
-fn register_faces(text_system: &TextSystem, faces: &[BundledTerminalFace]) -> Result<()> {
+/// Registers every face that the current settings can render.
+///
+/// Embedded faces install immediately; the rest are requested in the background
+/// and appear once verified. Callers never wait for a download here.
+pub(crate) fn apply_terminal_font_settings(settings: &PersistedSettings, cx: &mut App) {
+    let text_system = cx.text_system().clone();
+    if let Err(error) =
+        register_embedded_faces(&text_system, &embedded_faces_for_settings(settings))
+    {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "failed to load selected bundled terminal font; falling back to system fonts"
+        );
+    }
+    if settings.general.effective_offline_mode() {
+        // Offline mode is an explicit "no network" contract; a cached face is
+        // still picked up by the next online pass, so nothing is lost here.
+        return;
+    }
+    request_on_demand_faces(
+        cx,
+        &on_demand_faces_for_settings(settings),
+        settings.general.update_source,
+    );
+}
+
+fn register_embedded_faces(text_system: &TextSystem, faces: &[BundledTerminalFace]) -> Result<()> {
     let mut inserted_faces = Vec::new();
     let fonts = {
         let mut loaded = LOADED_TERMINAL_FACES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let loaded = loaded.get_or_insert_with(HashSet::new);
         let mut fonts = Vec::new();
         for face in faces {
             if loaded.contains(face) || inserted_faces.contains(face) {
+                continue;
+            }
+            if face.embedded().is_none() {
+                // Downloading is asynchronous; a synchronous caller keeps the fallback.
                 continue;
             }
             fonts.push(face.load()?);
@@ -250,6 +304,7 @@ fn register_faces(text_system: &TextSystem, faces: &[BundledTerminalFace]) -> Re
         let mut loaded = LOADED_TERMINAL_FACES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let loaded = loaded.get_or_insert_with(HashSet::new);
         for face in inserted_faces {
             loaded.remove(&face);
         }
@@ -258,30 +313,206 @@ fn register_faces(text_system: &TextSystem, faces: &[BundledTerminalFace]) -> Re
     Ok(())
 }
 
+/// Starts background acquisition for `faces` that are neither loaded nor pending.
+///
+/// Everything runs after the current frame, so a first render never waits on the
+/// network. Failures are logged at debug level only: the embedded family keeps
+/// rendering, and the store retries after its cooldown expires.
+pub(crate) fn request_on_demand_faces(
+    cx: &mut App,
+    faces: &[BundledTerminalFace],
+    source: UpdateSource,
+) {
+    let Some(fonts) = cx.try_global::<OnDemandFonts>() else {
+        return;
+    };
+    let mut claimed = Vec::new();
+    let assets: Vec<&'static FontAsset> = {
+        let mut state = ON_DEMAND_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = state.get_or_insert_with(OnDemandState::default);
+        let mut assets = Vec::new();
+        for face in faces {
+            if state.loaded.contains(face) || state.pending.contains(face) {
+                continue;
+            }
+            let Some(asset) = face.on_demand() else {
+                continue;
+            };
+            state.pending.insert(*face);
+            claimed.push(*face);
+            assets.push(asset);
+        }
+        assets
+    };
+    if assets.is_empty() {
+        return;
+    }
+
+    let store = fonts.store.clone();
+    let runtime = fonts.runtime.clone();
+    let text_system = fonts.text_system.clone();
+    let transfer = runtime.spawn({
+        let assets = assets.clone();
+        async move { join_all(assets.into_iter().map(|asset| store.acquire(asset, source))).await }
+    });
+
+    cx.spawn(async move |cx| {
+        // A closed window drops this task before the transfer completes; the guard
+        // then releases the in-flight markers so a later window can retry them.
+        let _pending = PendingFaces::new(claimed);
+        let Ok(results) = transfer.await else {
+            return;
+        };
+        let acquired: Vec<AcquiredFont> = results
+            .into_iter()
+            .inspect(|result: &std::result::Result<AcquiredFont, _>| {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "terminal font is not available yet");
+                }
+            })
+            .filter_map(Result::ok)
+            .collect();
+        if acquired.is_empty() {
+            return;
+        }
+        let registered: Vec<BundledTerminalFace> = acquired
+            .iter()
+            .filter_map(|font| {
+                ALL_TERMINAL_FACES
+                    .iter()
+                    .copied()
+                    .find(|face| face.on_demand() == Some(font.asset))
+            })
+            .collect();
+        let installed = acquired
+            .into_iter()
+            .map(|font| Cow::Owned(font.bytes))
+            .collect::<Vec<_>>();
+
+        let added = text_system.add_fonts(installed);
+        if let Err(error) = &added {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to register downloaded terminal fonts"
+            );
+        }
+        let _ = cx.update(|cx| {
+            if added.is_ok() {
+                ON_DEMAND_STATE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get_or_insert_with(OnDemandState::default)
+                    .loaded
+                    .extend(registered);
+                // A new face changes text metrics, so every window must shape again.
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Releases the process-wide in-flight markers owned by one acquisition task.
+///
+/// Without this a closed window would leave a face marked pending forever and
+/// no later window could ever retry it. Registering the bytes happens before the
+/// guard drops, so a successful face moves to `loaded` first.
+struct PendingFaces {
+    faces: Vec<BundledTerminalFace>,
+}
+
+impl PendingFaces {
+    fn new(faces: Vec<BundledTerminalFace>) -> Self {
+        Self { faces }
+    }
+}
+
+impl Drop for PendingFaces {
+    fn drop(&mut self) {
+        if self.faces.is_empty() {
+            return;
+        }
+        let mut state = ON_DEMAND_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        for face in self.faces.drain(..) {
+            state.pending.remove(&face);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bundled_maple_faces_preserve_the_complete_original_fonts() {
-        for (face, style) in [
-            (BundledTerminalFace::MapleRegular, "Regular"),
-            (BundledTerminalFace::MapleBold, "Bold"),
-            (BundledTerminalFace::MapleItalic, "Italic"),
-            (BundledTerminalFace::MapleBoldItalic, "BoldItalic"),
-        ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "resources/fonts/MapleMono/MapleMono-NF-CN-Subset-{style}.ttf"
-            ));
-            let original = std::fs::read(path).unwrap();
-            let decoded = face.load().unwrap();
+    fn bundled_maple_regular_preserves_the_complete_original_font() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/fonts/MapleMono/MapleMono-NF-CN-Subset-Regular.ttf");
+        let original = std::fs::read(path).unwrap();
+        let decoded = BundledTerminalFace::MapleRegular.load().unwrap();
+        assert!(
+            decoded.as_ref() == original.as_slice(),
+            "the embedded CJK fallback must preserve every original byte"
+        );
+        assert!(
+            BundledTerminalFace::MapleRegular.embedded().unwrap().len() < original.len(),
+            "the embedded CJK fallback must stay compressed"
+        );
+    }
+
+    #[test]
+    fn on_demand_faces_match_the_repository_sources() {
+        for face in ALL_TERMINAL_FACES {
+            match (face.embedded(), face.on_demand()) {
+                (Some(_), None) => {}
+                (None, Some(asset)) => {
+                    // The manifest pins decoded bytes; the release pipeline compresses
+                    // this exact file, so a stale pin would publish an unusable artifact.
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("resources/fonts")
+                        .join(asset.family)
+                        .join(asset.file_name);
+                    let original = std::fs::read(&path).unwrap_or_else(|error| {
+                        panic!("missing repository font {}: {error}", path.display())
+                    });
+                    assert_eq!(
+                        original.len() as u64,
+                        asset.font_bytes,
+                        "{face:?} must pin the repository file length"
+                    );
+                    assert_eq!(
+                        oxideterm_font_assets::sha256_hex(&original),
+                        asset.font_sha256,
+                        "{face:?} must pin the repository file digest"
+                    );
+                }
+                (Some(_), Some(_)) => panic!("{face:?} cannot be both embedded and downloaded"),
+                (None, None) => panic!("{face:?} has no source"),
+            }
+        }
+    }
+
+    #[test]
+    fn on_demand_faces_cover_every_manifest_entry() {
+        for asset in oxideterm_font_assets::on_demand_assets() {
+            let face = ALL_TERMINAL_FACES
+                .iter()
+                .find(|face| face.on_demand() == Some(asset))
+                .unwrap_or_else(|| panic!("{} has no face", asset.file_name));
             assert!(
-                decoded.as_ref() == original.as_slice(),
-                "{face:?} must preserve every original byte"
+                face.embedded().is_none(),
+                "{face:?} must be downloaded, not embedded"
             );
-            assert!(
-                face.embedded_bytes().len() < original.len(),
-                "{face:?} must reduce embedded size"
+            assert_eq!(
+                asset.remote_file_name(),
+                format!("{}.zst", asset.file_name),
+                "{face:?} must be published as a Zstd artifact"
             );
         }
     }
@@ -308,7 +539,17 @@ mod tests {
                 }
             };
 
-            let bytes = face.load().unwrap();
+            let bytes = match face.embedded() {
+                Some(_) => face.load().unwrap(),
+                None => {
+                    let asset = face.on_demand().unwrap();
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("resources/fonts")
+                        .join(asset.family)
+                        .join(asset.file_name);
+                    Cow::Owned(std::fs::read(&path).unwrap())
+                }
+            };
             let runtime_family_names = sfnt_runtime_family_names(&bytes);
             assert!(
                 !runtime_family_names.is_empty(),
@@ -324,31 +565,30 @@ mod tests {
     }
 
     #[test]
-    fn terminal_open_loads_maple_only_for_explicit_choices() {
-        use BundledTerminalFace::{
-            JetBrainsBold, JetBrainsRegular, MapleRegular, MesloBold, MesloRegular,
-        };
+    fn terminal_open_keeps_only_embedded_faces() {
+        use BundledTerminalFace::{JetBrainsRegular, MapleRegular, MesloRegular};
         let mut auto = PersistedSettings::default();
         auto.terminal.font_family = FontFamily::Jetbrains;
         auto.terminal.cjk_font_family.clear();
+        assert_eq!(embedded_faces_for_settings(&auto), [JetBrainsRegular]);
+        assert!(on_demand_faces_for_settings(&auto).is_empty());
+
+        let mut meslo = PersistedSettings::default();
+        meslo.terminal.font_family = FontFamily::Meslo;
+        assert_eq!(embedded_faces_for_settings(&meslo), [JetBrainsRegular]);
+        assert!(on_demand_faces_for_settings(&meslo).contains(&MesloRegular));
+
+        let mut maple_cjk = PersistedSettings::default();
+        maple_cjk.terminal.cjk_font_family = oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY.into();
+        assert!(embedded_faces_for_settings(&maple_cjk).contains(&MapleRegular));
         assert_eq!(
-            critical_faces_for_settings(&auto),
-            [JetBrainsRegular, JetBrainsBold]
+            on_demand_faces_for_settings(&maple_cjk),
+            [
+                BundledTerminalFace::MapleBold,
+                BundledTerminalFace::MapleItalic,
+                BundledTerminalFace::MapleBoldItalic
+            ]
         );
-        for (family, cjk, startup) in [
-            (FontFamily::Maple, "", vec![JetBrainsRegular]),
-            (
-                FontFamily::Meslo,
-                oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY,
-                vec![JetBrainsRegular, MesloRegular, MesloBold],
-            ),
-        ] {
-            let mut settings = PersistedSettings::default();
-            settings.terminal.font_family = family;
-            settings.terminal.cjk_font_family = cjk.into();
-            assert_eq!(ui_startup_faces(&settings), startup);
-            assert!(critical_faces_for_settings(&settings).contains(&MapleRegular));
-        }
     }
 
     #[test]
@@ -366,7 +606,7 @@ mod tests {
             settings.terminal.font_family = family;
 
             assert!(
-                critical_faces_for_settings(&settings)
+                embedded_faces_for_settings(&settings)
                     .contains(&BundledTerminalFace::JetBrainsRegular),
                 "{family:?} must keep the app code font available"
             );

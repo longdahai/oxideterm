@@ -325,10 +325,27 @@ impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_host_window(window, cx);
         let current_scale_bits = window.scale_factor().to_bits();
-        if self.metrics_dirty || self.metrics_scale_factor_bits != current_scale_bits {
+        let current_font_generation = window.text_system().font_generation();
+        if self.metrics_dirty
+            || self.metrics_scale_factor_bits != current_scale_bits
+            || self.metrics_font_generation != current_font_generation
+        {
             self.metrics = TerminalMetrics::measure_with_preferences(window, &self.preferences);
             self.metrics_scale_factor_bits = current_scale_bits;
+            self.metrics_font_generation = current_font_generation;
             self.metrics_dirty = false;
+            // Re-measured cell metrics change the grid, so the cached row layouts
+            // and the acknowledged PTY geometry no longer describe this pane.
+            self.layout_cache.borrow_mut().clear();
+            self.last_pty_resize = None;
+            self.pending_pty_resize = None;
+            self.pty_resize_task = None;
+            self.viewport_scale_factor_bits = None;
+            if let Some(bounds) = self.bounds {
+                // The canvas only reports viewport changes, so a face that arrived
+                // later must re-derive the grid from the current bounds here.
+                self.apply_viewport_bounds(bounds, window.scale_factor(), cx);
+            }
         }
         if self.snapshot_dirty && self.is_presented() {
             // Hidden panes keep their emulator state current without copying the full grid. The

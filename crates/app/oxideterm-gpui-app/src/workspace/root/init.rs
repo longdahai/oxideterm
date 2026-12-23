@@ -275,6 +275,13 @@ impl WorkspaceApp {
                 .worker_threads(Self::WORKSPACE_ASYNC_RUNTIME_WORKER_THREADS)
                 .build()?,
         );
+        // Font transfers share the workspace IO runtime and only start when a
+        // selected face is missing from the embedded set and the local cache.
+        bundled_fonts::install_on_demand_fonts(
+            cx,
+            settings_store.path(),
+            forwarding_runtime.handle().clone(),
+        );
         let discovery = oxideterm_discovery::DiscoveryService::shared(
             connection_store.path(),
             &forwarding_runtime,
@@ -1487,13 +1494,10 @@ impl WorkspaceApp {
         kind: &TabKind,
         cx: &mut Context<Self>,
     ) -> TerminalUiPreferences {
-        // Explicit choices must be available before measuring the primary font.
+        // Embedded faces must be ready before measuring the primary font; the
+        // remaining weights arrive from the cache or the network in the background.
         let settings = self.settings_store.settings();
-        if let Err(error) =
-            bundled_fonts::load_terminal_font_open_critical(settings, &cx.text_system())
-        {
-            tracing::warn!(%error, "failed to load selected bundled terminal font");
-        }
+        bundled_fonts::apply_terminal_font_settings(settings, cx);
         self.terminal_preferences_for_background_key(tab_background_key(kind), cx)
     }
 
