@@ -1386,7 +1386,7 @@
         "confirm_description": "OxideTerm 将在 {{host}} 上安装可读的集成文件，并向相应的 Shell 启动文件添加带标记的引用。是否继续？",
         "confirm_description_terminal": "{{host}} 尚未配置目录追踪。是否现在安装可读的 Shell 集成？它会在新打开的 SSH 终端中启用，当前终端不会被修改。",
         "dont_ask_again": "下次不再询问",
-        "disclosure": "安装可读的 Bash、Zsh、Fish、Nushell、PowerShell 和 Ash/BusyBox（仅报告工作目录） 集成文件，并在相应启动文件中添加带标记的引用。集成会报告工作目录、主机名、命令执行起止和退出状态。私有编辑器消息需要当前 SSH 通道的能力标记，在共享复用器中停用；终端输出不会被隐藏或擦除。",
+        "disclosure": "安装可读的 Bash、Zsh、Fish、Nushell 和 PowerShell 集成文件，并在相应启动文件中添加带标记的引用。集成会报告工作目录、主机名、命令执行起止和退出状态。私有编辑器消息需要当前 SSH 通道的能力标记，在共享复用器中停用；终端输出不会被隐藏或擦除。",
         "active_host": "当前主机",
         "status": "状态",
         "detected_shell": "检测到的 Shell",

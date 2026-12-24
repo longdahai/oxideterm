@@ -1386,7 +1386,7 @@
         "confirm_description": "OxideTerm installerà file di integrazione leggibili su {{host}} e aggiungerà riferimenti contrassegnati ai relativi file di avvio della shell. Continuare?",
         "confirm_description_terminal": "Il tracciamento delle directory non è configurato su {{host}}. Installare ora l’integrazione Shell leggibile? Sarà attiva nei nuovi terminali SSH; questo terminale non verrà modificato.",
         "dont_ask_again": "Non chiedere più",
-        "disclosure": "Installa file di integrazione leggibili per Bash, Zsh, Fish, Nushell, PowerShell e Ash/BusyBox (solo segnalazione directory), con riferimenti contrassegnati nei rispettivi file di avvio. Segnala directory di lavoro, host, limiti dei comandi e stato di uscita. I messaggi privati dell’editor richiedono il marcatore del canale SSH e vengono bloccati nei multiplexer condivisi. L’output del terminale non viene mai nascosto o cancellato.",
+        "disclosure": "Installa file di integrazione leggibili per Bash, Zsh, Fish, Nushell e PowerShell, con riferimenti contrassegnati nei rispettivi file di avvio. Segnala directory di lavoro, host, limiti dei comandi e stato di uscita. I messaggi privati dell’editor richiedono il marcatore del canale SSH e vengono bloccati nei multiplexer condivisi. L’output del terminale non viene mai nascosto o cancellato.",
         "active_host": "Host attivo",
         "status": "Stato",
         "detected_shell": "Shell rilevata",

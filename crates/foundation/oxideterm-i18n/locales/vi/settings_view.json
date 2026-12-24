@@ -1386,7 +1386,7 @@
         "confirm_description": "OxideTerm sẽ cài đặt các tệp tích hợp có thể đọc được trên {{host}} và thêm tham chiếu có đánh dấu vào các tệp khởi động Shell tương ứng. Tiếp tục?",
         "confirm_description_terminal": "Theo dõi thư mục chưa được cấu hình trên {{host}}. Cài đặt tích hợp Shell có thể đọc được ngay bây giờ? Tính năng sẽ hoạt động trong các terminal SSH mở mới; terminal hiện tại không bị thay đổi.",
         "dont_ask_again": "Không hỏi lại",
-        "disclosure": "Cài đặt các tệp tích hợp có thể đọc được cho Bash, Zsh, Fish, Nushell, PowerShell và Ash/BusyBox (chỉ báo thư mục), cùng các tham chiếu có đánh dấu trong tệp khởi động tương ứng. Báo cáo thư mục làm việc, máy chủ, thời điểm bắt đầu và kết thúc lệnh, cùng trạng thái thoát. Thông điệp riêng của trình soạn thảo cần dấu hiệu của kênh SSH và bị chặn trong bộ ghép kênh dùng chung. Đầu ra terminal không bao giờ bị ẩn hoặc xóa.",
+        "disclosure": "Cài đặt các tệp tích hợp có thể đọc được cho Bash, Zsh, Fish, Nushell và PowerShell, cùng các tham chiếu có đánh dấu trong tệp khởi động tương ứng. Báo cáo thư mục làm việc, máy chủ, thời điểm bắt đầu và kết thúc lệnh, cùng trạng thái thoát. Thông điệp riêng của trình soạn thảo cần dấu hiệu của kênh SSH và bị chặn trong bộ ghép kênh dùng chung. Đầu ra terminal không bao giờ bị ẩn hoặc xóa.",
         "active_host": "Máy chủ đang hoạt động",
         "status": "Trạng thái",
         "detected_shell": "Shell được phát hiện",
