@@ -338,9 +338,10 @@ impl SftpWorkspaceEntity {
                 let cwd = listing.cwd;
                 self.remote_path_by_remote
                     .insert(remote_id.clone(), cwd.clone());
-                self.remote_home_by_remote
-                    .entry(remote_id.clone())
-                    .or_insert_with(|| cwd.clone());
+                if path.is_empty() || path == "." || path == "~" {
+                    self.remote_home_by_remote
+                        .insert(remote_id.clone(), cwd.clone());
+                }
                 self.remote_load_retry_count = 0;
                 self.remote_load_retry_task = None;
                 self.remote_path.clone_from(&cwd);
@@ -585,9 +586,10 @@ impl SftpWorkspaceEntity {
                         let cwd = listing.cwd;
                         self.local_path_by_remote
                             .insert(remote_id.clone(), cwd.clone());
-                        self.remote_home_by_remote
-                            .entry(remote_id)
-                            .or_insert_with(|| cwd.clone());
+                        if path.is_empty() || path == "." || path == "~" {
+                            self.remote_home_by_remote
+                                .insert(remote_id, cwd.clone());
+                        }
                         self.local_path.clone_from(&cwd);
                         self.local_path_input = cwd;
                         self.local_files = listing.files;

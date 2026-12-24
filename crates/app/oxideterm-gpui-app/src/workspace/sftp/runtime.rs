@@ -216,14 +216,73 @@ impl WorkspaceApp {
             // cwd yet. Reuse the directory the terminal was started in, then
             // the SFTP login home, so locating the terminal works before any
             // `cd`; neither value is trusted enough to auto-follow.
-            self.ssh_node_default_project_directory(&node).or_else(|| {
-                self.sftp_view()
-                    .read(cx)
-                    .remote_home_by_remote
-                    .get(&SftpRemoteId::Node(node))
-                    .cloned()
-            })
+            self.ssh_node_default_project_directory(&node)
+                .or_else(|| self.sftp_remote_home_for_node(&node, cx))
         })
+    }
+
+    pub(in crate::workspace) fn sftp_remote_home_for_node(
+        &self,
+        node_id: &NodeId,
+        cx: &App,
+    ) -> Option<String> {
+        let key = SftpRemoteId::Node(node_id.clone());
+        self.sftp_view
+            .read(cx)
+            .remote_home_by_remote
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                self.sftp_pages
+                    .values()
+                    .find_map(|page| page.view.read(cx).remote_home_by_remote.get(&key).cloned())
+            })
+    }
+
+    pub(in crate::workspace) fn apply_ssh_terminal_directory_hints_to_pane(
+        &self,
+        node_id: &NodeId,
+        pane: &Entity<TerminalPane>,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_home = self.sftp_remote_home_for_node(node_id, cx);
+        let session_default = self
+            .ssh_node_default_project_directory(node_id)
+            .or_else(|| remote_home.clone());
+        if remote_home.is_none() && session_default.is_none() {
+            return;
+        }
+        pane.update(cx, |pane, cx| {
+            if let Some(home) = remote_home.as_deref() {
+                pane.set_remote_home(home, cx);
+            }
+            if let Some(seed) = session_default.as_deref() {
+                pane.set_current_working_directory_from_session_default(seed, cx);
+            }
+        });
+    }
+
+    pub(in crate::workspace) fn sync_ssh_terminal_directory_hints_for_node(
+        &self,
+        node_id: &NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        let panes: Vec<Entity<TerminalPane>> = {
+            let tab_host = self.tab_host.read(cx);
+            let runtime = self.workspace_runtime.read(cx);
+            tab_host
+                .panes()
+                .iter()
+                .filter_map(|(&pane_id, pane)| {
+                    let session_id = self.session_id_for_pane(pane_id, cx)?;
+                    (runtime.ssh_terminal_node_id(session_id).as_ref() == Some(node_id))
+                        .then(|| pane.clone())
+                })
+                .collect()
+        };
+        for pane in panes {
+            self.apply_ssh_terminal_directory_hints_to_pane(node_id, &pane, cx);
+        }
     }
 
     /// Send the visible SFTP directory to the matching SSH terminal as a visible `cd`.
@@ -806,6 +865,10 @@ impl WorkspaceApp {
                     {
                         self.emit_node_event(event);
                     }
+                    // Share the newly discovered SFTP login home with open SSH
+                    // terminals on the same node so `~` prompts and `cd ~`
+                    // resolve without installing remote shell integration.
+                    self.sync_ssh_terminal_directory_hints_for_node(&node, cx);
                 }
                 Some(BrowserEffect::Toast(title, description, variant)) => {
                     self.push_sftp_toast(title, description, variant, cx)

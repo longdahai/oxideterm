@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::workspace) struct SftpPage {
-    view: Entity<SftpWorkspaceEntity>,
+    pub(super) view: Entity<SftpWorkspaceEntity>,
     _events: Subscription,
 }
 

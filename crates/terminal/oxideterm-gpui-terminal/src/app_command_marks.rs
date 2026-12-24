@@ -22,7 +22,9 @@ impl TerminalPane {
         let Some(command) = mark.command.as_deref() else {
             return;
         };
-        let Some(cwd) = cwd_after_simple_cd_command(command, self.cwd.as_deref()) else {
+        let Some(cwd) =
+            cwd_after_simple_cd_command(command, self.cwd.as_deref(), self.remote_home.as_deref())
+        else {
             return;
         };
         self.set_current_working_directory_from_terminal_action(cwd, cx);
@@ -909,6 +911,7 @@ fn command_mark_allows_cwd_fallback(exit_code: Option<i32>) -> bool {
 pub(super) fn cwd_after_simple_cd_command(
     command: &str,
     current_cwd: Option<&str>,
+    remote_home: Option<&str>,
 ) -> Option<String> {
     let words = split_simple_cd_words(command.trim())?;
     let [program, args @ ..] = words.as_slice() else {
@@ -923,7 +926,7 @@ pub(super) fn cwd_after_simple_cd_command(
         [flag, target] if flag.value == "--" && !flag.quoted => target.clone(),
         _ => return None,
     };
-    resolve_cd_target(current_cwd, &target.value, !target.quoted)
+    resolve_cd_target(current_cwd, remote_home, &target.value, !target.quoted)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1032,6 +1035,7 @@ fn is_simple_cd_shell_meta(ch: char) -> bool {
 
 fn resolve_cd_target(
     current_cwd: Option<&str>,
+    remote_home: Option<&str>,
     target: &str,
     tilde_expansion_allowed: bool,
 ) -> Option<String> {
@@ -1047,14 +1051,16 @@ fn resolve_cd_target(
         return None;
     }
 
-    let raw = if matches!(target, "" | "~") || target.starts_with("~/") {
-        return None;
+    let raw = if target == "~" {
+        remote_home?.to_string()
+    } else if let Some(rest) = target.strip_prefix("~/") {
+        join_posix_display_path(remote_home?, rest)?
     } else if target.starts_with('/') {
         target.to_string()
     } else {
-        // Relative cd tracking is only authoritative after a shell-integrated
-        // or process-owned absolute cwd exists. Guessing from "~" makes remote
-        // Git/SFTP probes look valid while they still lack a real path.
+        // Relative cd tracking is only authoritative after an absolute cwd
+        // exists. Guessing from "~" makes remote Git/SFTP probes look valid
+        // while they still lack a real path.
         join_posix_display_path(current_cwd?, target)?
     };
     normalize_posix_display_path(&raw)
@@ -1204,7 +1210,35 @@ fn input_tracker_handles_submission_editing_state_and_reset_sequences() {
         ];
 
         for (command, cwd, expected) in cases {
-            assert_eq!(cwd_after_simple_cd_command(command, cwd).as_deref(), expected);
+            assert_eq!(
+                cwd_after_simple_cd_command(command, cwd, None).as_deref(),
+                expected
+            );
+        }
+
+        let home_cases = [
+            ("cd", Some("/etc"), Some("/root"), Some("/root")),
+            ("cd ~", Some("/etc"), Some("/root"), Some("/root")),
+            (
+                "cd ~/config/..",
+                Some("/etc"),
+                Some("/root"),
+                Some("/root"),
+            ),
+            (
+                "cd ~/app/sub",
+                None,
+                Some("/home/alice"),
+                Some("/home/alice/app/sub"),
+            ),
+            ("cd '~/literal'", Some("/etc"), Some("/root"), None),
+            ("cd ~bob", Some("/etc"), Some("/root"), None),
+        ];
+        for (command, cwd, home, expected) in home_cases {
+            assert_eq!(
+                cwd_after_simple_cd_command(command, cwd, home).as_deref(),
+                expected
+            );
         }
     }
 
@@ -1351,27 +1385,144 @@ impl AiCommandPrompt {
     }
 }
 
-/// Return the current interactive shell prompt when the live grid ends on an empty,
-/// structured POSIX prompt. SSH sessions without shell integration never emit
-/// PromptStart, so this stays strictly narrower than generic prompt detection:
-/// the prompt must carry a real `user@host` or bracketed `user@host dir` identity
-/// and the cursor must rest immediately after its suffix. REPLs, continuations,
-/// password questions, application input, wrapped lines, and typed drafts are rejected.
-fn ssh_fallback_empty_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zeroizing<String>> {
-    if snapshot.display_offset != 0 || snapshot.cursor_col == 0 {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SshStructuredPrompt {
+    /// Explicit absolute (`/…`) or home-relative (`~`, `~/…`) path parsed from
+    /// the prompt, when present. Bare directory names (like `\W`) stay `None`.
+    pub(super) path: Option<String>,
+}
+
+fn valid_ssh_prompt_host(value: &str) -> bool {
+    !value.is_empty()
+        && value.contains('@')
+        && !value.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
+        })
+}
+
+fn valid_ssh_prompt_path_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
+        })
+}
+
+fn extract_ssh_prompt_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !valid_ssh_prompt_path_segment(trimmed) {
+        return None;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with('/') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(super) fn resolve_ssh_prompt_cwd(
+    prompt_path: Option<&str>,
+    remote_home: Option<&str>,
+) -> Option<String> {
+    let path = prompt_path?;
+    let raw = if path == "~" {
+        remote_home?.to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        join_posix_display_path(remote_home?, rest)?
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        return None;
+    };
+    normalize_posix_display_path(&raw)
+}
+
+fn parse_ssh_structured_prompt(prompt: &str) -> Option<SshStructuredPrompt> {
+    let prompt = prompt.trim_end();
+    if prompt.is_empty() || prompt.chars().any(char::is_control) {
+        return None;
+    }
+    if ssh_history_secret_prompt(prompt) {
+        return None;
+    }
+    let body = strip_leading_prompt_prefixes(prompt);
+    let suffix = body.chars().last()?;
+    if !matches!(suffix, '$' | '#' | '%') {
+        return None;
+    }
+    let before = body.strip_suffix(suffix)?;
+    // `user@host:path$` (bash/ash/zsh) and bracketed `[user@host path]$` carry
+    // an explicit identity anchor. Minimal BusyBox/Alpine path prompts (`~ #`,
+    // `/etc #`) are accepted only when the entire prefix is a single clean path.
+    if let Some((host, path)) = before.split_once(':') {
+        let path_trimmed = path.trim();
+        if valid_ssh_prompt_host(host) && valid_ssh_prompt_path_segment(path_trimmed) {
+            return Some(SshStructuredPrompt {
+                path: extract_ssh_prompt_path(path_trimmed),
+            });
+        }
+    }
+    if let Some(rest) = before.strip_prefix('[')
+        && let Some((inside, after)) = rest.split_once(']')
+        && after.trim().is_empty()
+        && !inside.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
+        })
+    {
+        let trimmed_inside = inside.trim();
+        let split_index = trimmed_inside
+            .find(|ch: char| ch.is_whitespace() || ch == ':')
+            .unwrap_or(trimmed_inside.len());
+        let host = &trimmed_inside[..split_index];
+        if valid_ssh_prompt_host(host) {
+            let path_part = trimmed_inside[split_index..]
+                .trim_start()
+                .strip_prefix(':')
+                .unwrap_or(trimmed_inside[split_index..].trim_start())
+                .trim();
+            return Some(SshStructuredPrompt {
+                path: extract_ssh_prompt_path(path_part),
+            });
+        }
+    }
+    let minimal = before.trim_end();
+    if before.trim_start() == before
+        && !minimal.chars().any(char::is_whitespace)
+        && let Some(path) = extract_ssh_prompt_path(minimal)
+    {
+        return Some(SshStructuredPrompt { path: Some(path) });
+    }
+    None
+}
+
+/// Return the parsed interactive shell prompt when the live grid ends on an
+/// empty, structured POSIX prompt. SSH sessions without shell integration never
+/// emit PromptStart, so this stays strictly narrower than generic prompt
+/// detection: REPLs, continuations, password questions, application input, and
+/// typed drafts are rejected while wrapped prompts and right-aligned RPROMPTs
+/// remain supported.
+pub(super) fn ssh_fallback_empty_prompt(
+    snapshot: &TerminalSnapshot,
+) -> Option<SshStructuredPrompt> {
+    if snapshot.display_offset != 0 {
         return None;
     }
     let row = snapshot.lines.get(snapshot.cursor_row)?;
-    if !row.active_input {
+    // A wrapped cursor row means input continues on the next visual line.
+    if !row.active_input || row.wrapped {
         return None;
     }
     let mut first = snapshot.cursor_row;
-    while first > 0 && snapshot.lines.get(first - 1).is_some_and(|previous| previous.wrapped) {
+    while first > 0
+        && snapshot
+            .lines
+            .get(first - 1)
+            .is_some_and(|previous| previous.wrapped)
+    {
         first = first.checked_sub(1)?;
     }
-    // Keep prompt ownership to the active visual row. A wrapped prompt chain or a
-    // continuation from previous output makes row ownership ambiguous here.
-    if first != snapshot.cursor_row || row.wrapped {
+    if first == snapshot.cursor_row && snapshot.cursor_col == 0 {
         return None;
     }
     let cursor_col = snapshot.cursor_col.min(row.cells.len());
@@ -1380,65 +1531,167 @@ fn ssh_fallback_empty_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zer
     if end + 1 == row.cells.len() && row.cells[end].ch != ' ' {
         end += 1;
     }
-    // Reject mid-line editing, ghost suggestions, and right-side prompt fragments:
-    // only blank cells may remain after the empty prompt cursor position.
-    if row.cells.iter().skip(end).any(|cell| {
-        !cell.ch.is_whitespace() || !cell.zerowidth().is_empty()
-    }) {
-        return None;
-    }
-    let mut line = zeroize::Zeroizing::new(String::new());
-    let mut column = 0usize;
-    while column < end {
-        let cell = row.cells.get(column)?;
-        line.push(cell.ch);
-        line.push_str(cell.zerowidth());
-        column += if cell.wide { 2 } else { 1 };
-    }
-    let prompt = line.trim_end();
-    if prompt.is_empty() || prompt.chars().any(char::is_control) {
-        return None;
-    }
-    if ssh_history_secret_prompt(prompt) {
-        return None;
-    }
-    let body = strip_leading_prompt_prefixes(prompt);
-    let suffix = *body.as_bytes().last()?;
-    let suffix = char::from(suffix);
-    if !matches!(suffix, '$' | '#') {
-        return None;
-    }
-    let before = body.strip_suffix(suffix)?;
-    // `user@host:path$` and bracketed `[user@host path]$` both include an identity
-    // token. A trailing suffix alone is not enough; `echo $` and REPL menus have no
-    // such anchor and must never be mistaken for an empty shell prompt.
-    if let Some((host, path)) = before.split_once(':') {
-        let valid_token = |value: &str, allow_empty: bool| {
-            (allow_empty || !value.is_empty())
-                && !value.chars().any(|ch| {
-                    ch.is_whitespace()
-                        || ch.is_control()
-                        || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
-                })
-        };
-        if host.contains('@') && valid_token(host, false) && valid_token(path, false) {
-            return Some(prompt.to_string().into());
+    // Reject mid-line editing and inline ghost text, while allowing a
+    // right-aligned RPROMPT separated from the cursor by at least 4 spaces.
+    let mut leading_spaces = 0usize;
+    for cell in row.cells.iter().skip(end) {
+        if cell.ch.is_whitespace() && cell.zerowidth().is_empty() {
+            leading_spaces += 1;
+        } else {
+            if leading_spaces < 4 {
+                return None;
+            }
+            break;
         }
     }
-    if let Some(rest) = before.strip_prefix('[')
-        && let Some((inside, after)) = rest.split_once(']')
-        && after.trim().is_empty()
-        && inside
-            .split_whitespace()
-            .next()
-            .is_some_and(|host| host.contains('@'))
-        && !inside.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '$' | '`' | ';' | '&' | '|' | '<' | '>')
-        })
+    let mut line = zeroize::Zeroizing::new(String::new());
+    for (offset, current_row) in snapshot.lines[first..=snapshot.cursor_row].iter().enumerate() {
+        let row_end = if first + offset == snapshot.cursor_row {
+            end
+        } else {
+            current_row.cells.len()
+        };
+        let mut column = 0usize;
+        while column < row_end {
+            let cell = current_row.cells.get(column)?;
+            line.push(cell.ch);
+            line.push_str(cell.zerowidth());
+            column += if cell.wide { 2 } else { 1 };
+        }
+    }
+    parse_ssh_structured_prompt(&line)
+}
+
+/// Extract the command being submitted on Enter from the active logical input
+/// line of an unintegrated SSH terminal. Reading the echoed line preserves
+/// Tab-completed paths, recalled history, and pasted commands without modifying
+/// the remote host or widening history tracking.
+pub(super) fn extract_ssh_submitted_command_from_snapshot(
+    snapshot: &TerminalSnapshot,
+) -> Option<zeroize::Zeroizing<String>> {
+    if snapshot.display_offset != 0 {
+        return None;
+    }
+    let cursor_row = snapshot.lines.get(snapshot.cursor_row)?;
+    if !cursor_row.active_input {
+        return None;
+    }
+    let mut first = snapshot.cursor_row;
+    while first > 0
+        && snapshot
+            .lines
+            .get(first - 1)
+            .is_some_and(|previous| previous.wrapped)
     {
-        return Some(prompt.to_string().into());
+        first -= 1;
+    }
+    let mut last = snapshot.cursor_row;
+    while snapshot
+        .lines
+        .get(last)
+        .is_some_and(|current| current.wrapped)
+        && last + 1 < snapshot.lines.len()
+    {
+        last += 1;
+    }
+    let mut line = zeroize::Zeroizing::new(String::new());
+    for row_index in first..=last {
+        let row = snapshot.lines.get(row_index)?;
+        let mut row_end = row.cells.len();
+        if row_index == last && row_index == snapshot.cursor_row {
+            let cursor_col = snapshot.cursor_col.min(row.cells.len());
+            let mut trailing_spaces = 0usize;
+            for cell in row.cells.iter().skip(cursor_col) {
+                if cell.ch.is_whitespace() && cell.zerowidth().is_empty() {
+                    trailing_spaces += 1;
+                } else {
+                    if trailing_spaces >= 4 {
+                        row_end = cursor_col;
+                    }
+                    break;
+                }
+            }
+        }
+        let mut column = 0usize;
+        while column < row_end {
+            let cell = row.cells.get(column)?;
+            line.push(cell.ch);
+            line.push_str(cell.zerowidth());
+            column += if cell.wide { 2 } else { 1 };
+        }
+    }
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (idx, ch) in trimmed.char_indices() {
+        if !matches!(ch, '$' | '#' | '%' | '❯' | '➜' | 'λ') {
+            continue;
+        }
+        let after_idx = idx + ch.len_utf8();
+        let Some(after) = trimmed.get(after_idx..) else {
+            continue;
+        };
+        if !after.starts_with(' ') {
+            continue;
+        }
+        let prefix = &trimmed[..after_idx];
+        let valid_prompt = if matches!(ch, '❯' | '➜' | 'λ') {
+            !ssh_history_secret_prompt(prefix) && !prefix.chars().any(char::is_control)
+        } else {
+            parse_ssh_structured_prompt(prefix).is_some()
+        };
+        if !valid_prompt {
+            continue;
+        }
+        let command = after.trim();
+        if command.is_empty() || command.chars().any(char::is_control) {
+            return None;
+        }
+        return Some(zeroize::Zeroizing::new(command.to_string()));
     }
     None
+}
+
+/// Detect explicit POSIX/bash/zsh/BusyBox `cd` failure output emitted between
+/// a submitted `cd` line and the returned prompt.
+pub(super) fn snapshot_shows_cd_error_between(
+    snapshot: &TerminalSnapshot,
+    start_line: usize,
+    prompt_line: usize,
+) -> bool {
+    if prompt_line <= start_line + 1 {
+        return false;
+    }
+    let first_abs = start_line.saturating_add(1);
+    let last_abs = prompt_line.saturating_sub(1);
+    let viewport_start = snapshot.scrollback_lines;
+    let first_row = first_abs.saturating_sub(viewport_start);
+    let last_row = last_abs
+        .saturating_sub(viewport_start)
+        .min(snapshot.lines.len().saturating_sub(1));
+    if first_abs < viewport_start || first_row > last_row {
+        return false;
+    }
+    for row in snapshot.lines[first_row..=last_row].iter().take(8) {
+        let lower = row.text().to_ascii_lowercase();
+        if [
+            "no such file or directory",
+            "not a directory",
+            "permission denied",
+            "can't cd to",
+            "cannot access",
+            "does not exist",
+            "too many arguments",
+            "no such directory",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn ai_idle_prompt(snapshot: &TerminalSnapshot) -> Option<zeroize::Zeroizing<String>> {

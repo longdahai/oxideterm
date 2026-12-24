@@ -341,6 +341,13 @@ impl WorkspaceApp {
         // render the contributed default states with live plugin availability
         // without touching the states other panes display.
         self.push_plugin_toolbar_specs_for_pane(pane_id, &pane, cx);
+        if let Some(node_id) = self
+            .workspace_runtime
+            .read(cx)
+            .ssh_terminal_node_id(session_id)
+        {
+            self.apply_ssh_terminal_directory_hints_to_pane(&node_id, &pane, cx);
+        }
     }
 
     pub(super) fn handle_terminal_pane_delivery(

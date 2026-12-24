@@ -123,6 +123,7 @@ const DRAIN_BOOST_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const SSH_DRAIN_BOOST_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MAX_UI_TERMINAL_DRAIN_DURATION: Duration = Duration::from_millis(2);
 const RECENT_TERMINAL_ACTIVITY_WINDOW: Duration = Duration::from_millis(600);
+const SSH_CWD_PROMPT_QUIET_WINDOW: Duration = Duration::from_millis(500);
 const SSH_SYNC_PROMPT_QUIET_WINDOW: Duration = Duration::from_millis(750);
 const TERMINAL_PERFORMANCE_SAMPLE_CAPACITY: usize = 256;
 const RECENT_TERMINAL_INPUT_WINDOW: Duration = Duration::from_millis(220);
@@ -617,7 +618,9 @@ pub struct TerminalPane {
     title: SharedString,
     cwd: Option<String>,
     cwd_source: Option<TerminalWorkingDirectorySource>,
+    remote_home: Option<String>,
     pending_cwd: Option<PendingTerminalCwd>,
+    ssh_prompt_cwd_checked_generation: Option<u64>,
     cwd_host: Option<String>,
     cwd_shell_integration_status: TerminalCwdShellIntegrationStatus,
     shell_integration_status: ShellIntegrationStatus,
@@ -629,6 +632,9 @@ pub struct TerminalPane {
     selected_command_mark_id: Option<String>,
     command_mark_id_aliases: HashMap<String, String>,
     input_tracker: TerminalInputTracker,
+    // Minimal byte tracker used only as a last-resort `cd` fallback on
+    // unintegrated SSH prompts that lack a recognizable prompt prefix.
+    unintegrated_ssh_input_tracker: TerminalInputTracker,
     command_history: SharedTerminalCommandHistory,
     // Shell integration opens this boundary at a prompt and command submission closes it.
     autosuggest_prompt_active: bool,
@@ -831,6 +837,8 @@ struct PendingTerminalCwd {
     path: String,
     command: String,
     created_at: Instant,
+    start_line: usize,
+    start_output_generation: u64,
 }
 
 pub use oxideterm_gpui_terminal_view::timestamps::{
@@ -1581,7 +1589,9 @@ impl TerminalPane {
             title: SharedString::from("OxideTerm"),
             cwd: None,
             cwd_source: None,
+            remote_home: None,
             pending_cwd: None,
+            ssh_prompt_cwd_checked_generation: None,
             cwd_host: None,
             cwd_shell_integration_status,
             shell_integration_status: ShellIntegrationStatus {
@@ -1598,6 +1608,7 @@ impl TerminalPane {
             selected_command_mark_id: None,
             command_mark_id_aliases: HashMap::new(),
             input_tracker: TerminalInputTracker::default(),
+            unintegrated_ssh_input_tracker: TerminalInputTracker::default(),
             command_history: preferences.command_history.clone(),
             autosuggest_prompt_active: false,
             autosuggest_input_start: None,
@@ -2040,6 +2051,24 @@ impl TerminalPane {
         cx.notify();
     }
 
+    pub fn set_remote_home(&mut self, home: &str, cx: &mut Context<Self>) {
+        let home = home.trim();
+        if home.is_empty()
+            || !home.starts_with('/')
+            || home.chars().any(char::is_control)
+            || self.remote_home.as_deref() == Some(home)
+        {
+            return;
+        }
+        self.remote_home = Some(home.to_string());
+        if self.session_kind == TerminalSessionKind::SshPty && !self.cwd_is_shell_integrated() {
+            // Re-evaluate the idle prompt so a `~` prompt can resolve immediately.
+            self.ssh_prompt_cwd_checked_generation = None;
+            self.wake_terminal_scheduler();
+        }
+        cx.notify();
+    }
+
     pub fn set_pending_current_working_directory_from_terminal_action(
         &mut self,
         cwd: String,
@@ -2056,12 +2085,24 @@ impl TerminalPane {
             return;
         }
         // The UI may follow a user-selected, listed directory immediately,
-        // but the shell command mark remains the authority for success/failure.
+        // while the shell command mark or returned prompt remains authoritative.
+        let start_line = {
+            let terminal = self.terminal.lock();
+            let live = terminal.snapshot_with_display_offset(
+                0,
+                self.snapshot.rows,
+                Some(&self.snapshot),
+            );
+            live.scrollback_lines.saturating_add(live.cursor_row)
+        };
         self.pending_cwd = Some(PendingTerminalCwd {
             path: cwd.to_string(),
             command: command.to_string(),
             created_at: Instant::now(),
+            start_line,
+            start_output_generation: self.terminal_output_generation,
         });
+        self.ssh_prompt_cwd_checked_generation = None;
         self.wake_terminal_scheduler();
         cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
         cx.notify();
@@ -3683,6 +3724,7 @@ impl TerminalPane {
             self.input_tracker.reset();
             self.autosuggest_prompt_active = false;
         }
+        self.unintegrated_ssh_input_tracker.reset();
         true
     }
 
@@ -4398,6 +4440,9 @@ impl TerminalPane {
         if self.advance_smooth_scroll_animation(now) {
             needs_notify = true;
         }
+        if self.reconcile_unintegrated_ssh_cwd(now, mode, cx) {
+            needs_notify = true;
+        }
         if self.expire_pending_terminal_cwd(now) {
             cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
             needs_notify = true;
@@ -4446,6 +4491,11 @@ impl TerminalPane {
         let pending_cwd_remaining = self.pending_cwd.as_ref().map(|pending| {
             PENDING_CWD_TIMEOUT.saturating_sub(now.saturating_duration_since(pending.created_at))
         });
+        let ssh_prompt_cwd_remaining = self.unintegrated_ssh_cwd_reconcile_remaining(now);
+        let pending_cwd_remaining = match (pending_cwd_remaining, ssh_prompt_cwd_remaining) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let editor_expiry_remaining = self.editor_integration.map(|integration| {
             EDITOR_INTEGRATION_HEARTBEAT_TIMEOUT
                 .saturating_sub(now.saturating_duration_since(integration.last_seen))
@@ -4548,6 +4598,104 @@ impl TerminalPane {
         }
         self.editor_integration = None;
         self.pending_editor_clipboard = None;
+        true
+    }
+
+    fn unintegrated_ssh_cwd_reconcile_remaining(&self, now: Instant) -> Option<Duration> {
+        if self.terminal_exited
+            || self.session_kind != TerminalSessionKind::SshPty
+            || !self.settings.current_directory_awareness_enabled
+            || self.cwd_is_shell_integrated()
+        {
+            return None;
+        }
+        if self.pending_cwd.is_none()
+            && self.ssh_prompt_cwd_checked_generation == Some(self.terminal_output_generation)
+        {
+            return None;
+        }
+        Some(
+            SSH_CWD_PROMPT_QUIET_WINDOW
+                .saturating_sub(now.saturating_duration_since(self.last_terminal_activity)),
+        )
+    }
+
+    fn reconcile_unintegrated_ssh_cwd(
+        &mut self,
+        now: Instant,
+        mode: TermMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.terminal_exited
+            || self.session_kind != TerminalSessionKind::SshPty
+            || !self.settings.current_directory_awareness_enabled
+            || self.cwd_is_shell_integrated()
+        {
+            return false;
+        }
+        if self.pending_cwd.is_none()
+            && self.ssh_prompt_cwd_checked_generation == Some(self.terminal_output_generation)
+        {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_terminal_activity) < SSH_CWD_PROMPT_QUIET_WINDOW {
+            return false;
+        }
+        self.ssh_prompt_cwd_checked_generation = Some(self.terminal_output_generation);
+        if !self.history_input_safety_available(mode) {
+            return false;
+        }
+        let snapshot = {
+            let terminal = self.terminal.lock();
+            terminal.snapshot_with_display_offset(0, self.snapshot.rows, Some(&self.snapshot))
+        };
+        let Some(prompt) = ssh_fallback_empty_prompt(&snapshot) else {
+            return false;
+        };
+        let prompt_cwd =
+            resolve_ssh_prompt_cwd(prompt.path.as_deref(), self.remote_home.as_deref());
+        let live_abs_line = snapshot
+            .scrollback_lines
+            .saturating_add(snapshot.cursor_row);
+
+        if let Some(pending) = self.pending_cwd.clone() {
+            let output_advanced = self.terminal_output_generation != pending.start_output_generation
+                || live_abs_line > pending.start_line;
+            if !output_advanced {
+                return false;
+            }
+            let failed =
+                snapshot_shows_cd_error_between(&snapshot, pending.start_line, live_abs_line);
+            self.pending_cwd = None;
+            if failed {
+                cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
+                return true;
+            }
+            // Prefer an explicit absolute/home path parsed from the returned
+            // prompt (handles symlinks and localized errors that kept the old
+            // directory), falling back to the validated simple `cd` target.
+            let next_cwd = prompt_cwd.unwrap_or(pending.path);
+            let changed = self.cwd.as_deref() != Some(next_cwd.as_str())
+                || self.cwd_source != Some(TerminalWorkingDirectorySource::VisibleCommand);
+            self.cwd = Some(next_cwd);
+            self.cwd_source = Some(TerminalWorkingDirectorySource::VisibleCommand);
+            if changed {
+                cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
+            }
+            return true;
+        }
+
+        let Some(resolved) = prompt_cwd else {
+            return false;
+        };
+        if self.cwd.as_deref() == Some(resolved.as_str())
+            && self.cwd_source == Some(TerminalWorkingDirectorySource::VisibleCommand)
+        {
+            return false;
+        }
+        self.cwd = Some(resolved);
+        self.cwd_source = Some(TerminalWorkingDirectorySource::VisibleCommand);
+        cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
         true
     }
 
@@ -4950,6 +5098,8 @@ impl TerminalPane {
                 self.cwd_source = None;
                 self.cwd_host = None;
                 self.pending_cwd = None;
+                self.ssh_prompt_cwd_checked_generation = None;
+                self.unintegrated_ssh_input_tracker.reset();
                 cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
                 self.title = String::new().into();
                 self.last_pty_resize = None;
@@ -5533,12 +5683,18 @@ impl TerminalPane {
         if self.observe_privilege_input(source, bytes, now, cx)
             == PrivilegeInputObservation::SecretEntry
         {
+            self.unintegrated_ssh_input_tracker.reset();
             return;
         }
-        let Some(command) = self.observe_autosuggest_input_bytes(bytes, cx) else {
+        let autosuggest_command = self.observe_autosuggest_input_bytes(bytes, cx);
+        if let Some(command) = autosuggest_command.as_deref() {
+            self.observe_current_directory_submitted_command(command, cx);
+        } else {
+            self.observe_unintegrated_ssh_cd_input_bytes(bytes, cx);
+        }
+        let Some(command) = autosuggest_command else {
             return;
         };
-        self.observe_current_directory_submitted_command(&command, cx);
         if self.shell_integration_status.detected
             || (!self.settings.command_marks_user_input_observed
                 && !self.command_fact_ledger.audit_enabled())
@@ -5637,6 +5793,38 @@ impl TerminalPane {
         (!fallback).then_some(command)
     }
 
+    fn observe_unintegrated_ssh_cd_input_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.session_kind != TerminalSessionKind::SshPty
+            || !self.settings.current_directory_awareness_enabled
+            || self.cwd_is_shell_integrated()
+        {
+            self.unintegrated_ssh_input_tracker.reset();
+            return;
+        }
+        let mode = self.terminal.lock().mode();
+        if !self.history_input_safety_available(mode) {
+            self.unintegrated_ssh_input_tracker.reset();
+            return;
+        }
+        let tracked = self.unintegrated_ssh_input_tracker.apply_bytes(bytes);
+        if !bytes.contains(&b'\r') && !bytes.contains(&b'\n') {
+            return;
+        }
+        let live_snapshot = {
+            let terminal = self.terminal.lock();
+            terminal.snapshot_with_display_offset(0, self.snapshot.rows, Some(&self.snapshot))
+        };
+        // Prefer the echoed command on the active input row so Tab completion,
+        // recalled history, and pasted paths work without remote shell hooks.
+        let command = extract_ssh_submitted_command_from_snapshot(&live_snapshot).or_else(|| {
+            let candidate = Zeroizing::new(tracked?);
+            ssh_history_input_echoed(&live_snapshot, &candidate).then_some(candidate)
+        });
+        if let Some(command) = command {
+            self.observe_current_directory_submitted_command(&command, cx);
+        }
+    }
+
     fn observe_current_directory_submitted_command(
         &mut self,
         command: &str,
@@ -5650,9 +5838,11 @@ impl TerminalPane {
             .as_ref()
             .map(|pending| pending.path.as_str())
             .or(self.cwd.as_deref());
-        if let Some(next_cwd) = cwd_after_simple_cd_command(command, cwd) {
+        if let Some(next_cwd) =
+            cwd_after_simple_cd_command(command, cwd, self.remote_home.as_deref())
+        {
             // The pending state lets the UI follow a submitted simple `cd`
-            // immediately without treating terminal viewport text as evidence.
+            // immediately without treating arbitrary viewport text as evidence.
             self.set_pending_current_working_directory_from_terminal_action(
                 next_cwd,
                 command.to_string(),
@@ -7957,11 +8147,28 @@ mod tests {
             );
             pane.input_tracker.reset();
 
-            // Standard `user@host:/path$` prompts with absolute paths are valid.
-            feed(pane, cx, b"\r\nuser@host:/var/www$ ");
+            // Standard `user@host:/path$` prompts with absolute paths, paths
+            // containing spaces, zsh `%`, BusyBox path prompts, and wrapped prompts are valid.
+            for prompt in [
+                b"\r\nuser@host:/var/www$ ".as_slice(),
+                b"\r\nuser@host:/var/my app$ ".as_slice(),
+                b"\r\nuser@host:~/src% ".as_slice(),
+                b"\r\n/etc/config # ".as_slice(),
+                b"\r\n~ $ ".as_slice(),
+                b"\r\nroot@openwrt:/overlay/upper/etc/config/very/deep/directory/that/wraps/across/rows/here# ".as_slice(),
+            ] {
+                feed(pane, cx, prompt);
+                assert!(
+                    pane.can_sync_working_directory(),
+                    "structured prompt should allow sync: {:?}",
+                    String::from_utf8_lossy(prompt)
+                );
+            }
+            // Right-aligned RPROMPT separated by spaces is accepted; mid-line draft is rejected.
+            feed(pane, cx, b"\r\nuser@host:/etc$      [10:44]\x1b[13D");
             assert!(
                 pane.can_sync_working_directory(),
-                "absolute path prompt is ready"
+                "right-aligned prompt separated from cursor should allow sync"
             );
 
             pane.terminal.lock().feed_recording_output(b"echo $");
@@ -7970,11 +8177,17 @@ mod tests {
                 "command ending in `$` is not a prompt"
             );
 
-            feed(pane, cx, b"\r\necho $");
-            assert!(
-                !pane.can_sync_working_directory(),
-                "command draft ending in `$` is not a prompt"
-            );
+            for rejected in [
+                b"\r\necho $".as_slice(),
+                b"\r\ncat /etc/hosts #".as_slice(),
+            ] {
+                feed(pane, cx, rejected);
+                assert!(
+                    !pane.can_sync_working_directory(),
+                    "command draft ending in prompt glyph must be rejected: {:?}",
+                    String::from_utf8_lossy(rejected)
+                );
+            }
             for text in [b">>> ".as_slice(), b"> ".as_slice(), b"Password: ".as_slice()] {
                 feed(pane, cx, b"\r\n");
                 feed(pane, cx, text);
@@ -8016,6 +8229,125 @@ mod tests {
                     "local panes must require shell integration"
                 );
             });
+        });
+    }
+
+    #[gpui::test]
+    fn unintegrated_ssh_tracks_cd_and_prompt_cwd_without_shell_integration(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| TerminalTestRoot);
+        let pane = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut preferences = TerminalUiPreferences::default();
+                preferences.current_directory_awareness_enabled = true;
+                TerminalPane::new_recording_playback(
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                    preferences,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+        });
+
+        pane.update(cx, |pane, cx| {
+            pane.test_accepts_input = true;
+            pane.session_kind = TerminalSessionKind::SshPty;
+            assert!(
+                !pane.preferences.ssh_client_side_history_fallback,
+                "regression guard: must work with default history fallback disabled"
+            );
+            let settle = |pane: &mut TerminalPane, cx: &mut Context<TerminalPane>, bytes: &[u8]| {
+                pane.terminal.lock().feed_recording_output(bytes);
+                pane.tick(cx);
+                pane.terminal_output_generation = pane.terminal_output_generation.wrapping_add(1);
+                pane.last_terminal_activity = Instant::now() - Duration::from_secs(1);
+                pane.tick(cx);
+            };
+
+            // 1. Structured absolute-path prompt reports cwd after settling without any `cd`.
+            settle(pane, cx, b"root@OpenWrt:/etc/config# ");
+            assert_eq!(
+                pane.current_working_directory().as_deref(),
+                Some("/etc/config")
+            );
+            assert_eq!(
+                pane.current_working_directory_source(),
+                Some(TerminalWorkingDirectorySource::VisibleCommand)
+            );
+            assert!(!pane.current_working_directory_is_pending());
+
+            // 2. Tab-completed `cd` submitted via Enter sets pending_cwd immediately,
+            // then promotes it to durable cwd once the next prompt settles.
+            pane.observe_user_input("text", b"cd /va\t", cx);
+            pane.terminal.lock().feed_recording_output(b"cd /var/log");
+            pane.tick(cx);
+            pane.observe_user_input("text", b"\r", cx);
+            assert_eq!(pane.current_working_directory().as_deref(), Some("/var/log"));
+            assert!(pane.current_working_directory_is_pending());
+
+            settle(pane, cx, b"\r\nroot@OpenWrt:/var/log# ");
+            assert!(!pane.current_working_directory_is_pending());
+            assert_eq!(pane.current_working_directory().as_deref(), Some("/var/log"));
+            assert_eq!(
+                pane.current_working_directory_source(),
+                Some(TerminalWorkingDirectorySource::VisibleCommand)
+            );
+
+            // 3. Failed `cd` rolls back pending_cwd when error output appears.
+            pane.terminal.lock().feed_recording_output(b"cd /missing");
+            pane.tick(cx);
+            pane.observe_user_input("text", b"\r", cx);
+            assert_eq!(pane.current_working_directory().as_deref(), Some("/missing"));
+            assert!(pane.current_working_directory_is_pending());
+
+            settle(
+                pane,
+                cx,
+                b"\r\nash: cd: can't cd to /missing: No such file or directory\r\nroot@OpenWrt:/var/log# ",
+            );
+            assert!(!pane.current_working_directory_is_pending());
+            assert_eq!(pane.current_working_directory().as_deref(), Some("/var/log"));
+
+            // 4. Remote home from SFTP unlocks `~` prompt expansion and `cd ~/sub`.
+            pane.set_remote_home("/root", cx);
+            settle(pane, cx, b"\r\nroot@OpenWrt:~# ");
+            assert_eq!(pane.current_working_directory().as_deref(), Some("/root"));
+
+            pane.terminal.lock().feed_recording_output(b"cd ~/work");
+            pane.tick(cx);
+            pane.observe_user_input("text", b"\r", cx);
+            assert_eq!(
+                pane.current_working_directory().as_deref(),
+                Some("/root/work")
+            );
+            // Bare basename prompt (`\W`) does not guess a path, yet confirms pending `cd`.
+            settle(pane, cx, b"\r\n[root@centos work]# ");
+            assert!(!pane.current_working_directory_is_pending());
+            assert_eq!(
+                pane.current_working_directory().as_deref(),
+                Some("/root/work")
+            );
+
+            // 5. Real OSC 7 shell integration takes ownership once present.
+            pane.handle_terminal_event(
+                TerminalEvent::CwdChanged {
+                    cwd: "/srv/osc7".into(),
+                    host: None,
+                },
+                cx,
+            );
+            settle(pane, cx, b"\r\nroot@OpenWrt:/etc/config# ");
+            assert_eq!(
+                pane.current_working_directory().as_deref(),
+                Some("/srv/osc7")
+            );
+            assert_eq!(
+                pane.current_working_directory_source(),
+                Some(TerminalWorkingDirectorySource::ShellIntegration)
+            );
         });
     }
 
