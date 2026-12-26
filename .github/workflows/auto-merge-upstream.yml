@@ -1,0 +1,47 @@
+# Merges upstream/main into the longdahai branch when the merge has no conflicts.
+name: Auto Merge Upstream
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-merge-upstream-longdahai
+  cancel-in-progress: false
+
+jobs:
+  merge-upstream:
+    if: github.repository == 'longdahai/oxideterm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out longdahai
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: longdahai
+          fetch-depth: 0
+
+      - name: Merge upstream/main when clean
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/AnalyseDeCircuit/oxideterm.git
+          git fetch --no-tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
+
+          if ! git merge-tree --write-tree HEAD upstream/main >/dev/null; then
+            echo "::warning::Merge with upstream/main has conflicts; skipping auto-merge."
+            exit 1
+          fi
+
+          git merge --no-edit upstream/main
+          git push origin HEAD:longdahai
