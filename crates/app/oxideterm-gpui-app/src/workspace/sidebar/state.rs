@@ -22,9 +22,6 @@ impl WorkspaceApp {
         collapsed: bool,
         cx: &mut Context<Self>,
     ) {
-        if !collapsed && self.rails.right.overlay_open() {
-            self.dismiss_sidebar_overlay(cx);
-        }
         let was_collapsed = self.rails.left.collapsed();
         let generation = self.rails.left.set_collapsed(collapsed, &self.tokens);
         if !collapsed {
@@ -123,14 +120,20 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn dismiss_sidebar_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((side, generation)) = self.rails.dismiss_overlay(&self.tokens) else {
-            return false;
-        };
-        if self.rails.rail(side).collapsed() {
-            self.schedule_rail_unmount(side, generation, cx);
+        let mut dismissed_any = false;
+        for (side, generation) in self
+            .rails
+            .dismiss_overlays(&self.tokens)
+            .into_iter()
+            .flatten()
+        {
+            dismissed_any = true;
+            if self.rails.rail(side).collapsed() {
+                self.schedule_rail_unmount(side, generation, cx);
+            }
+            self.sidebar_visibility_changed(side, cx);
         }
-        self.sidebar_visibility_changed(side, cx);
-        true
+        dismissed_any
     }
 
     pub(super) fn sidebar_visibility_changed(&mut self, side: RailSide, cx: &mut Context<Self>) {
@@ -176,9 +179,6 @@ impl WorkspaceApp {
     ) {
         if self.onboarding_disclaimer_locked() {
             return;
-        }
-        if self.rails.rail(side.opposite()).overlay_open() {
-            self.dismiss_sidebar_overlay(cx);
         }
         let generation = self.rails.rail_mut(side).toggle_whole(&self.tokens);
         if self.rails.rail(side).collapsed() {
@@ -335,12 +335,20 @@ impl WorkspaceApp {
         } else {
             f32::from(x)
         };
-        self.rails.width_for_drag(
-            side,
-            side.width_at(x, viewport, activity),
-            viewport,
-            &self.tokens,
-        )
+        let raw_width = side.width_at(x, viewport, activity)
+            - if side == RailSide::Right
+                && oxideterm_gpui_shell::modern_context_panel_in_sheet(
+                    &self.tokens,
+                    self.settings_store.settings().sidebar_ui.zen_mode,
+                    self.rails.right.floating(),
+                )
+            {
+                oxideterm_gpui_shell::MODERN_SHEET_GUTTER
+            } else {
+                0.0
+            };
+        self.rails
+            .width_for_drag(side, raw_width, viewport, &self.tokens)
     }
 
     pub(in crate::workspace) fn start_rail_resize(
@@ -497,9 +505,6 @@ impl WorkspaceApp {
             return false;
         }
 
-        if self.rails.left.overlay_open() {
-            self.dismiss_sidebar_overlay(cx);
-        }
         self.rails.context_panel = panel;
         self.rails.right.set_collapsed(false, &self.tokens);
         if panel == ContextSidebarPanel::Assistant {

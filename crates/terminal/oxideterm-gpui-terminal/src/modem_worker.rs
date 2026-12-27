@@ -120,7 +120,7 @@ pub(crate) struct ModemWorkerProgress {
 
 pub(crate) fn run_modem_worker_job(
     mut job: ModemWorkerJob,
-    event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: async_channel::Sender<ModemWorkerEvent>,
 ) {
     let mut wire_completed = false;
     let result = run_modem_worker_job_inner(&mut job, &event_tx, &mut wire_completed);
@@ -185,7 +185,7 @@ pub(crate) fn run_modem_worker_job(
         Err(ModemWorkerError::Cancelled) => ModemWorkerEvent::Cancelled,
         Err(ModemWorkerError::Failed(message)) => ModemWorkerEvent::Failed(message),
     };
-    let _ = event_tx.send(event);
+    let _ = event_tx.try_send(event);
 }
 
 enum ModemWorkerError {
@@ -195,7 +195,7 @@ enum ModemWorkerError {
 
 fn run_modem_worker_job_inner(
     job: &mut ModemWorkerJob,
-    event_tx: &std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: &async_channel::Sender<ModemWorkerEvent>,
     wire_completed: &mut bool,
 ) -> Result<(), ModemWorkerError> {
     let direction = job.request.direction;
@@ -215,11 +215,14 @@ fn run_modem_worker_job_inner(
 fn run_download(
     job: &mut ModemWorkerJob,
     root: &Path,
-    event_tx: &std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: &async_channel::Sender<ModemWorkerEvent>,
     wire_completed: &mut bool,
 ) -> Result<(), ModemWorkerError> {
     std::fs::create_dir_all(root).map_err(failed)?;
-    let downloads = DownloadBatch::default();
+    let downloads = DownloadBatch {
+        transfer: Some(job.transfer.clone()),
+        ..Default::default()
+    };
     match job.request.protocol {
         DetectedModemProtocol::Xmodem => {
             let (file, file_name) = downloads
@@ -272,20 +275,30 @@ fn run_download(
             .map_err(worker_error)?;
         }
         DetectedModemProtocol::Kermit => {
+            let mut names = std::collections::HashSet::new();
+            let mut indexed = 0;
             let open_target = |header: &KermitFileHeader| {
                 let parent = kermit_files::download_parent(root, &header.file_name)?;
                 let conflict = job.kermit.conflict;
-                if conflict == KermitConflict::Skip
-                    && (parent
-                        .join(safe_download_file_name(&header.file_name)?)
-                        .try_exists()?
-                        || downloads
-                            .pending
-                            .lock()
-                            .iter()
-                            .any(|pending| pending.requested_name == header.file_name))
-                {
-                    return Ok(KermitReceiveTarget::Skip);
+                if conflict == KermitConflict::Skip {
+                    // Only successful EOFs enter the batch; a discarded file does not
+                    // reserve its name. Index full relative names once, not basenames.
+                    {
+                        let pending = downloads.pending.lock();
+                        names.extend(
+                            pending[indexed..]
+                                .iter()
+                                .map(|file| file.requested_name.clone()),
+                        );
+                        indexed = pending.len();
+                    }
+                    if names.contains(&header.file_name)
+                        || parent
+                            .join(safe_download_file_name(&header.file_name)?)
+                            .try_exists()?
+                    {
+                        return Ok(KermitReceiveTarget::Skip);
+                    }
                 }
                 let (file, file_name) = downloads.create_writer(
                     &parent,
@@ -331,7 +344,7 @@ fn run_download(
 fn run_upload(
     job: &mut ModemWorkerJob,
     paths: &[PathBuf],
-    event_tx: &std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: &async_channel::Sender<ModemWorkerEvent>,
     wire_completed: &mut bool,
 ) -> Result<(), ModemWorkerError> {
     if paths.is_empty() {
@@ -419,7 +432,7 @@ fn run_upload(
 
 fn open_ymodem_entries(
     paths: &[PathBuf],
-    event_tx: &std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: &async_channel::Sender<ModemWorkerEvent>,
     payload_bytes: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<YmodemSendStreamEntry<ProgressReader<File>>>, ModemWorkerError> {
     paths
@@ -446,7 +459,7 @@ fn open_ymodem_entries(
 
 fn open_zmodem_entries(
     paths: &[PathBuf],
-    event_tx: &std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: &async_channel::Sender<ModemWorkerEvent>,
     payload_bytes: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<ZmodemSendStreamEntry<ProgressReader<File>>>, ModemWorkerError> {
     paths
@@ -501,18 +514,21 @@ fn parse_kermit_mtime_utc(raw: &str) -> Option<SystemTime> {
 
 #[derive(Clone, Default)]
 struct DownloadBatch {
+    transfer: Option<ModemTransfer>,
     pending: Arc<parking_lot::Mutex<Vec<PendingDownload>>>,
 }
 
 struct PendingDownload {
-    permissions: Option<u32>,
-    temporary_file: tempfile::NamedTempFile,
+    temporary_file: tempfile::TempPath,
+    #[cfg(unix)]
+    mode_on_commit: Option<(u64, u64, u32)>,
     requested_name: String,
     overwrite: bool,
-    mtime: Option<SystemTime>,
 }
 
 struct ResumableDownloadWriter {
+    file: File,
+    mtime: Option<SystemTime>,
     integrity: Option<(String, Sha256)>,
     download: Option<PendingDownload>,
     stage_on_drop: bool,
@@ -561,6 +577,15 @@ impl DownloadBatch {
                 let mut buf = [0u8; 32768];
                 let mut remaining = len;
                 while remaining > 0 {
+                    if self
+                        .transfer
+                        .as_ref()
+                        .is_some_and(ModemTransfer::is_stopped)
+                    {
+                        // The already locked prefix is unchanged; keep it for the next attempt.
+                        temporary_file.disable_cleanup(true);
+                        return Err(ModemTransferError::Cancelled);
+                    }
                     let n = remaining.min(buf.len() as u64) as usize;
                     file.read_exact(&mut buf[..n])?;
                     hash.update(&buf[..n]);
@@ -571,17 +596,28 @@ impl DownloadBatch {
         } else {
             None
         };
+        let (file, temporary_file) = temporary_file.into_parts();
+        #[cfg(unix)]
+        let mode_on_commit = if let Some(mode) = kermit.and_then(|h| h.permissions) {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            Some((meta.dev(), meta.ino(), mode & 0o644))
+        } else {
+            None
+        };
         let download = PendingDownload {
-            permissions: kermit.and_then(|h| h.permissions),
             temporary_file,
+            #[cfg(unix)]
+            mode_on_commit,
             requested_name: kermit.map_or_else(|| requested_name.clone(), |h| h.file_name.clone()),
             overwrite,
-            mtime: kermit
-                .and_then(|h| h.mtime_utc.as_deref())
-                .and_then(parse_kermit_mtime_utc),
         };
         Ok((
             ResumableDownloadWriter {
+                file,
+                mtime: kermit
+                    .and_then(|h| h.mtime_utc.as_deref())
+                    .and_then(parse_kermit_mtime_utc),
                 integrity,
                 download: Some(download),
                 // Only Kermit distinguishes accepted and discarded EOF by flushing.
@@ -650,6 +686,17 @@ impl DownloadBatch {
                 std::fs::TryLockError::Error(e) => Err(e),
             };
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // A concurrent batch may have staged the prefix between open and lock.
+            let locked = file.metadata()?;
+            if !std::fs::symlink_metadata(path)
+                .is_ok_and(|current| (current.dev(), current.ino()) == (locked.dev(), locked.ino()))
+            {
+                return Ok(None);
+            }
+        }
         let len = file.metadata()?.len();
         let offset = if len > 0 && len < expected {
             file.seek(SeekFrom::Start(len))?
@@ -678,12 +725,7 @@ impl DownloadBatch {
 
 impl Write for ResumableDownloadWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let written = self
-            .download
-            .as_mut()
-            .expect("transactional download file")
-            .temporary_file
-            .write(buffer)?;
+        let written = self.file.write(buffer)?;
         if let Some((_, hash)) = &mut self.integrity {
             hash.update(&buffer[..written]);
         }
@@ -694,17 +736,36 @@ impl Write for ResumableDownloadWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.download
-            .as_mut()
-            .expect("transactional download file")
-            .temporary_file
-            .flush()?;
+        self.file.flush()?;
         if let Some((expected, hash)) = self.integrity.take()
             && format!("{:x}", hash.finalize()) != expected
         {
             // A modified prefix or changed source must never be published or reused.
             self.current_len = None;
             return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if self.current_len.is_some() {
+            // Move the verified file out of the shared resume namespace while the
+            // original handle is still locked. Never release a reusable .part in place.
+            let download = self.download.as_mut().expect("transactional download file");
+            let parent = download
+                .temporary_file
+                .parent()
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            let reserved = tempfile::Builder::new()
+                .prefix(".oxideterm-modem-")
+                .suffix(".part")
+                .tempfile_in(parent)?
+                .into_temp_path();
+            let partial = std::mem::replace(&mut download.temporary_file, reserved);
+            if let Err(error) = partial.persist(&download.temporary_file) {
+                download.temporary_file = error.path;
+                return Err(error.error);
+            }
+            self.current_len = None;
+        }
+        if let Some(mtime) = self.mtime {
+            let _ = self.file.set_modified(mtime);
         }
         self.stage_on_drop = true;
         Ok(())
@@ -730,19 +791,24 @@ fn persist_download(root: &Path, mut pending: PendingDownload) -> Result<(), Mod
     let root = parent.as_path();
     pending.requested_name = safe_download_file_name(&pending.requested_name)?;
     #[cfg(unix)]
-    if let Some(mode) = pending.permissions {
-        use std::os::unix::fs::PermissionsExt;
-        // Never grant execute bits, group/world write, or privileged bits from a peer.
-        pending
-            .temporary_file
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode & 0o644))?;
+    if let Some((device, inode, mode)) = pending.mode_on_commit {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Staging stays private until the batch succeeds. Apply the masked mode
+        // only to the original regular file, not a replacement or another link.
+        let original = |meta: &std::fs::Metadata| {
+            meta.is_file() && meta.nlink() == 1 && (meta.dev(), meta.ino()) == (device, inode)
+        };
+        if !original(&std::fs::symlink_metadata(&pending.temporary_file)?) {
+            pending.temporary_file.disable_cleanup(true);
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+        }
+        let file = File::open(&pending.temporary_file)?;
+        if !original(&file.metadata()?) {
+            pending.temporary_file.disable_cleanup(true);
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    if let Some(mtime) = pending.mtime {
-        let _ = pending.temporary_file.as_file().set_modified(mtime);
-    }
-    // The locked handle moves through persist; releasing it before the atomic
-    // rename would let a second transfer truncate the verified file.
     if pending.overwrite {
         // Replace only after the batch succeeds, without deleting the old file first.
         pending
@@ -759,12 +825,9 @@ fn persist_download(root: &Path, mut pending: PendingDownload) -> Result<(), Mod
         };
         let candidate = root.join(candidate_name);
         match pending.temporary_file.persist_noclobber(&candidate) {
-            Ok(file) => {
-                drop(file);
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                pending.temporary_file = error.file;
+                pending.temporary_file = error.path;
             }
             Err(error)
                 if matches!(
@@ -774,7 +837,7 @@ fn persist_download(root: &Path, mut pending: PendingDownload) -> Result<(), Mod
             {
                 // Some volumes support neither exclusive rename nor hard links.
                 // Reserve the name exclusively before replacing our own empty file.
-                pending.temporary_file = error.file;
+                pending.temporary_file = error.path;
                 match File::create_new(&candidate) {
                     Ok(reservation) => {
                         drop(reservation);
@@ -864,7 +927,7 @@ struct ProgressReader<R> {
     file_name: Option<String>,
     transferred_bytes: u64,
     total_bytes: u64,
-    event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: async_channel::Sender<ModemWorkerEvent>,
     last_emit: Instant,
     payload_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -874,7 +937,7 @@ impl<R> ProgressReader<R> {
         inner: R,
         file_name: Option<String>,
         total_bytes: u64,
-        event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+        event_tx: async_channel::Sender<ModemWorkerEvent>,
         payload_bytes: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
@@ -895,7 +958,7 @@ impl<R> ProgressReader<R> {
         self.last_emit = Instant::now();
         let _ = self
             .event_tx
-            .send(ModemWorkerEvent::Progress(ModemWorkerProgress {
+            .try_send(ModemWorkerEvent::Progress(ModemWorkerProgress {
                 file_name: self.file_name.clone(),
                 transferred_bytes: self.transferred_bytes,
                 total_bytes: Some(self.total_bytes),
@@ -928,7 +991,7 @@ struct ProgressWriter<W> {
     file_name: Option<String>,
     transferred_bytes: u64,
     total_bytes: Option<u64>,
-    event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+    event_tx: async_channel::Sender<ModemWorkerEvent>,
     last_emit: Instant,
     payload_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -938,7 +1001,7 @@ impl<W> ProgressWriter<W> {
         inner: W,
         file_name: Option<String>,
         total_bytes: Option<u64>,
-        event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+        event_tx: async_channel::Sender<ModemWorkerEvent>,
         payload_bytes: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self::new_at_offset(inner, file_name, total_bytes, event_tx, payload_bytes, 0)
@@ -948,7 +1011,7 @@ impl<W> ProgressWriter<W> {
         inner: W,
         file_name: Option<String>,
         total_bytes: Option<u64>,
-        event_tx: std::sync::mpsc::Sender<ModemWorkerEvent>,
+        event_tx: async_channel::Sender<ModemWorkerEvent>,
         payload_bytes: Arc<std::sync::atomic::AtomicU64>,
         transferred_bytes: u64,
     ) -> Self {
@@ -970,7 +1033,7 @@ impl<W> ProgressWriter<W> {
         self.last_emit = Instant::now();
         let _ = self
             .event_tx
-            .send(ModemWorkerEvent::Progress(ModemWorkerProgress {
+            .try_send(ModemWorkerEvent::Progress(ModemWorkerProgress {
                 file_name: self.file_name.clone(),
                 transferred_bytes: self.transferred_bytes,
                 total_bytes: self.total_bytes,
@@ -1033,7 +1096,7 @@ mod tests {
             ] {
                 // CRC request, data acknowledgement, then end-of-transfer acknowledgement.
                 let transfer = ModemTransfer::new(&[0x43, 0x06, 0x06]);
-                let (sender, receiver) = std::sync::mpsc::channel();
+                let (sender, receiver) = async_channel::unbounded();
                 run_modem_worker_job(
                     ModemWorkerJob {
                         kermit: Default::default(),
@@ -1053,7 +1116,9 @@ mod tests {
                     sender,
                 );
                 assert!(matches!(
-                    receiver.into_iter().last().unwrap(),
+                    std::iter::from_fn(|| receiver.recv_blocking().ok())
+                        .last()
+                        .unwrap(),
                     ModemWorkerEvent::Completed
                 ));
                 let frame = transfer.take_server_write().unwrap();
@@ -1094,7 +1159,7 @@ mod tests {
                 "file_transfer",
                 Some("protocol=xmodem"),
             );
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = async_channel::unbounded();
             run_modem_worker_job(
                 ModemWorkerJob {
                     kermit: Default::default(),
@@ -1114,7 +1179,7 @@ mod tests {
                 sender,
             );
             assert!(matches!(
-                receiver.recv().unwrap(),
+                receiver.recv_blocking().unwrap(),
                 ModemWorkerEvent::Cancelled
             ));
         }
@@ -1140,7 +1205,7 @@ mod tests {
 
     #[test]
     fn modem_payload_counter_tracks_bytes_processed_by_file_io() {
-        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (sender, _receiver) = async_channel::unbounded();
         let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut reader = ProgressReader::new(
             std::io::Cursor::new(b"hello".to_vec()),
@@ -1197,7 +1262,7 @@ mod tests {
                 input.extend(encode_hex_header(ZFrameType::ZFin, [0; 4], false));
                 input.extend_from_slice(b"OO");
             }
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = async_channel::unbounded();
             run_modem_worker_job(
                 ModemWorkerJob {
                     kermit: Default::default(),
@@ -1216,7 +1281,9 @@ mod tests {
                 },
                 sender,
             );
-            let last_event = receiver.into_iter().last().unwrap();
+            let last_event = std::iter::from_fn(|| receiver.recv_blocking().ok())
+                .last()
+                .unwrap();
             if cancelled {
                 assert!(matches!(last_event, ModemWorkerEvent::Cancelled));
             } else {
@@ -1325,7 +1392,7 @@ mod tests {
         receive.auto_detected = true;
         let workers = [send, receive].map(|mut job| {
             job.audit = Some(context.operation(AuditCategory::File, "file_transfer", None));
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = async_channel::unbounded();
             let wake = wake.clone();
             let handle = std::thread::spawn(move || {
                 run_modem_worker_job(job, tx);
@@ -1365,7 +1432,7 @@ mod tests {
         assert!(saw_break);
         for (handle, rx) in workers {
             handle.join().unwrap();
-            let events: Vec<_> = rx.into_iter().collect();
+            let events: Vec<_> = std::iter::from_fn(|| rx.recv_blocking().ok()).collect();
             assert!(matches!(events.last(), Some(ModemWorkerEvent::Completed)));
             for (name, bytes) in files {
                 assert!(events.iter().any(|event| matches!(
@@ -1424,10 +1491,10 @@ mod tests {
             );
             job.kermit.config.recursive = true;
             job.kermit.conflict = conflict;
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = async_channel::unbounded();
             run_modem_worker_job(job, tx);
             assert!(matches!(
-                rx.into_iter().last(),
+                std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
                 Some(ModemWorkerEvent::Completed)
             ));
             let expected = if conflict == KermitConflict::Replace {
@@ -1484,10 +1551,10 @@ mod tests {
             );
         }
         let interrupted = ModemTransfer::new(&input);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         run_modem_worker_job(kermit_job(interrupted, selection.clone()), tx);
         assert!(matches!(
-            rx.into_iter().last(),
+            std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
             Some(ModemWorkerEvent::Cancelled)
         ));
         let partial = root.join(format!(".oxideterm-{identity}.part"));
@@ -1507,7 +1574,7 @@ mod tests {
         let upload = endpoint();
         let download = endpoint();
         let job = kermit_job(download.clone(), selection);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         let worker = std::thread::spawn(move || {
             run_modem_worker_job(job, tx);
             let _ = wake.send(true);
@@ -1549,7 +1616,7 @@ mod tests {
         }
         worker.join().unwrap();
         assert!(matches!(
-            rx.into_iter().last(),
+            std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
             Some(ModemWorkerEvent::Completed)
         ));
         assert_eq!(sender.join().unwrap().unwrap().bytes_sent, 3);
@@ -1572,10 +1639,10 @@ mod tests {
             ModemTransfer::new(wire),
             ModemPromptSelection::DownloadRoot(dir.path().into()),
         );
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         run_modem_worker_job(job, tx);
         assert!(matches!(
-            rx.into_iter().last(),
+            std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
             Some(ModemWorkerEvent::Completed)
         ));
         assert_eq!(std::fs::read(dir.path().join("x")).unwrap(), b"defghi");
@@ -1607,6 +1674,34 @@ mod tests {
         batch.commit(dir.path(), &mut None).unwrap();
         assert_eq!(std::fs::read(dir.path().join("x")).unwrap(), b"defghi");
         assert!(!partial.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let header = KermitFileHeader {
+                permissions: Some(0o777),
+                ..header
+            };
+            let (mut writer, _) = batch
+                .create_writer(dir.path(), "x", true, Some(&header))
+                .unwrap();
+            writer.write_all(b"defghi").unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+            let staged = batch.pending.lock()[0].temporary_file.to_path_buf();
+            assert_eq!(staged.metadata().unwrap().permissions().mode() & 0o077, 0);
+            batch.commit(dir.path(), &mut None).unwrap();
+            assert_eq!(
+                dir.path()
+                    .join("x")
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
     }
 
     #[test]
@@ -1633,10 +1728,10 @@ mod tests {
                 ModemPromptSelection::UploadFiles(vec![first.clone(), second.clone()]),
             );
             job.request = TerminalModemTransferRequest::uboot_loadb();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = async_channel::unbounded();
             run_modem_worker_job(job, tx);
             assert!(matches!(
-                rx.into_iter().last(),
+                std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
                 Some(ModemWorkerEvent::Completed)
             ));
             let packets: Vec<_> = std::iter::from_fn(|| transfer.take_server_write())
@@ -1706,10 +1801,10 @@ mod tests {
             ModemTransfer::new(&input),
             ModemPromptSelection::DownloadRoot(root.path().into()),
         );
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         run_modem_worker_job(job, tx);
         assert!(matches!(
-            rx.into_iter().last(),
+            std::iter::from_fn(|| rx.recv_blocking().ok()).last(),
             Some(ModemWorkerEvent::Completed)
         ));
         assert_eq!(
@@ -1738,7 +1833,7 @@ mod tests {
         input.extend(encode_hex_header(ZFrameType::ZFin, [0; 4], false));
         input.extend_from_slice(b"OO");
         let transfer = ModemTransfer::new(&input);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = async_channel::unbounded();
         run_modem_worker_job(
             ModemWorkerJob {
                 kermit: Default::default(),
@@ -1758,7 +1853,7 @@ mod tests {
             sender,
         );
         assert!(matches!(
-            receiver.recv().unwrap(),
+            receiver.recv_blocking().unwrap(),
             ModemWorkerEvent::Completed
         ));
         let replies: Vec<_> = std::iter::from_fn(|| transfer.take_server_write()).collect();
@@ -1783,7 +1878,7 @@ mod tests {
 
         let cancel = [[0x18; 8], [0x08; 8]].concat();
         let transfer = ModemTransfer::new_with_wake_and_cancel(&peer_input, None, &cancel);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = async_channel::unbounded();
         run_modem_worker_job(
             ModemWorkerJob {
                 kermit: Default::default(),
@@ -1803,7 +1898,7 @@ mod tests {
             sender,
         );
 
-        let events: Vec<_> = receiver.into_iter().collect();
+        let events: Vec<_> = std::iter::from_fn(|| receiver.recv_blocking().ok()).collect();
         assert!(
             matches!(
                 events.last(),

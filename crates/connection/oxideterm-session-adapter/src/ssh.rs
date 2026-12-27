@@ -16,6 +16,20 @@ use oxideterm_ssh::{
 
 use crate::{auth_method_from_saved_auth, upstream_proxy_config_from_saved_policy};
 
+pub fn terminal_open_identity(
+    store: &ConnectionStore,
+    settings: &PersistedSettings,
+    conn: &SavedConnection,
+) -> Option<oxideterm_connections::SavedSshIdentity> {
+    store.terminal_open_identity(
+        conn,
+        (
+            &settings.network.upstream_proxy,
+            settings.ssh_config.allow_proxy_command,
+        ),
+    )
+}
+
 pub fn ssh_config_from_saved_connection(
     store: &ConnectionStore,
     settings: &PersistedSettings,
@@ -47,7 +61,7 @@ pub fn ssh_config_from_saved_connection_with_auth(
         // instead of silently turning into a direct connection.
         upstream_proxy_config_from_saved_policy(store, settings, &conn.upstream_proxy).ok()?
     };
-    let config = SshConfig {
+    let mut config = SshConfig {
         ssh_tools: conn.options.ssh_tools,
         host_tool_preferences: (
             Some(conn.id.clone()),
@@ -84,8 +98,12 @@ pub fn ssh_config_from_saved_connection_with_auth(
         post_connect_command: conn.post_connect_command().map(ToOwned::to_owned),
         default_project_directory: conn.default_project_directory().map(ToOwned::to_owned),
         pre_connect_command: conn.options.pre_connect_command.clone(),
+        disable_remote_env_detection: conn.options.disable_remote_env_detection,
         ..SshConfig::default()
     };
+    config.apply_import_policy(conn.ssh_import_policy().as_deref());
+    config.saved_open_identity = terminal_open_identity(store, settings, conn);
+    crate::login::bind_shell_login(&mut config, conn, settings);
     Some(config.bind_shared_login_route(store, conn))
 }
 
@@ -156,7 +174,7 @@ pub fn ssh_config_from_saved_connection_with_runtime_secrets(
             runtime_secrets.upstream_proxy.take(),
         )?
     };
-    let config = SshConfig {
+    let mut config = SshConfig {
         ssh_tools: conn.options.ssh_tools,
         host_tool_preferences: (
             Some(conn.id.clone()),
@@ -193,8 +211,12 @@ pub fn ssh_config_from_saved_connection_with_runtime_secrets(
         post_connect_command: conn.post_connect_command().map(ToOwned::to_owned),
         default_project_directory: conn.default_project_directory().map(ToOwned::to_owned),
         pre_connect_command: conn.options.pre_connect_command.clone(),
+        disable_remote_env_detection: conn.options.disable_remote_env_detection,
         ..SshConfig::default()
     };
+    config.apply_import_policy(conn.ssh_import_policy().as_deref());
+    config.saved_open_identity = terminal_open_identity(store, settings, conn);
+    crate::login::bind_shell_login(&mut config, conn, settings);
     Some(config.bind_shared_login_route(store, conn))
 }
 
@@ -477,13 +499,38 @@ pub fn proxy_command_from_saved_connection(
     {
         return None;
     }
-    let Some(host) = resolve_ssh_config_alias(&connection.name).ok().flatten() else {
+    let alias = connection
+        .options
+        .ssh_config_auth
+        .as_ref()
+        .map_or(connection.name.as_str(), |policy| policy.alias.as_str());
+    imported_proxy_command(
+        alias,
+        &connection.host,
+        connection.port,
+        &connection.username,
+        settings.ssh_config.allow_proxy_command,
+    )
+}
+
+pub fn imported_proxy_command(
+    alias: &str,
+    hostname: &str,
+    port: u16,
+    user: &str,
+    authorized: bool,
+) -> Option<ProxyCommandConfig> {
+    let Some(host) = resolve_ssh_config_alias(alias).ok().flatten() else {
         return Some(ProxyCommandConfig::Unavailable);
     };
-    if host.proxy_command.is_none() {
+    if host.proxy_command.is_none()
+        || host.hostname.as_deref().unwrap_or(alias) != hostname
+        || host.port.unwrap_or(22) != port
+        || host.user.as_deref().is_some_and(|u| u != user)
+    {
         return Some(ProxyCommandConfig::Unavailable);
     }
-    proxy_command_runtime_policy(settings.ssh_config.allow_proxy_command, host.proxy_command)
+    proxy_command_runtime_policy(authorized, host.proxy_command)
 }
 
 pub(crate) fn proxy_command_runtime_policy(
@@ -529,15 +576,24 @@ pub fn proxy_chain_config_from_saved_connection(
     if conn.proxy_chain.is_empty() {
         return legacy_jump_host_proxy_chain(store, conn);
     }
+    let policy = conn.ssh_import_policy();
     conn.proxy_chain
         .iter()
-        .map(|hop| {
+        .enumerate()
+        .map(|(index, hop)| {
+            let mut auth = auth_method_from_saved_auth(store, &hop.auth)?;
+            if let Some(ids) = policy
+                .as_ref()
+                .and_then(|p| p.hop(index, &hop.host, hop.port, &hop.username))
+            {
+                auth.apply_identities(ids);
+            }
             Some(ProxyHopConfig {
                 totp: store.totp_binding(hop.totp_credential_id.as_deref()),
                 host: hop.host.clone(),
                 port: hop.port,
                 username: hop.username.clone(),
-                auth: auth_method_from_saved_auth(store, &hop.auth)?,
+                auth,
                 agent_forwarding: hop.agent_forwarding,
                 identity_agent: hop.identity_agent.clone(),
                 agent_forwarding_socket: hop.agent_forwarding_socket.clone(),
@@ -562,12 +618,16 @@ fn legacy_jump_host_proxy_chain(
         return None;
     }
     let jump = store.get(jump_id)?;
+    let mut auth = auth_method_from_saved_auth(store, &jump.auth)?;
+    if let Some(policy) = jump.ssh_import_policy() {
+        auth.apply_identities(&policy.target);
+    }
     Some(vec![ProxyHopConfig {
         totp: store.totp_binding(jump.options.totp_credential_id.as_deref()),
         host: jump.host.clone(),
         port: jump.port,
         username: jump.username.clone(),
-        auth: auth_method_from_saved_auth(store, &jump.auth)?,
+        auth,
         agent_forwarding: jump.options.agent_forwarding,
         identity_agent: jump.options.identity_agent.clone(),
         agent_forwarding_socket: jump.options.agent_forwarding_socket.clone(),
@@ -624,6 +684,7 @@ pub fn resolve_saved_connection_hop(
                 strict_host_key_checking: hop.strict_host_key_checking,
                 trust_host_key: hop.trust_host_key,
                 expected_host_key_fingerprint: hop.expected_host_key_fingerprint,
+                disable_remote_env_detection: target.disable_remote_env_detection,
                 ..SshConfig::default()
             },
             false,

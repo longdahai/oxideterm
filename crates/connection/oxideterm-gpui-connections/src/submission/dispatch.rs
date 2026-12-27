@@ -81,6 +81,10 @@ pub struct LocalFormSubmission {
 }
 
 impl LocalFormSubmission {
+    pub fn profile_id(&self) -> Option<&str> {
+        self.request.id.as_deref()
+    }
+
     pub fn shell_id(&self) -> Option<&str> {
         self.request.shell_id.as_deref()
     }
@@ -91,6 +95,10 @@ impl LocalFormSubmission {
 
     pub fn pre_connect_command(&self) -> Option<&str> {
         self.request.pre_connect_command.as_deref()
+    }
+
+    pub fn terminal(&self) -> &oxideterm_connections::ConnectionTerminalOptions {
+        &self.request.terminal
     }
 
     pub fn title(
@@ -132,6 +140,7 @@ impl ConnectionFlowEntity {
                 cwd: (!form.local_cwd.trim().is_empty()).then(|| form.local_cwd.trim().to_owned()),
                 pre_connect_command: (!form.pre_connect_command.trim().is_empty())
                     .then(|| form.pre_connect_command.trim().to_string()),
+                terminal: form.terminal.clone(),
                 group: (!connection_group_is_ungrouped(&form.group, i18n))
                     .then(|| form.group.trim().to_owned()),
             },
@@ -242,6 +251,7 @@ impl ConnectionFlowEntity {
             FormSubmission::StandaloneSftp if action == NewConnectionSubmitAction::Connect => {
                 let path = self.form.form.as_ref()?.sftp_initial_remote_path.trim();
                 let intent = SshConnectionIntent::StandaloneSftp {
+                    owner: std::sync::Arc::new(Some(self.form.draft_generation)),
                     saved_profile_id: None,
                     initial_remote_path: (!path.is_empty()).then(|| path.to_owned()),
                     pair_launch_token: None,

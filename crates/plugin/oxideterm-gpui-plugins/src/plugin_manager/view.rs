@@ -5,6 +5,8 @@ mod installed;
 mod marketplace;
 mod package;
 mod pagination;
+#[cfg(test)]
+mod tests;
 
 use super::presentation::ButtonListener;
 use super::*;
@@ -13,8 +15,7 @@ use gpui::{prelude::*, *};
 use oxideterm_gpui_settings_view::{
     SettingsInput,
     plugin_manager::{
-        PluginSection, parse_plugin_page_size, plugin_manager_theme_border_half,
-        tab_index as native_plugin_manager_tab_index,
+        PluginSection, parse_plugin_page_size, tab_index as native_plugin_manager_tab_index,
     },
 };
 use oxideterm_gpui_ui::{
@@ -112,10 +113,17 @@ impl PluginViews {
             panel.update(cx, |panel, _| panel.frame = frame);
             return panel.clone().into_any_element();
         }
-        let panel = cx.new(|_| ManagerPanel {
-            frame,
-            plugin_entity: plugins.clone(),
-            host: Box::new(host),
+        let panel = cx.new(|cx: &mut Context<ManagerPanel>| {
+            cx.subscribe(
+                plugins,
+                |_, _, _: &crate::plugin_entity::InstallProgress, cx| cx.notify(),
+            )
+            .detach();
+            ManagerPanel {
+                frame,
+                plugin_entity: plugins.clone(),
+                host: Box::new(host),
+            }
         });
         self.manager = Some(panel.clone());
         panel.into_any_element()
@@ -217,15 +225,23 @@ impl ManagerPanel {
                         this.update_plugin_manager_state(cx, |manager| {
                             manager.cancel_queued_install(id.as_deref())
                         });
+                        this.host.dispatch(ManagerRequest::ProcessQueue, cx);
+                        cx.notify();
+                    }
+                    ManagerAction::RetryHistory(id) => {
+                        this.plugin_entity
+                            .update(cx, |entity, _| entity.retry_history(&id));
                         cx.notify();
                     }
                     ManagerAction::Install {
                         expected_id,
+                        release,
                         download_url,
                         checksum,
                         overwrite,
                     } => this.start_native_plugin_package_install(
                         Some(expected_id),
+                        Some(release),
                         download_url,
                         Some(checksum),
                         overwrite,
@@ -406,13 +422,18 @@ impl ManagerPanel {
             self.frame.i18n.t("plugin.local_import_confirm")
         };
 
+        let modern = self.frame.tokens.is_modern_shell();
         Some(
             div()
                 .w_full()
-                .rounded(px(self.frame.tokens.radii.md))
+                .rounded(px(if modern {
+                    self.frame.tokens.radii.lg
+                } else {
+                    self.frame.tokens.radii.lg
+                }))
                 .border_1()
-                .border_color(rgba((border_color << 8) | 0x99))
-                .bg(rgb(theme.bg_panel))
+                .border_color(rgba((border_color << 8) | 0x66))
+                .bg(rgb(theme.bg_card))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -544,7 +565,10 @@ impl ManagerPanel {
                                 div()
                                     .rounded(px(self.frame.tokens.radii.sm))
                                     .border_1()
-                                    .border_color(rgba((theme.border << 8) | 0x99))
+                                    .border_color(oxideterm_gpui_ui::chrome_seam_color(
+                                        &self.frame.tokens,
+                                        false,
+                                    ))
                                     .bg(rgb(theme.bg_card))
                                     .px(px(6.0))
                                     .py(px(1.0))

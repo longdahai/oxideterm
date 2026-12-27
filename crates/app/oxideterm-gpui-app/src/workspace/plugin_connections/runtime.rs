@@ -78,6 +78,7 @@ impl WorkspaceApp {
         let plugin = self
             .plugin_entity
             .update(cx, |plugins, _| plugins.disconnect_connection(instance));
+        self.invalidate_tab_affinities(cx);
         if let Some(plugin) = plugin {
             self.close_plugin_connection_resource(&plugin, instance, cx);
         }
@@ -207,13 +208,14 @@ impl WorkspaceApp {
                 .finish_open(instance, terminal, workbench)
         });
         if connected && !workbench {
+            self.invalidate_tab_affinities(cx);
             self.close_tab_by_id(old_tab, window, cx);
         }
         if !connected {
             self.close_plugin_connection_resource(plugin, instance, cx);
         }
         if connected {
-            let _ = self.connection_store.mark_plugin_profile_used(&profile_id);
+            self.record_profile_usage(oxideterm_connections::UsageKind::Plugin, profile_id, cx);
         }
         cx.notify();
     }

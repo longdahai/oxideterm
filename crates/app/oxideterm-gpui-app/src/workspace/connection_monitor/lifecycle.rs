@@ -57,8 +57,17 @@ impl WorkspaceApp {
         }
         self.sync_host_tools_lifecycle(false, cx);
         self.sync_forwarding_sampling_visibility(cx);
+        self.sync_window_frame_delivery(cx);
         if main_was_visible != self.window_registry.is_main_window_visible() {
             self.sync_main_window_activity(cx);
+            if visible
+                && let Some(pane) = self.active_pane_id(cx)
+                && self
+                    .tab_host
+                    .update(cx, |host, _| host.take_missed_output(pane))
+            {
+                self.schedule_privilege_prompt_sync(cx);
+            }
         }
         if visible {
             self.settings_workspace
@@ -73,6 +82,7 @@ impl WorkspaceApp {
     pub(in crate::workspace) fn sync_main_window_activity(&mut self, cx: &mut Context<Self>) {
         let visible = self.window_registry.is_main_window_visible() && !self.app_lock.locked;
         if !visible {
+            self.privilege_prompt_sync_task = None;
             self.workspace_runtime
                 .update(cx, |runtime, cx| runtime.clear_latency_demand(cx));
         }
@@ -89,6 +99,9 @@ impl WorkspaceApp {
         visible: bool,
         cx: &mut Context<Self>,
     ) {
+        if !active || !visible {
+            self.finish_settings_slider_drag(cx);
+        }
         let unlocked = !self.app_lock.locked;
         self.window_registry.main_active = active && visible;
         self.sync_plugin_overlay_visibility(cx);
@@ -185,9 +198,13 @@ impl WorkspaceApp {
             .set_host_tool_defaults(&monitoring);
         let sampling_config = self.resource_sampling_config();
         let runtime = self.forwarding_runtime.handle().clone();
-        let connection_labels = self.host_tools_connection_labels();
+        let connection_labels = visibility
+            .sidebar_is_visible()
+            .then(|| self.host_tools_connection_labels());
         self.host_tools.update(cx, |host_tools, cx| {
-            host_tools.set_connection_labels(connection_labels, cx);
+            if let Some(labels) = connection_labels {
+                host_tools.set_connection_labels(labels, cx);
+            }
             host_tools.set_local_host_overrides(local);
             host_tools.update_lifecycle(
                 visibility,
@@ -213,10 +230,14 @@ impl WorkspaceApp {
         let sampling_config = self.resource_sampling_config();
         let runtime = self.forwarding_runtime.handle().clone();
         let messages = HostToolsMessages::from_i18n(&self.i18n);
-        let connection_labels = self.host_tools_connection_labels();
+        let connection_labels = visibility
+            .sidebar_is_visible()
+            .then(|| self.host_tools_connection_labels());
         self.host_tools.update(cx, |host_tools, cx| {
             host_tools.set_messages(messages);
-            host_tools.set_connection_labels(connection_labels, cx);
+            if let Some(labels) = connection_labels {
+                host_tools.set_connection_labels(labels, cx);
+            }
             host_tools.set_local_host_overrides(local);
             host_tools.apply_monitoring_settings(
                 visibility,

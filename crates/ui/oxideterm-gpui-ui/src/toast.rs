@@ -84,11 +84,19 @@ fn mix_rgb(base: u32, toward: u32, amount: f32) -> u32 {
 pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
     let animation_id = gpui::ElementId::Name(format!("toast-motion-{}", view.id).into());
     let metrics = toast_layout_metrics(tokens);
+    let modern = tokens.is_modern_shell();
+    let default_border = if modern && !tokens.ui.is_light() {
+        rgba(0xffffff22)
+    } else if modern {
+        crate::surface::control_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     let (accent, surface_rgb, border_color, icon_path) = match view.variant {
         ToastVariant::Default => (
             tokens.ui.accent,
             tokens.ui.bg_elevated,
-            rgb(tokens.ui.border),
+            default_border,
             "lucide/info.svg",
         ),
         ToastVariant::Success => (
@@ -149,10 +157,15 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         .size(px(metrics.icon_box))
         .flex_none()
         .when(!single_line, |badge| badge.mt(px(1.0)))
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.modern_capsule(metrics.icon_box)
+        } else {
+            tokens.radii.sm
+        }))
         .bg(rgba((accent << 8) | 0x1a))
-        .border_1()
-        .border_color(rgba((accent << 8) | 0x38))
+        .when(!modern, |badge| {
+            badge.border_1().border_color(rgba((accent << 8) | 0x38))
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -163,7 +176,20 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
                 .text_color(rgb(accent)),
         );
 
+    let toast_role = match view.variant {
+        ToastVariant::Error | ToastVariant::Warning => gpui::Role::Alert,
+        ToastVariant::Default | ToastVariant::Success => gpui::Role::Status,
+    };
+    let toast_aria_label = match &view.description {
+        Some(description) if !description.trim().is_empty() => {
+            format!("{} — {}", view.title, description)
+        }
+        _ => view.title.clone(),
+    };
     let toast = surface
+        .id(gpui::ElementId::Name(format!("toast-{}", view.id).into()))
+        .role(toast_role)
+        .aria_label(toast_aria_label)
         .relative()
         .flex()
         .w_full()
@@ -172,14 +198,23 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         .when(!single_line, |toast| toast.items_start())
         .gap(px(metrics.gap))
         .overflow_hidden()
-        .rounded(px(tokens.radii.lg))
+        .rounded(px(if modern {
+            if single_line {
+                tokens.radii.modern_toast_pill()
+            } else {
+                tokens.radii.modern_toast()
+            }
+        } else {
+            tokens.radii.lg
+        }))
+        .when(modern, |toast| toast.clip_rounded())
         .border_1()
         .border_color(border_color)
         .pl(px(metrics.pad_x))
         .py(px(metrics.pad_y))
         .pr(px(metrics.pad_right))
         .text_color(rgb(tokens.ui.text))
-        .shadow_lg()
+        .shadow(crate::surface::theme_overlay_shadow(tokens))
         .child(icon_badge)
         .child(
             div()
@@ -257,7 +292,7 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
     crate::motion::slide_fade_x(
         tokens,
         animation_id,
-        toast,
+        div().w_full().child(toast),
         14.0,
         crate::motion::MotionDuration::Control,
         view.phase == crate::motion::ExitPhase::Visible,
@@ -265,13 +300,20 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
 }
 
 pub fn toast_action(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
+    let modern = tokens.is_modern_shell();
     div()
         .h(px(tokens.metrics.ui_button_sm_height))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens
+                .radii
+                .modern_capsule(tokens.metrics.ui_button_sm_height)
+        } else {
+            tokens.radii.sm
+        }))
         .border_1()
         .border_color(rgba((tokens.ui.border << 8) | 0xb0))
         .bg(rgba((tokens.ui.bg_hover << 8) | 0x55))
@@ -288,6 +330,7 @@ pub fn toast_action(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
 }
 
 pub fn toast_close(tokens: &ThemeTokens) -> Div {
+    let modern = tokens.is_modern_shell();
     let button_size = tokens.metrics.ui_toast_close_size + tokens.spacing.two;
     let icon_size = (tokens.metrics.ui_toast_close_size - 2.0).max(12.0);
 
@@ -300,7 +343,11 @@ pub fn toast_close(tokens: &ThemeTokens) -> Div {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.modern_capsule(button_size)
+        } else {
+            tokens.radii.sm
+        }))
         .opacity(0.75)
         .hover(|button| {
             button

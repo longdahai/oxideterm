@@ -14,7 +14,7 @@ use oxideterm_gpui_connections::{
 use oxideterm_gpui_settings_view::remote_shell as settings;
 use oxideterm_gpui_terminal::SharedTerminalSession;
 use oxideterm_settings::RemoteShellIntegrationMode;
-use oxideterm_sftp::{ProgressStore, StoredTransferProgress};
+use oxideterm_sftp::ProgressStore;
 use oxideterm_ssh::{
     ConnectionConsumer, ConnectionConsumerLease, ConnectionProgressReporter, ConnectionState,
     ConnectionTraceEvent, ConnectionTraceMode, ConnectionTracePlan, ConnectionTraceStage,
@@ -53,7 +53,7 @@ mod transport;
 const ACTIVE_PROBE_START_DELAY: Duration = Duration::from_millis(530);
 const IMMEDIATE_ACTIVE_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
 const RECONNECT_DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
-const RECONNECT_MAX_REQUEUE: u32 = 120;
+const RECONNECT_PARALLELISM: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum WorkspaceRuntimeEvent {
@@ -63,6 +63,7 @@ pub enum WorkspaceRuntimeEvent {
 
 #[derive(Debug)]
 pub enum WorkspaceRuntimeEffect {
+    NetworkSettled,
     Reconnect(ReconnectRuntimeEffect),
     Node(NodeRuntimeEffect),
     OpenReadySshTerminals {
@@ -87,11 +88,13 @@ pub enum WorkspaceRuntimeEffect {
     },
     RetryNodeConnect {
         node_id: NodeId,
+        job_id: String,
         attempt: u32,
         max_attempts: u32,
     },
     ReconnectRecoveredBeforeRetry {
         node_id: NodeId,
+        job_id: String,
     },
     ReconnectJobCleaned,
     ConnectionTrace(ConnectionTraceEvent),
@@ -195,6 +198,9 @@ pub enum ReconnectFailureAction {
 
 #[derive(Debug)]
 pub enum NodeRuntimeEffect {
+    CommandChannelChanged {
+        connection_id: String,
+    },
     RemoteEnvironmentReady {
         connection_id: String,
     },
@@ -253,7 +259,6 @@ pub enum ReconnectScheduleAction {
 pub enum ReconnectPipelineClaim {
     Acquired,
     Requeued,
-    Exhausted,
 }
 
 #[derive(Debug)]
@@ -280,6 +285,7 @@ struct NodeTransportAttempt {
     progress: Option<tokio::sync::watch::Sender<oxideterm_ssh::ConnectionChainProgress>>,
     observer_cleanup: Option<Task<()>>,
     discovery_restore: Option<ReconnectSnapshot>,
+    interactive_proxy_step: bool,
     id: NodeTransportAttemptId,
     connection_id: String,
     abort_handle: tokio::task::AbortHandle,
@@ -288,10 +294,10 @@ struct NodeTransportAttempt {
 pub struct ReconnectGraceProbeRequest {
     pub node_id: NodeId,
     pub connection_id: String,
-    pub affected_transfer_nodes: Vec<(NodeId, String)>,
     pub old_connections_by_node: Vec<ReconnectNodeConnectionSnapshot>,
     pub old_connection_count: usize,
     pub progress_store: Arc<dyn ProgressStore>,
+    pub transfers: Arc<oxideterm_sftp::SftpTransferManager>,
     pub job_id: String,
 }
 
@@ -301,14 +307,9 @@ pub struct ReconnectTransferResumeCompletion {
     pub resumed: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ReconnectRequeueState {
-    attempt: u32,
-    generation: u64,
-}
-
 struct ScheduledReconnectTask {
     node_id: NodeId,
+    retry: bool,
     task: Task<()>,
 }
 
@@ -332,11 +333,12 @@ struct ConnectionChainRun {
     parent_handoff: Option<ConnectionConsumerLease>,
     trace_plan: Arc<ConnectionTracePlan>,
     progress: Option<tokio::sync::watch::Sender<oxideterm_ssh::ConnectionChainProgress>>,
-    // The reconnect pipeline has one owner; wake it when this chain releases its locks.
-    waiting_reconnect: Option<(NodeId, String)>,
+    waiting_reconnect: HashMap<NodeId, String>,
 }
 
 struct QueuedCascadeNode {
+    recovery: Option<(ReconnectSnapshot, Option<Arc<ForwardRestoreReader>>)>,
+    root: NodeId,
     node_id: NodeId,
     parent_id: Option<NodeId>,
     // The child may wait behind its siblings after the reconnected jump host loses its UI owner.
@@ -362,7 +364,9 @@ pub struct WorkspaceRuntimeEntity {
     lifecycle: WorkspaceRuntimeLifecycle,
     terminal_ssh_nodes: HashMap<TerminalSessionId, NodeId>,
     terminal_endpoint_sessions: HashMap<TerminalSessionId, SharedTerminalSession>,
-    pending_ssh_terminal_opens: VecDeque<PendingSshTerminalOpen>,
+    pending_ssh_terminal_opens:
+        HashMap<NodeId, indexmap::IndexMap<Option<TerminalSessionId>, PendingSshTerminalOpen>>,
+    sessions_by_node: HashMap<NodeId, std::collections::BTreeSet<u64>>,
     node_transport_attempts: HashMap<NodeId, NodeTransportAttempt>,
     discovery_preparations:
         HashMap<NodeId, (std::sync::Weak<()>, tokio_util::sync::CancellationToken)>,
@@ -373,16 +377,19 @@ pub struct WorkspaceRuntimeEntity {
     pending_reconnect_node_ids: HashSet<NodeId>,
     reconnect_debounce_generation: u64,
     reconnect_debounce_task: Option<Task<()>>,
-    reconnect_pipeline_active_node: Option<NodeId>,
-    reconnect_requeue_states: HashMap<NodeId, ReconnectRequeueState>,
-    reconnect_requeue_tasks: HashMap<NodeId, Task<()>>,
+    reconnect_roots: HashSet<NodeId>,
+    reconnect_waiters: VecDeque<NodeId>,
+    reconnect_waiting_connections: HashMap<NodeId, Option<String>>,
     pending_reconnect_cascade_nodes: VecDeque<QueuedCascadeNode>,
-    reconnect_cascade_in_flight: Option<NodeId>,
+    reconnect_cascade_in_flight: HashMap<NodeId, NodeId>,
     reconnect_cascade_generation: u64,
-    reconnect_cascade_task: Option<Task<()>>,
     reconnect_schedule_tasks: Vec<ScheduledReconnectTask>,
     // Restore bookkeeping survives page changes and is cancelled only by node lifecycle actions.
-    pending_reconnect_transfer_resumes: HashMap<NodeId, HashSet<String>>,
+    pending_reconnect_transfer_resumes: HashMap<NodeId, HashMap<(NodeId, String), Option<u64>>>,
+    recovery_tasks: HashMap<NodeId, Vec<Task<()>>>,
+    resumed_controls: HashMap<NodeId, Vec<std::sync::Weak<oxideterm_sftp::SftpTransferControl>>>,
+    recovery_counts: HashMap<NodeId, (u32, bool)>,
+    ide_pending: HashMap<NodeId, HashMap<String, u64>>,
     reconnect_transfer_resume_successes: HashMap<NodeId, usize>,
     pending_ide_restore_transfer_counts: HashMap<NodeId, u32>,
     reconnect_forward_restore_totals: HashMap<NodeId, u32>,
@@ -402,6 +409,14 @@ pub struct WorkspaceRuntimeEntity {
     active_probe_task: Option<tokio::task::AbortHandle>,
     active_probe_timer_generation: u64,
     active_probe_timer_task: Option<Task<()>>,
+    network_epoch: tokio::sync::watch::Sender<bool>,
+    network_settle: Option<Task<()>>,
+    sleeping: bool,
+    network_clients: bool,
+    probe_cancel: tokio_util::sync::CancellationToken,
+    grace_routes: HashMap<NodeId, HashMap<String, oxideterm_ssh::SshTransportIdentity>>,
+    restoring_routes: HashMap<NodeId, (String, oxideterm_ssh::SshTransportIdentity)>,
+    _sleep_subscription: Option<gpui::Subscription>,
     network_watch: Option<NetworkWatch>,
     _system_wake_subscription: Option<gpui::Subscription>,
     latency_monitor: oxideterm_ssh::SshLatencyMonitor,
@@ -531,10 +546,19 @@ impl WorkspaceRuntimeEntity {
         let (node_event_subscription, node_event_rx) = node_router
             .emitter()
             .subscribe_bounded_with_wake(256, Some(Arc::new(move || emitter_wake.mark())));
+        let weak = cx.weak_entity();
+        let sleep_subscription = cx.on_system_sleep(move |cx| {
+            let _ = weak.update(cx, |entity, _| {
+                entity.sleeping = true;
+                entity.pause_network();
+            });
+        });
         let weak_entity = cx.weak_entity();
         let system_wake_subscription = cx.on_system_wake(move |cx| {
             let _ = weak_entity.update(cx, |entity, cx| {
-                entity.request_immediate_active_ssh_probe(cx);
+                entity.sleeping = false;
+                oxideterm_gpui_platform::network_monitor::rearm_network_monitor();
+                entity.network_change(cx);
             });
         });
         let mut entity = Self {
@@ -550,7 +574,8 @@ impl WorkspaceRuntimeEntity {
             lifecycle: WorkspaceRuntimeLifecycle::Running,
             terminal_ssh_nodes: HashMap::new(),
             terminal_endpoint_sessions: HashMap::new(),
-            pending_ssh_terminal_opens: VecDeque::new(),
+            pending_ssh_terminal_opens: HashMap::new(),
+            sessions_by_node: HashMap::new(),
             node_transport_attempts: HashMap::new(),
             discovery_preparations: HashMap::new(),
             next_node_transport_attempt_id: 0,
@@ -560,15 +585,18 @@ impl WorkspaceRuntimeEntity {
             pending_reconnect_node_ids: HashSet::new(),
             reconnect_debounce_generation: 0,
             reconnect_debounce_task: None,
-            reconnect_pipeline_active_node: None,
-            reconnect_requeue_states: HashMap::new(),
-            reconnect_requeue_tasks: HashMap::new(),
+            reconnect_roots: HashSet::new(),
+            reconnect_waiters: VecDeque::new(),
+            reconnect_waiting_connections: HashMap::new(),
             pending_reconnect_cascade_nodes: VecDeque::new(),
-            reconnect_cascade_in_flight: None,
+            reconnect_cascade_in_flight: HashMap::new(),
             reconnect_cascade_generation: 0,
-            reconnect_cascade_task: None,
             reconnect_schedule_tasks: Vec::new(),
             pending_reconnect_transfer_resumes: HashMap::new(),
+            recovery_tasks: HashMap::new(),
+            resumed_controls: HashMap::new(),
+            recovery_counts: HashMap::new(),
+            ide_pending: HashMap::new(),
             reconnect_transfer_resume_successes: HashMap::new(),
             pending_ide_restore_transfer_counts: HashMap::new(),
             reconnect_forward_restore_totals: HashMap::new(),
@@ -591,6 +619,14 @@ impl WorkspaceRuntimeEntity {
             active_probe_task: None,
             active_probe_timer_generation: 0,
             active_probe_timer_task: None,
+            network_epoch: tokio::sync::watch::channel(true).0,
+            sleeping: false,
+            network_clients: false,
+            network_settle: None,
+            probe_cancel: Default::default(),
+            grace_routes: HashMap::new(),
+            restoring_routes: HashMap::new(),
+            _sleep_subscription: Some(sleep_subscription),
             network_watch: None,
             _system_wake_subscription: Some(system_wake_subscription),
             latency_monitor: oxideterm_ssh::SshLatencyMonitor::default(),
@@ -614,10 +650,26 @@ impl WorkspaceRuntimeEntity {
     ) {
         self.reconnect_enabled = reconnect_enabled;
         if !reconnect_enabled {
-            self.pending_reconnect_node_ids.clear();
-            // Invalidate timers scheduled under the previous settings.
-            self.reconnect_debounce_generation = self.reconnect_debounce_generation.wrapping_add(1);
-            self.reconnect_debounce_task = None;
+            let waiting = self.active_reconnect_node_ids();
+            self.clear_reconnect_queue();
+            for node in waiting {
+                if !self.node_has_in_flight_connection(&node)
+                    && self.recovery_job(&node).is_some_and(|job| {
+                        matches!(
+                            job.status,
+                            ReconnectPhase::Queued
+                                | ReconnectPhase::Snapshot
+                                | ReconnectPhase::GracePeriod
+                                | ReconnectPhase::SshConnect
+                        )
+                    })
+                {
+                    self.cancel_reconnect_grace_probe(&node);
+                    self.clear_reconnect_restore_state(&node);
+                    self.reconnect_orchestrator.cancel(&node.0);
+                    self.release_reconnect_pipeline(&node, cx);
+                }
+            }
         }
         self.reconnect_orchestrator
             .configure(reconnect_timing, reconnect_max_attempts);
@@ -626,7 +678,11 @@ impl WorkspaceRuntimeEntity {
             self.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
         }
     }
-    fn shutdown_workspace_runtime(&mut self) {
+    pub fn accepts_launches(&self) -> bool {
+        self.lifecycle == WorkspaceRuntimeLifecycle::Running
+    }
+
+    pub fn begin_shutdown(&mut self) {
         if self.lifecycle != WorkspaceRuntimeLifecycle::Running {
             return;
         }
@@ -653,20 +709,35 @@ impl WorkspaceRuntimeEntity {
         self.clear_reconnect_cascade();
         self.active_probe_timer_generation = self.active_probe_timer_generation.wrapping_add(1);
         self.active_probe_timer_task = None;
+        self._sleep_subscription = None;
+        self.network_settle = None;
+        self.probe_cancel.cancel();
+        self.grace_routes.clear();
+        self.restoring_routes.clear();
         self._system_wake_subscription = None;
         self.network_watch = None;
         self.pending_immediate_active_probe = false;
         self.active_probe_immediate_scheduled = false;
         self.last_immediate_active_probe_at = None;
         self.pending_reconnect_node_ids.clear();
-        self.reconnect_requeue_states.clear();
-        self.reconnect_requeue_tasks.clear();
+        self.reconnect_waiters.clear();
+        self.reconnect_waiting_connections.clear();
         self.reconnect_schedule_tasks.clear();
-        self.reconnect_pipeline_active_node = None;
+        self.reconnect_roots.clear();
         self.active_connection_chain = None;
         self.connecting_node_locks.clear();
         self.connection_trace_state = ConnectionTraceState::default();
         self.reconnect_forward_snapshot_readers.clear();
+        self.recovery_tasks.clear();
+        self.ide_pending.clear();
+        self.recovery_counts.clear();
+        self.pending_reconnect_transfer_resumes.clear();
+        self.reconnect_transfer_resume_successes.clear();
+        for (_, controls) in self.resumed_controls.drain() {
+            for control in controls.into_iter().filter_map(|weak| weak.upgrade()) {
+                control.interrupt("Reconnect cancelled");
+            }
+        }
         for cancellation in self
             .reconnect_forward_restore_tokens
             .drain()
@@ -689,7 +760,16 @@ impl WorkspaceRuntimeEntity {
         self.pending_ssh_terminal_opens.clear();
         self.terminal_endpoint_sessions.clear();
         self.terminal_ssh_nodes.clear();
+        self.sessions_by_node.clear();
+    }
 
+    /// Called after the last workspace's consumer drain, never for a single tab.
+    pub fn retire_transports(&mut self) -> tokio::task::JoinHandle<usize> {
+        self.begin_shutdown();
+        let mut handles = Vec::new();
+        if self.lifecycle == WorkspaceRuntimeLifecycle::Stopped {
+            return self.task_runtime.spawn(async { 0 });
+        }
         // Nodes are disconnected child-first so jump-host ancestors outlive
         // every dependent route. Registry entries are retired only afterward.
         let mut disconnected_node_ids = HashSet::new();
@@ -699,7 +779,9 @@ impl WorkspaceRuntimeEntity {
                     continue;
                 }
                 if let Some(connection_id) = self.node_router.connection_id_for_node(&node_id) {
-                    self.retire_node_connection(&node_id, &connection_id);
+                    if let Some(handle) = self.detach_node_connection(&node_id, &connection_id) {
+                        handles.push(handle);
+                    }
                 }
                 let _ = self
                     .node_router
@@ -709,9 +791,7 @@ impl WorkspaceRuntimeEntity {
         for connection in self.ssh_registry.list() {
             let connection_id = connection.connection_id;
             if let Some(handle) = self.ssh_registry.get(&connection_id) {
-                self.task_runtime.spawn(async move {
-                    handle.clear_physical().await;
-                });
+                handles.push(handle);
             }
             self.node_router.emitter().unregister(&connection_id);
             let _ = self
@@ -721,6 +801,24 @@ impl WorkspaceRuntimeEntity {
         }
 
         self.lifecycle = WorkspaceRuntimeLifecycle::Stopped;
+        self.task_runtime.spawn(async move {
+            let mut remaining = handles.len();
+            // Keep all upstream handles alive until the dependent transport has closed.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                for handle in handles {
+                    handle.clear_physical().await;
+                    remaining -= 1;
+                }
+            })
+            .await;
+            remaining
+        })
+    }
+
+    fn shutdown_workspace_runtime(&mut self) {
+        if self.lifecycle != WorkspaceRuntimeLifecycle::Stopped {
+            drop(self.retire_transports());
+        }
     }
 
     fn push_runtime_effect(&mut self, effect: WorkspaceRuntimeEffect, cx: &mut Context<Self>) {
@@ -857,7 +955,7 @@ fn runtime_effect_is_reconnect_schedule_for_nodes(
         | WorkspaceRuntimeEffect::ContinueConnectionChain { node_id }
         | WorkspaceRuntimeEffect::StartReconnectPipeline { node_id }
         | WorkspaceRuntimeEffect::RetryNodeConnect { node_id, .. }
-        | WorkspaceRuntimeEffect::ReconnectRecoveredBeforeRetry { node_id } => {
+        | WorkspaceRuntimeEffect::ReconnectRecoveredBeforeRetry { node_id, .. } => {
             node_ids.contains(node_id)
         }
         _ => false,
@@ -898,6 +996,7 @@ fn node_event_generation(event: &NodeStateEvent) -> Option<(NodeId, u64)> {
             ..
         }
         | NodeStateEvent::RemoteEnvironmentReady { .. }
+        | NodeStateEvent::CommandChannelChanged { .. }
         | NodeStateEvent::ConnectionStatusChanged { .. } => None,
         NodeStateEvent::ConnectionStateChanged {
             node_id,
@@ -930,7 +1029,6 @@ pub enum GraceClaim {
         connection_id: String,
         affected_nodes: Vec<NodeId>,
     },
-    Exhausted,
 }
 pub enum ChainStart {
     Unavailable,

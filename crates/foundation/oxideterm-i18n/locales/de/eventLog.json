@@ -18,7 +18,8 @@
     "severity": {
       "info": "Info",
       "warn": "Warnung",
-      "error": "Fehler"
+      "error": "Fehler",
+      "critical": "Kritisch"
     },
     "category": {
       "connection": "Verbindung",
@@ -56,8 +57,8 @@
       "authorization": "Autorisierung",
       "progress": "Fortschritt"
     },
-    "timeline": "Event timeline",
-    "timeline_hint": "Click to locate event",
+    "timeline": "Ereignis-Zeitleiste",
+    "timeline_hint": "Klicken, um das Ereignis zu finden",
     "audit": {
       "days_unit": "Tage",
       "save_limits": "Speichern",
@@ -80,6 +81,7 @@
       "identity_note": "Das lokale Konto bezeichnet die Betriebssystemsitzung, nicht die Person, die dieses Ereignis ausgelöst hat.",
       "category": "Kategorie",
       "severity": "Schweregrad",
+      "page_summary_one": "Seite {{page}} · {{count}} Eintrag",
       "page_summary": "Seite {{page}} · {{count}} Einträge",
       "outcome": "Ergebnis",
       "evidence": "Nachweis",
@@ -416,6 +418,21 @@
       "done": "Abgeschlossen",
       "failed": "Fehlgeschlagen",
       "cancelled": "Abgebrochen"
+    },
+    "filter_status": "Nach Status filtern",
+    "mark_all_read": "Alle als gelesen markieren",
+    "notification_status": {
+      "unread": "Ungelesen",
+      "read": "Gelesen"
+    },
+    "notification_scope": {
+      "global": "Global"
+    },
+    "notification_kind": {
+      "update": "Aktualisierung",
+      "health": "Zustand",
+      "plugin": "Plugin",
+      "agent": "Agent"
     }
   }
 }

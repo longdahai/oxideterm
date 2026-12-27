@@ -334,6 +334,45 @@ fn closed_shell_reconnect_preserves_output_and_shared_transport_after_failure() 
 }
 
 #[test]
+fn ssh_worker_keeps_trigger_before_prompt_and_log_after_unlocking() {
+    let mut fixture = Fixture::new();
+    fixture
+        .terminal
+        .set_trigger_rules(crate::session::tests::ready_trigger_rules());
+    fixture.terminal.set_output_capture(crate::OutputCapture {
+        raw: false,
+        printable: true,
+        magic: false,
+    });
+    fixture.barrier();
+    fixture.terminal.take_events();
+    fixture.send(b"READY\r\nPassword:");
+    let mut order = Vec::new();
+    let mut visible = Vec::new();
+    wait_until(|| {
+        for event in fixture.terminal.take_events() {
+            match event {
+                TerminalEvent::TriggerMatched(m) => {
+                    assert_eq!(m.trigger_id(), "ready");
+                    order.push("trigger");
+                }
+                TerminalEvent::PrivilegePrompt(_) => order.push("prompt"),
+                TerminalEvent::PrintableOutput(bytes) => {
+                    visible.extend(bytes);
+                    if visible.ends_with(b"Password:") {
+                        order.push("log");
+                    }
+                }
+                _ => {}
+            }
+        }
+        visible.ends_with(b"Password:")
+    });
+    assert_eq!(visible, b"READY\r\nPassword:");
+    assert_eq!(order, ["trigger", "prompt", "log"]);
+}
+
+#[test]
 fn ssh_parses_and_sends_replies_without_ui_drains() {
     let mut fixture = Fixture::new();
     fixture.send(b"abc\x1b[6n");
@@ -451,6 +490,59 @@ fn ssh_palette_changes_rebuild_rows_and_answer_color_and_size_queries() {
             .0,
         b"\x1b[4;960;1600t"
     );
+    fixture.send(b"\x1b[16t\x1b[?2048h\x1b[?2048h");
+    for reply in [
+        b"\x1b[6;40;20t".as_slice(),
+        b"\x1b[48;24;80;960;1600t",
+        b"\x1b[48;24;80;960;1600t",
+    ] {
+        assert_eq!(
+            fixture
+                .input
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .0,
+            reply
+        );
+    }
+    fixture
+        .terminal
+        .resize_with_cell_size(TerminalResize::new(80, 24, 10, 20))
+        .unwrap();
+    assert_eq!(
+        fixture
+            .input
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .0,
+        b"\x1b[48;24;80;480;800t"
+    );
+    for (pitch, expected) in [
+        (8.25, b"\x1b[48;24;80;480;660t"),
+        (8.5, b"\x1b[48;24;80;480;680t"),
+    ] {
+        fixture
+            .terminal
+            .resize_with_cell_size(TerminalResize::measured(80, 24, pitch, 20.))
+            .unwrap();
+        assert_eq!(
+            fixture
+                .input
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .0,
+            expected
+        );
+    }
+    fixture.send(b"\x1b[?2048l\x1b[?2048$p");
+    assert_eq!(
+        fixture
+            .input
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .0,
+        b"\x1b[?2048;2$y"
+    );
 }
 
 #[test]
@@ -495,6 +587,21 @@ fn ssh_control_boundary_preserves_recording_encoding_resize_and_clear_order() {
     fixture.terminal.set_output_events_enabled(true);
     fixture.barrier();
     fixture.terminal.take_events();
+    let manual = oxideterm_terminal_recording::TerminalRecorder::try_live(
+        80,
+        24,
+        oxideterm_terminal_recording::TerminalRecordingOptions {
+            capture_input: false,
+            title: None,
+            theme: None,
+        },
+    )
+    .unwrap();
+    fixture
+        .terminal
+        .set_manual_recording(Some(manual.feed()))
+        .unwrap();
+    fixture.barrier();
     let before = "before 中文\r\n".repeat(200);
     {
         let shared = fixture.terminal.shared.clone();
@@ -502,6 +609,7 @@ fn ssh_control_boundary_preserves_recording_encoding_resize_and_clear_order() {
         let start = core.handle.as_ref().unwrap().output_rx.published_sequence();
         fixture.send(before.as_bytes());
         wait_until(|| core.handle.as_ref().unwrap().output_rx.published_sequence() > start);
+        fixture.terminal.set_manual_recording(None).unwrap();
         fixture.terminal.set_output_events_enabled(false);
         fixture.terminal.set_encoding(TerminalEncoding::Gbk);
         fixture
@@ -525,6 +633,16 @@ fn ssh_control_boundary_preserves_recording_encoding_resize_and_clear_order() {
         .flatten()
         .collect();
     assert_eq!(recorded, before.as_bytes());
+    let saved =
+        oxideterm_terminal_recording::AsciicastRecording::parse("manual", &manual.stop()).unwrap();
+    assert_eq!(
+        saved
+            .events
+            .iter()
+            .map(|e| e.data.as_str())
+            .collect::<String>(),
+        before
+    );
     fixture.send(b"\xc4\xe3\xba\xc3 after\r\n");
     wait_until(|| fixture.terminal.buffer_text().contains("你好 after"));
     let snapshot = fixture.terminal.snapshot();
@@ -538,6 +656,31 @@ fn ssh_control_boundary_preserves_recording_encoding_resize_and_clear_order() {
             .iter()
             .any(|event| matches!(event, TerminalEvent::Output(_)))
     );
+}
+
+#[test]
+fn ssh_idle_releases_conversion_scratch_without_losing_a_split_gbk_character() {
+    let mut fixture = Fixture::new();
+    fixture.terminal.set_encoding(TerminalEncoding::Gbk);
+    fixture.barrier();
+    let mut burst = vec![b'x'; 16 * 1024];
+    burst.push(0xd6);
+    fixture.send(&burst);
+    let scratch = || {
+        fixture
+            .terminal
+            .shared
+            .core
+            .lock()
+            .parser_state
+            .scratch_capacity()
+    };
+    wait_until(|| scratch() >= 16 * 1024);
+    fixture.barrier();
+    wait_until(|| scratch() == 0);
+    fixture.send(&[0xd0, b'!']);
+    wait_until(|| fixture.terminal.buffer_text().contains('!'));
+    assert!(fixture.terminal.buffer_text().trim_end().ends_with("中!"));
 }
 
 #[test]
@@ -584,8 +727,23 @@ fn ssh_stalled_ui_bounds_events_and_close_unblocks_the_producer() {
             .0,
         b"\x03"
     );
+    let (first, more) = fixture
+        .terminal
+        .take_frame_events(TerminalDrainBudget::new(4096, 1));
+    assert!(more);
+    assert_eq!(first.len(), 1);
+    let mut batch = first;
+    batch.extend(fixture.terminal.take_events());
+    let captured: Vec<_> = batch
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalEvent::Output(bytes) => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(captured.len() >= 4096 && captured.iter().all(|&byte| byte == b'x'));
     // Draining a full queue must restart the producer without a new input edge.
-    drop(fixture.terminal.take_events());
     wait_until(|| fixture.terminal.shared.event_bytes.load(Ordering::Acquire) >= EVENT_BYTES);
     assert!(fixture.terminal.shared.core.lock().consumed_sequence > sequence);
     let started = Instant::now();
@@ -803,13 +961,39 @@ fn ssh_busy_snapshot_retries_after_the_final_output_without_another_packet() {
     fixture
         .terminal
         .set_output_processor(Some(Arc::new(move |bytes| {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            if bytes == b"frame\r\n" {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             bytes.to_vec()
         })));
     fixture.barrier();
-    fixture.send(b"last frame\r\n");
+    let activity = fixture.terminal.activity_receiver();
+    let notified = |limit| {
+        fixture.runtime.block_on(async {
+            tokio::time::timeout(limit, activity.notified())
+                .await
+                .unwrap_or(false)
+        })
+    };
+    {
+        // Publish two distinct SSH chunks before the parser can consume either.
+        // Blocking the second exposes a premature wake even on a busy CI host.
+        let core = fixture.terminal.shared.core.lock();
+        while notified(Duration::from_millis(2)) {}
+        let output = &core.handle.as_ref().unwrap().output_rx;
+        for chunk in [b"last ".as_slice(), b"frame\r\n"] {
+            let before = output.published_sequence();
+            fixture.send(chunk);
+            wait_until(|| output.published_sequence() > before);
+        }
+    }
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let partial_wake = notified(Duration::from_millis(2));
+    assert!(
+        fixture.terminal.try_initial_snapshot().is_none(),
+        "a remount must not wait for the blocked parser"
+    );
     assert!(
         fixture
             .terminal
@@ -817,6 +1001,11 @@ fn ssh_busy_snapshot_retries_after_the_final_output_without_another_packet() {
             .is_none()
     );
     release_tx.send(()).unwrap();
+    assert!(!partial_wake, "the first queued fragment woke the UI alone");
+    assert!(
+        notified(Duration::from_secs(5)),
+        "the final fragment did not wake the UI"
+    );
     wait_until(|| fixture.terminal.buffer_text().contains("last frame"));
     let (snapshot, _, _) = fixture
         .terminal
@@ -1285,8 +1474,30 @@ fn ssh_login_actions_require_fresh_prompts_and_separate_credential_approvals() {
         });
         prompt.unwrap()
     };
-    f.send(b"\x1b[33mSel");
-    f.barrier();
+    // A local control barrier only covers output already published by the
+    // transport. Wait for the parser to consume each fragment before testing
+    // a device reply or sending the remainder of a masked echo.
+    let send_fragment = |f: &Fixture, bytes: &[u8]| {
+        let before = f.terminal.shared.core.lock().consumed_sequence;
+        f.send(bytes);
+        wait_until(|| f.terminal.shared.core.lock().consumed_sequence > before);
+    };
+    send_fragment(&f, b"\x1b[33mSel");
+    assert!(f.terminal.buffer_text().contains("Sel"));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let reply = b"\x1b]5522;type=read:status=EPERM\x1b\\";
+    let ack = f
+        .terminal
+        .queue_device_reply(reply, cancel.clone())
+        .unwrap();
+    assert_eq!(
+        f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        reply
+    );
+    assert!(ack.blocking_recv().unwrap());
+    cancel.cancel();
+    let rejected = f.terminal.queue_device_reply(b"cancelled", cancel).unwrap();
+    assert!(!rejected.blocking_recv().unwrap());
     f.send(b"ect >\x1b[0m Password:");
     assert_eq!(
         f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
@@ -1308,8 +1519,8 @@ fn ssh_login_actions_require_fresh_prompts_and_separate_credential_approvals() {
         f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
         b"fixture-one\r"
     );
-    f.send(b"fixt");
-    f.barrier();
+    send_fragment(&f, b"fixt");
+    assert!(!f.terminal.buffer_text().contains("fixt"));
     f.send(b"ure-one\r\nPassword:");
     let second = next_prompt(&mut f);
     assert_eq!(second.credential.as_ref().unwrap().id, "target");
@@ -1527,6 +1738,29 @@ fn ssh_single_large_input_is_delivered_without_truncation() {
     }
     assert_eq!(received, input.as_bytes());
     assert!(fixture.terminal.is_interactive());
+    fixture.terminal.set_encoding(TerminalEncoding::Gbk);
+    fixture.barrier();
+    fixture.terminal.write_text("中").unwrap();
+    assert_eq!(
+        fixture
+            .input
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .0,
+        [0xd6, 0xd0]
+    );
+    fixture
+        .terminal
+        .write_protocol_bytes("中".as_bytes())
+        .unwrap();
+    assert_eq!(
+        fixture
+            .input
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .0,
+        [0xe4, 0xb8, 0xad]
+    );
 }
 
 #[test]

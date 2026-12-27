@@ -3,10 +3,27 @@ use oxideterm_theme::ThemeTokens;
 
 pub const SIDEBAR_RESIZE_DIVIDER_WIDTH: f32 = 1.0;
 pub const SIDEBAR_RESIZE_HOTZONE_WIDTH: f32 = 9.0;
+pub const MODERN_SIDEBAR_RESIZE_HOTZONE_INSET: f32 = SIDEBAR_RESIZE_HOTZONE_WIDTH * 0.5;
+pub const MODERN_SIDEBAR_RESIZE_PILL_WIDTH: f32 = 3.0;
+pub const MODERN_SIDEBAR_RESIZE_PILL_HEIGHT: f32 = 36.0;
 
 pub fn sidebar_resize_hotzone_chrome(
     element_id: &'static str,
     line_color: gpui::Rgba,
+    divider_at_right: bool,
+) -> gpui::Stateful<Div> {
+    sidebar_resize_hotzone_chrome_with_idle(
+        element_id,
+        line_color,
+        line_color.alpha(1.0),
+        divider_at_right,
+    )
+}
+
+pub fn sidebar_resize_hotzone_chrome_with_idle(
+    element_id: &'static str,
+    idle_color: gpui::Rgba,
+    hover_color: gpui::Rgba,
     divider_at_right: bool,
 ) -> gpui::Stateful<Div> {
     div()
@@ -29,8 +46,77 @@ pub fn sidebar_resize_hotzone_chrome(
                 .w(px(SIDEBAR_RESIZE_DIVIDER_WIDTH))
                 // Keep the resize cursor when the pointer lands on the painted line itself.
                 .cursor_col_resize()
-                .bg(line_color)
-                .group_hover(element_id, move |style| style.bg(line_color.alpha(1.0))),
+                .bg(idle_color)
+                .group_hover(element_id, move |style| style.bg(hover_color)),
+        )
+}
+
+/// Resize hotzone for docked Modern sidebars: centers a 9px hit strip directly
+/// over the 1px seam between the outer navigation chrome and the flush workbench
+/// sheet, revealing a centered 3x36px grab pill on hover or while dragging.
+pub fn modern_sidebar_resize_pill_hotzone(
+    element_id: &'static str,
+    hover_color: gpui::Rgba,
+    active_color: gpui::Rgba,
+    active: bool,
+    _sidebar_on_left: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(element_id)
+        .group(element_id)
+        .absolute()
+        .w(px(SIDEBAR_RESIZE_HOTZONE_WIDTH))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_col_resize()
+        .occlude()
+        .bg(rgba(0x00000000))
+        .child(
+            div()
+                .flex_none()
+                .w(px(MODERN_SIDEBAR_RESIZE_PILL_WIDTH))
+                .h(px(MODERN_SIDEBAR_RESIZE_PILL_HEIGHT))
+                .rounded_full()
+                .cursor_col_resize()
+                .when(active, |pill| pill.bg(active_color))
+                .when(!active, |pill| {
+                    pill.bg(rgba(0x00000000))
+                        .group_hover(element_id, move |style| style.bg(hover_color))
+                }),
+        )
+}
+
+/// Internal split-seam resize hotzone for a docked context panel living inside
+/// the Modern rounded workbench sheet. Invisible at rest so the sheet's own
+/// 1px hairline stays crisp; reveals a centered 2px split guide on hover or
+/// active drag.
+pub fn modern_workbench_split_hotzone(
+    element_id: &'static str,
+    hover_color: gpui::Rgba,
+    active_color: gpui::Rgba,
+    active: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(element_id)
+        .group(element_id)
+        .absolute()
+        .w(px(SIDEBAR_RESIZE_HOTZONE_WIDTH))
+        .flex()
+        .justify_center()
+        .cursor_col_resize()
+        .occlude()
+        .bg(rgba(0x00000000))
+        .child(
+            div()
+                .w(px(2.0))
+                .h_full()
+                .cursor_col_resize()
+                .when(active, |line| line.bg(active_color))
+                .when(!active, |line| {
+                    line.bg(rgba(0x00000000))
+                        .group_hover(element_id, move |style| style.bg(hover_color))
+                }),
         )
 }
 

@@ -4,11 +4,14 @@ use oxideterm_i18n::I18n;
 use oxideterm_theme::ThemeTokens;
 
 pub enum ShellRequest {
+    CustomizeToolbar(crate::toolbar_menu::Area, Point<Pixels>),
+    ToolbarChoice(crate::toolbar_menu::Choice),
     ExitZen,
     HoverZenStrip(bool),
     HoverZenPill(bool),
     Toggle(RailSide),
     TogglePanel(RailSide),
+    ToggleFloating,
     Pin(RailSide),
     DismissOverlay,
     Select(SidebarSection),
@@ -30,6 +33,7 @@ pub struct ShellEnvironment {
     pub tokens: ThemeTokens,
     pub i18n: I18n,
     pub zen_mode: bool,
+    pub titlebar_visible: bool,
     pub tabbar_visible: bool,
     pub chrome_locked: bool,
     pub chrome_background: Rgba,
@@ -47,6 +51,7 @@ pub struct ShellFrameSlots {
     pub left_rail: Option<AnyElement>,
     pub left_panel: RailElements,
     pub tab_bar: Option<AnyElement>,
+    pub tabs_in_titlebar: bool,
     pub center: AnyElement,
     pub right_panel: RailElements,
     pub right_rail: Option<AnyElement>,

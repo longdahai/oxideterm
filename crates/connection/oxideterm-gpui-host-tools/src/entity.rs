@@ -26,6 +26,32 @@ pub(crate) mod docker_monitor;
 #[cfg(not(target_family = "wasm"))]
 use desktop::DesktopHost;
 
+use crate::health::snapshot::SnapshotDetails;
+
+async fn capture_host_input(
+    target: HostCaptureTarget,
+    command: &str,
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+) -> (
+    Result<HostSecretCommandOutput, HostCaptureFailure>,
+    SnapshotDetails,
+) {
+    let mut details = SnapshotDetails::default();
+    #[cfg(not(target_family = "wasm"))]
+    let result = target
+        .capture_input_observed(command, payload, timeout, limit, &mut details.ssh)
+        .await;
+    #[cfg(target_family = "wasm")]
+    let result = target
+        .run_secret_command_capture_with_stdin(command, payload, timeout, limit)
+        .await
+        .map_err(|_| HostCaptureFailure::OutcomeUnknown);
+    details.record_status(result.as_ref().map(|out| out.exit_code).ok());
+    (result, details)
+}
+
 struct PendingHostCapture {
     target: HostCaptureTarget,
     #[cfg(not(target_family = "wasm"))]
@@ -33,21 +59,66 @@ struct PendingHostCapture {
 }
 
 impl PendingHostCapture {
-    async fn run_command_capture(
+    async fn capture_observed(
         self,
         command: &str,
         timeout: Duration,
         max_output_size: usize,
-    ) -> Result<HostCommandOutput, ()> {
+    ) -> (Result<HostCommandOutput, ()>, SnapshotDetails) {
+        let (result, details) = self.capture(command, timeout, max_output_size).await;
+        (result.map_err(|_| ()), details)
+    }
+
+    async fn capture(
+        self,
+        command: &str,
+        timeout: Duration,
+        max_output_size: usize,
+    ) -> (
+        Result<HostCommandOutput, HostCaptureFailure>,
+        SnapshotDetails,
+    ) {
+        let mut details = SnapshotDetails::default();
+        #[cfg(not(target_family = "wasm"))]
+        let result = self
+            .target
+            .capture_observed(command, timeout, max_output_size, &mut details.ssh)
+            .await;
+        #[cfg(target_family = "wasm")]
         let result = self
             .target
             .run_command_capture(command, timeout, max_output_size)
-            .await;
+            .await
+            .map_err(|_| HostCaptureFailure::OutcomeUnknown);
         #[cfg(not(target_family = "wasm"))]
         if let Some(audit) = self.audit {
-            audit.finish_capture(&result);
+            match result {
+                Ok(_) => audit.finish_capture(&result),
+                Err(HostCaptureFailure::NotSubmitted) => audit.unavailable(),
+                Err(HostCaptureFailure::OutcomeUnknown) => audit.finish(None, None, None),
+            }
         }
-        result
+        details.record_status(result.as_ref().map(|out| out.exit_code).ok());
+        (result, details)
+    }
+
+    async fn capture_action(
+        self,
+        command: &str,
+        timeout: Duration,
+        max_output_size: usize,
+    ) -> (Result<bool, HostCaptureFailure>, SnapshotDetails) {
+        let (result, details) = self.capture(command, timeout, max_output_size).await;
+        // These actions have no output consumer. Only a confirmed exit status
+        // can decide success, and neither captured stream belongs in delivery.
+        let result = result.and_then(|mut output| {
+            zeroize_host_snapshot_output(&mut output);
+            output
+                .exit_code
+                .map(|code| code == 0)
+                .ok_or(HostCaptureFailure::OutcomeUnknown)
+        });
+        (result, details)
     }
 }
 
@@ -60,7 +131,7 @@ enum HostBackend {
 // Presentation only: the live profiler is also read by actions, AI and plugins.
 struct PausedMonitor {
     connection_id: String,
-    metrics: ResourceMetrics,
+    metrics: Arc<ResourceMetrics>,
     history: Vec<ResourceTrendSample>,
 }
 
@@ -82,8 +153,12 @@ pub struct HostToolsEntity {
     // traffic cannot delay a completed Host Tools operation.
     pub(crate) reliable_delivery_wake: oxideterm_workspace::delivery::ActiveDeliveryWake,
     pub(crate) reliable_delivery_tx: super::delivery::HostDeliverySender,
-    pub(crate) reliable_delivery_rx:
-        std::sync::mpsc::Receiver<(u64, super::delivery::HostToolsReliableDelivery)>,
+    pub(crate) reliable_delivery_rx: std::sync::mpsc::Receiver<super::delivery::HostReply>,
+    pub(crate) page_failure: Option<(super::delivery::FailureSource, SnapshotDetails)>,
+    pub(crate) failure_expanded: bool,
+    pub(crate) dialog_failure: Option<SnapshotDetails>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) sampler_report: oxideterm_ssh::SshSamplerDiagnostics,
     // Search, list, expansion, and dialog state belongs to the shared Host
     // Tools surface rather than whichever workspace mount renders it.
     pub ui: HostToolsUiState,
@@ -140,8 +215,8 @@ pub struct HostToolsEntity {
     test_snapshot_dispatches: Option<Vec<ContextSidebarTool>>,
     pool_stats: Option<ConnectionPoolMonitorStats>,
     pool_summaries: Vec<ConnectionPoolEntrySummary>,
-    topology_snapshot: Option<ConnectionTopologySnapshot>,
-    last_pool_refresh: Option<Instant>,
+    topology_snapshot: Option<Arc<ConnectionTopologySnapshot>>,
+    pub(crate) last_pool_refresh: Option<Instant>,
     // Topology interactions belong to the shared Host Tools surface, not to
     // the workspace window that happens to render the graph.
     pub topology_transform: TopologyTransform,
@@ -150,13 +225,16 @@ pub struct HostToolsEntity {
     pub(crate) runtime_canvas: crate::topology::RuntimeCanvasState,
     compact_monitor_list_state: ListState,
     compact_monitor_list_cache: RefCell<VirtualListSignatureCache>,
+    pub(crate) process_view: RefCell<Option<crate::health::process::ProcessView>>,
     paused_monitor: Option<Box<PausedMonitor>>,
     monitor_expanded_cpu_connections: RefCell<HashSet<String>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) expanded_probe_connection: Option<String>,
 }
 
 impl HostToolsEntity {
     #[cfg(not(target_family = "wasm"))]
-    fn desktop_registry(&self) -> Option<&SshConnectionRegistry> {
+    pub(crate) fn desktop_registry(&self) -> Option<&SshConnectionRegistry> {
         match &self.backend {
             HostBackend::Desktop(host) => Some(&host.registry),
             HostBackend::Bridge(_) => None,
@@ -168,9 +246,28 @@ impl HostToolsEntity {
         id: &str,
     ) -> Option<(Option<ResourceMetrics>, ProfilerState)> {
         match &self.backend {
-            HostBackend::Bridge(b) => b.profiler_snapshot(id).map(|s| (s.metrics, s.state)),
+            HostBackend::Bridge(b) => b.profiler_current(id),
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(_) => self.profiler_registry.current(id),
+        }
+    }
+    pub(crate) fn sampled_services(
+        &self,
+        id: &str,
+    ) -> Option<Arc<oxideterm_connection_monitor::ResourceServiceSnapshot>> {
+        match &self.backend {
+            HostBackend::Bridge(bridge) => bridge.profiler_services(id),
+            #[cfg(not(target_family = "wasm"))]
+            HostBackend::Desktop(_) => self
+                .profiler_current(id)
+                .and_then(|(m, _)| m.map(|m| Arc::new(m.services))),
+        }
+    }
+    pub(crate) fn process_snapshot(&self, id: &str) -> Option<Arc<Vec<ResourceTopProcess>>> {
+        match &self.backend {
+            HostBackend::Bridge(b) => b.profiler_processes(id),
+            #[cfg(not(target_family = "wasm"))]
+            HostBackend::Desktop(_) => self.profiler_registry.process_snapshot(id),
         }
     }
     pub(crate) fn profiler_failure(
@@ -178,7 +275,7 @@ impl HostToolsEntity {
         id: &str,
     ) -> Option<oxideterm_connection_monitor::ProfilerFailure> {
         match &self.backend {
-            HostBackend::Bridge(b) => b.profiler_snapshot(id).and_then(|s| s.failure),
+            HostBackend::Bridge(b) => b.profiler_failure(id),
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(_) => self.profiler_registry.failure(id),
         }
@@ -196,7 +293,7 @@ impl HostToolsEntity {
                 metrics.services = Default::default();
                 self.paused_monitor = Some(Box::new(PausedMonitor {
                     connection_id: id.to_owned(),
-                    metrics,
+                    metrics: Arc::new(metrics),
                     history: self.monitor_trend_history(id),
                 }));
             }
@@ -212,8 +309,18 @@ impl HostToolsEntity {
             .filter(|s| s.connection_id == id)
     }
 
-    pub(crate) fn monitor_current(&self, id: &str) -> (Option<ResourceMetrics>, ProfilerState) {
-        let (mut metrics, state) = self.profiler_current(id).unwrap_or_default();
+    pub(crate) fn monitor_current(
+        &self,
+        id: &str,
+    ) -> (Option<Arc<ResourceMetrics>>, ProfilerState) {
+        let (mut metrics, state) = match &self.backend {
+            HostBackend::Bridge(bridge) => bridge
+                .profiler_current(id)
+                .map(|(sample, state)| (sample.map(Arc::new), state)),
+            #[cfg(not(target_family = "wasm"))]
+            HostBackend::Desktop(_) => self.profiler_registry.system_sample(id),
+        }
+        .unwrap_or_default();
         if metrics.is_none()
             && (state == ProfilerState::Running
                 || matches!(self.visibility, HostToolsVisibility::OccludedSidebar { .. }))
@@ -225,17 +332,7 @@ impl HostToolsEntity {
 
     pub(crate) fn monitor_trend_history(&self, id: &str) -> Vec<ResourceTrendSample> {
         let live: Vec<_> = match &self.backend {
-            HostBackend::Bridge(b) => b
-                .profiler_snapshot(id)
-                .into_iter()
-                .flat_map(|s| s.history)
-                .map(|m| ResourceTrendSample {
-                    timestamp_ms: m.timestamp_ms,
-                    cpu_percent: m.cpu_percent,
-                    rx_bytes_per_sec: m.net_rx_bytes_per_sec,
-                    tx_bytes_per_sec: m.net_tx_bytes_per_sec,
-                })
-                .collect(),
+            HostBackend::Bridge(b) => b.profiler_trends(id),
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(_) => self.profiler_registry.trend_history(id),
         };
@@ -413,6 +510,11 @@ impl HostToolsEntity {
             reliable_delivery_wake,
             reliable_delivery_tx: super::delivery::HostDeliverySender::new(reliable_delivery_tx),
             reliable_delivery_rx,
+            page_failure: None,
+            failure_expanded: false,
+            dialog_failure: None,
+            #[cfg(not(target_family = "wasm"))]
+            sampler_report: Default::default(),
             ui: HostToolsUiState::new(),
             host_process_actions: HostProcessActionsState::new(),
             host_docker_operations: HostDockerOperationsState::new(),
@@ -479,8 +581,11 @@ impl HostToolsEntity {
                 ),
             ),
             compact_monitor_list_cache: RefCell::new(VirtualListSignatureCache::default()),
+            process_view: RefCell::new(None),
             paused_monitor: None,
             monitor_expanded_cpu_connections: RefCell::new(HashSet::new()),
+            #[cfg(not(target_family = "wasm"))]
+            expanded_probe_connection: None,
         };
         #[cfg(not(target_family = "wasm"))]
         if let Some(rx) = profiler_update_rx {
@@ -496,10 +601,9 @@ impl HostToolsEntity {
         &mut self,
         node_router: NodeRouter,
         prompt_handler: Arc<dyn SshPromptHandler>,
-        managed_key_resolver: ManagedKeyResolver,
     ) {
         if let HostBackend::Desktop(host) = &mut self.backend {
-            host.set_consumer_context(node_router, prompt_handler, managed_key_resolver);
+            host.set_consumer_context(node_router, prompt_handler);
         }
     }
 
@@ -592,6 +696,7 @@ impl HostToolsEntity {
         self.sync_snapshot_polling(cx);
         #[cfg(not(target_family = "wasm"))]
         {
+            self.update_snapshot_timeouts();
             let throttled = !active;
             self.profiler_registry.set_background_throttled(throttled);
             self.sync_docker_monitor();
@@ -611,22 +716,23 @@ impl HostToolsEntity {
         self.retire_ai_reads();
         #[cfg(not(target_family = "wasm"))]
         let mut reset_container = false;
-        match &mut self.backend {
+        let mut changed = self.last_pool_refresh.is_none();
+        let (stats, summaries, topology) = match &mut self.backend {
             HostBackend::Bridge(bridge) => {
                 let pool = bridge.pool_snapshot();
-                self.pool_stats = pool.stats;
-                self.pool_summaries = pool.summaries;
-                self.topology_snapshot = pool.topology;
+                (pool.stats, pool.summaries, pool.topology)
             }
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(host) => {
-                self.pool_stats = Some(host.registry.monitor_stats());
-                let summaries = host.registry.list_connection_summaries();
+                let (stats, summaries, topology) = host
+                    .registry
+                    .monitor_pool_snapshot(self.visibility.canvas_is_visible());
                 let live = summaries
                     .iter()
                     .filter(|row| row.is_displayed_in_pool())
                     .map(|row| row.id.as_str())
                     .collect::<HashSet<_>>();
+                let mut retired = HashSet::new();
                 for old in self
                     .pool_summaries
                     .iter()
@@ -634,10 +740,13 @@ impl HostToolsEntity {
                 {
                     if !live.contains(old.id.as_str()) {
                         self.profiler_registry.forget_sampling_session(&old.id);
-                        self.poll_failures.retain(|(id, ..), _| *id != old.id);
+                        retired.insert(old.id.as_str());
                     }
                 }
-                self.pool_summaries = summaries;
+                if !retired.is_empty() {
+                    self.poll_failures
+                        .retain(|(id, ..), _| !retired.contains(id.as_str()));
+                }
                 // A reconnect can complete between pool ticks without changing the logical ID.
                 host.profiler_transports.retain(|id, expected| {
                     use oxideterm_ssh::ConnectionState;
@@ -651,6 +760,7 @@ impl HostToolsEntity {
                             && handle.transport_identity().as_ref() == Some(&*expected)
                     });
                     if !live {
+                        changed = true;
                         self.profiler_registry.interrupt_sampling(id);
                         self.profiler_registry.remove(id);
                     }
@@ -672,16 +782,28 @@ impl HostToolsEntity {
                         reset_container = true;
                     }
                 }
-                self.topology_snapshot = Some(host.registry.connection_topology_snapshot());
+                (Some(stats), summaries, topology)
             }
+        };
+        if self.pool_stats != stats || self.pool_summaries != summaries {
+            self.pool_stats = stats;
+            self.pool_summaries = summaries;
+            changed = true;
+        }
+        if self.topology_snapshot.as_deref() != topology.as_ref() {
+            self.topology_snapshot = topology.map(Arc::new);
+            changed = true;
         }
         #[cfg(not(target_family = "wasm"))]
         if reset_container {
+            changed = true;
             self.reset_container_connection_state(cx);
         }
         self.retire_stale_docker_action(cx);
         self.last_pool_refresh = Some(Instant::now());
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(crate) fn pool_refresh_is_stale(&self, interval: Duration) -> bool {
@@ -693,13 +815,11 @@ impl HostToolsEntity {
         self.pool_stats.clone()
     }
 
-    pub fn pool_summaries_snapshot(&self) -> Vec<ConnectionPoolEntrySummary> {
-        // Runtime views receive an immutable projection instead of borrowing
-        // the registry-owned cache across GPUI rendering callbacks.
-        self.pool_summaries.clone()
+    pub fn pool_summaries_snapshot(&self) -> &[ConnectionPoolEntrySummary] {
+        &self.pool_summaries
     }
 
-    pub fn topology_snapshot(&self) -> Option<ConnectionTopologySnapshot> {
+    pub fn topology_snapshot(&self) -> Option<Arc<ConnectionTopologySnapshot>> {
         self.topology_snapshot.clone()
     }
 
@@ -714,6 +834,52 @@ impl HostToolsEntity {
         }
     }
 
+    pub(crate) fn has_monitor_connections(&self) -> bool {
+        match &self.backend {
+            HostBackend::Bridge(bridge) => bridge.has_connections(),
+            #[cfg(not(target_family = "wasm"))]
+            HostBackend::Desktop(host) => {
+                // A localized local target is always appended by monitor_connections.
+                self.messages.is_some()
+                    || if self.last_pool_refresh.is_none() {
+                        host.registry
+                            .list_connection_summaries()
+                            .iter()
+                            .any(|info| host.connection_allows_host_tools(&info.id))
+                    } else {
+                        self.pool_summaries.iter().any(|s| {
+                            s.is_displayed_in_pool() && host.connection_allows_host_tools(&s.id)
+                        })
+                    }
+            }
+        }
+    }
+
+    pub(crate) fn monitor_connection_ids(&self) -> Vec<String> {
+        #[cfg(not(target_family = "wasm"))]
+        if let HostBackend::Desktop(host) = &self.backend
+            && self.last_pool_refresh.is_some()
+        {
+            return self
+                .pool_summaries
+                .iter()
+                .filter(|row| {
+                    row.is_displayed_in_pool() && host.connection_allows_host_tools(&row.id)
+                })
+                .map(|row| row.id.clone())
+                .chain(
+                    self.messages
+                        .as_ref()
+                        .map(|_| LOCAL_HOST_CONNECTION_ID.to_owned()),
+                )
+                .collect();
+        }
+        self.monitor_connections()
+            .into_iter()
+            .map(|row| row.connection_id)
+            .collect()
+    }
+
     pub fn monitor_connections(&self) -> Vec<MonitorConnectionOption> {
         match &self.backend {
             HostBackend::Bridge(bridge) => {
@@ -723,7 +889,8 @@ impl HostToolsEntity {
             }
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(host) => host.monitor_connections(
-                &self.pool_summaries,
+                self.last_pool_refresh
+                    .map(|_| self.pool_summaries.as_slice()),
                 self.messages.as_ref(),
                 &self.connection_labels,
             ),
@@ -744,7 +911,7 @@ impl HostToolsEntity {
         match &self.backend {
             HostBackend::Bridge(bridge) => bridge.target(connection_id),
             #[cfg(not(target_family = "wasm"))]
-            HostBackend::Desktop(host) => host.host_command_target(connection_id),
+            HostBackend::Desktop(host) => host.host_command_target(connection_id, None),
         }
     }
 
@@ -753,7 +920,32 @@ impl HostToolsEntity {
         id: &str,
         #[cfg(not(target_family = "wasm"))] audit: Option<HostAudit>,
     ) -> Option<PendingHostCapture> {
-        let Some(target) = self.host_command_target(id).filter(|_| {
+        self.capture_target_for(
+            id,
+            None,
+            #[cfg(not(target_family = "wasm"))]
+            audit,
+        )
+    }
+
+    fn capture_target_for(
+        &self,
+        id: &str,
+        tool: Option<ContextSidebarTool>,
+        #[cfg(not(target_family = "wasm"))] audit: Option<HostAudit>,
+    ) -> Option<PendingHostCapture> {
+        let target = match &self.backend {
+            HostBackend::Bridge(bridge) => bridge.target(id),
+            #[cfg(not(target_family = "wasm"))]
+            HostBackend::Desktop(host) => host.host_command_target(
+                id,
+                tool.filter(|_| self.selected_connection_id() == Some(id))
+                    .map(|tool| (tool, self.snapshot_idle_timeout(tool))),
+            ),
+        };
+        #[cfg(target_family = "wasm")]
+        let _ = tool;
+        let Some(target) = target.filter(|_| {
             #[cfg(not(target_family = "wasm"))]
             if let HostBackend::Desktop(host) = &self.backend
                 && let Some((owner, expected)) = &host.page_transport
@@ -825,15 +1017,7 @@ impl HostToolsEntity {
                 if !host.connection_allows_host_tools(&connection_id) {
                     return;
                 }
-                if host
-                    .registry
-                    .get(&connection_id)
-                    .is_some_and(|handle| handle.remote_env().is_none())
-                {
-                    host.registry.retry_remote_env_detection(&connection_id);
-                    cx.notify();
-                    return;
-                }
+                // The running sampler already owns its identified transport.
                 self.profiler_registry.request_refresh(&connection_id);
             }
         }
@@ -901,20 +1085,27 @@ impl HostToolsEntity {
         max_output_size: usize,
         runtime: HostToolsRuntime,
     ) -> bool {
-        let Some(target) = self.host_command_target(&request.connection_id) else {
+        let Some(target) = self.capture_target_for(
+            &request.connection_id,
+            Some(ContextSidebarTool::Redis),
+            #[cfg(not(target_family = "wasm"))]
+            None,
+        ) else {
             return false;
         };
         let delivery_tx = self.reliable_delivery_tx.clone();
         // Probe output stays inside the Entity and is parsed before render.
         let owner = request.connection_id.clone();
         let task = runtime.spawn(async move {
-            let result = target
-                .run_command_capture(&command, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisSnapshot(
-                HostRedisSnapshotDelivery { request, result },
-            ));
+            let (result, details) = target
+                .capture_observed(&command, timeout, max_output_size)
+                .await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisSnapshot(
+                    HostRedisSnapshotDelivery { request, result },
+                ),
+            );
         });
         self.track_snapshot_task(owner, ContextSidebarTool::Redis, &task);
         true
@@ -931,7 +1122,7 @@ impl HostToolsEntity {
         let Some(target) = self.host_command_target(&request.connection_id) else {
             return false;
         };
-        // The password travels on the exec channel's stdin: never in argv, the
+        // The password travels only over the controlled stdin path, never in argv, the
         // command text, an audit record, or a Debug formatter.
         let pattern = request.pattern.clone().unwrap_or_default();
         let Some(payload) = redis_stdin_payload(&request.password, &[&pattern]) else {
@@ -941,13 +1132,15 @@ impl HostToolsEntity {
         // Browse output stays inside the Entity and is parsed before render.
         let owner = request.connection_id.clone();
         let task = runtime.spawn(async move {
-            let result = target
-                .run_secret_command_capture_with_stdin(&command, payload, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisKeys(
-                HostRedisKeysDelivery { request, result },
-            ));
+            let (result, details) =
+                capture_host_input(target, &command, payload, timeout, max_output_size).await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisKeys(HostRedisKeysDelivery {
+                    request,
+                    result: result.map_err(|_| ()),
+                }),
+            );
         });
         self.track_snapshot_task(owner, ContextSidebarTool::Redis, &task);
         true
@@ -974,13 +1167,15 @@ impl HostToolsEntity {
         let delivery_tx = self.reliable_delivery_tx.clone();
         let owner = request.connection_id.clone();
         let task = runtime.spawn(async move {
-            let result = target
-                .run_secret_command_capture_with_stdin(&command, payload, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisValue(
-                HostRedisValueDelivery { request, result },
-            ));
+            let (result, details) =
+                capture_host_input(target, &command, payload, timeout, max_output_size).await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisValue(HostRedisValueDelivery {
+                    request,
+                    result: result.map_err(|_| ()),
+                }),
+            );
         });
         self.track_snapshot_task(owner, ContextSidebarTool::Redis, &task);
         true
@@ -1009,13 +1204,14 @@ impl HostToolsEntity {
         };
         let delivery_tx = self.reliable_delivery_tx.clone();
         runtime.spawn(async move {
-            let result = target
-                .run_secret_command_capture_with_stdin(&command, payload, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisSetValue(
-                HostRedisSetValueDelivery { request, result },
-            ));
+            let (result, details) =
+                capture_host_input(target, &command, payload, timeout, max_output_size).await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisSetValue(
+                    HostRedisSetValueDelivery { request, result },
+                ),
+            );
         });
         true
     }
@@ -1043,13 +1239,14 @@ impl HostToolsEntity {
         };
         let delivery_tx = self.reliable_delivery_tx.clone();
         runtime.spawn(async move {
-            let result = target
-                .run_secret_command_capture_with_stdin(&command, payload, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisCreateKey(
-                HostRedisCreateKeyDelivery { request, result },
-            ));
+            let (result, details) =
+                capture_host_input(target, &command, payload, timeout, max_output_size).await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisCreateKey(
+                    HostRedisCreateKeyDelivery { request, result },
+                ),
+            );
         });
         true
     }
@@ -1090,13 +1287,14 @@ impl HostToolsEntity {
         };
         let delivery_tx = self.reliable_delivery_tx.clone();
         runtime.spawn(async move {
-            let result = target
-                .run_secret_command_capture_with_stdin(&command, payload, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::RedisMutation(
-                HostRedisMutationDelivery { request, result },
-            ));
+            let (result, details) =
+                capture_host_input(target, &command, payload, timeout, max_output_size).await;
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::RedisMutation(
+                    HostRedisMutationDelivery { request, result },
+                ),
+            );
         });
         true
     }
@@ -1123,19 +1321,23 @@ impl HostToolsEntity {
         max_output_size: usize,
         runtime: HostToolsRuntime,
     ) -> Option<HostCaptureTask> {
-        let target = self.host_command_target(&request.connection_id)?;
+        let target = self.capture_target_for(
+            &request.connection_id,
+            Some(ContextSidebarTool::Container),
+            #[cfg(not(target_family = "wasm"))]
+            None,
+        )?;
         let delivery_tx = self.reliable_delivery_tx.clone();
         // Capture output stays inside the Entity and is parsed before render.
         let owner = request.connection_id.clone();
         let task = runtime.spawn(async move {
-            let result = target
-                .run_command_capture(&command, timeout, max_output_size)
-                .await
-                .map_err(|_| ());
-            let _ = delivery_tx.send(
-                super::delivery::HostToolsReliableDelivery::ContainerCapture(
-                    HostContainerCaptureDelivery { request, result },
-                ),
+            let (result, mut details) = target
+                .capture_observed(&command, timeout, max_output_size)
+                .await;
+            let delivery = HostContainerCaptureDelivery { request, result }.prepare(&mut details);
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::ContainerCapture(delivery),
             );
         });
         self.track_snapshot_task(owner, ContextSidebarTool::Container, &task);
@@ -1196,18 +1398,17 @@ impl HostToolsEntity {
         };
         let delivery_tx = self.reliable_delivery_tx.clone();
         runtime.spawn(async move {
-            let result = target
-                .run_command_capture(&command, timeout, max_output_size)
-                .await
-                .map(|mut output| {
-                    zeroize::Zeroize::zeroize(&mut output.stdout);
-                    zeroize::Zeroize::zeroize(&mut output.stderr);
-                    output
-                })
-                .map_err(|_| ());
-            let _ = delivery_tx.send(super::delivery::HostToolsReliableDelivery::ContainerAction(
-                HostContainerConfirmDelivery { request, result },
-            ));
+            let (result, details) = target.capture(&command, timeout, max_output_size).await;
+            let result = result.map(|mut output| {
+                zeroize_host_snapshot_output(&mut output);
+                output
+            });
+            let _ = delivery_tx.send_observed(
+                details,
+                super::delivery::HostToolsReliableDelivery::ContainerAction(
+                    HostContainerConfirmDelivery { request, result },
+                ),
+            );
         });
         true
     }
@@ -1247,7 +1448,7 @@ impl HostToolsEntity {
             Monitor | Processes => {
                 // The header only needs the state, not a copy of the process list.
                 let state = match &self.backend {
-                    HostBackend::Bridge(bridge) => bridge.profiler_snapshot(id).map(|s| s.state),
+                    HostBackend::Bridge(bridge) => bridge.profiler_state(id),
                     #[cfg(not(target_family = "wasm"))]
                     HostBackend::Desktop(_) => self.profiler_registry.state(id),
                 };
@@ -1305,23 +1506,20 @@ impl HostToolsEntity {
     pub(crate) fn open_selector(
         &mut self,
         selected_index: usize,
+        id: Option<&str>,
         origin: BrowserFocusOrigin,
         cx: &mut Context<Self>,
     ) {
         self.selector_focus_origin = Some(origin);
         self.selector_open = true;
-        self.highlight_selector_index(selected_index, cx);
+        self.selector_highlighted_id = id.map(str::to_owned);
         self.selector_scroll_handle.scroll_to_item(selected_index);
         cx.notify();
     }
 
-    pub(crate) fn highlight_selector_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let id = self
-            .monitor_connections()
-            .get(index)
-            .map(|item| item.connection_id.clone());
-        if self.selector_highlighted_id != id {
-            self.selector_highlighted_id = id;
+    pub(crate) fn highlight_selector_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.selector_highlighted_id.as_deref() != Some(id) {
+            self.selector_highlighted_id = Some(id.to_owned());
             cx.notify();
         }
     }
@@ -1338,8 +1536,13 @@ impl HostToolsEntity {
         cx.notify();
     }
 
-    fn highlight_selector_from_keyboard(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.highlight_selector_index(index, cx);
+    fn highlight_selector_from_keyboard(
+        &mut self,
+        connections: &[MonitorConnectionOption],
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.highlight_selector_id(&connections[index].connection_id, cx);
         self.selector_focus_origin = Some(BrowserFocusOrigin::Keyboard);
         self.selector_scroll_handle.scroll_to_item(index);
         cx.notify();
@@ -1370,7 +1573,12 @@ impl HostToolsEntity {
             match key {
                 "tab" => self.focus_selector_trigger(cx),
                 "enter" | "space" | " " | "arrowdown" | "down" if has_focus => {
-                    self.open_selector(selected_index, BrowserFocusOrigin::Keyboard, cx);
+                    self.open_selector(
+                        selected_index,
+                        Some(&connections[selected_index].connection_id),
+                        BrowserFocusOrigin::Keyboard,
+                        cx,
+                    );
                 }
                 "escape" if has_focus => {
                     self.close_selector(true, cx);
@@ -1391,15 +1599,17 @@ impl HostToolsEntity {
                 self.close_selector(true, cx);
             }
             "arrowdown" | "down" => self.highlight_selector_from_keyboard(
+                &connections,
                 browser_select_next_index(current, count, BrowserSelectKeyDirection::Next),
                 cx,
             ),
             "arrowup" | "up" => self.highlight_selector_from_keyboard(
+                &connections,
                 browser_select_next_index(current, count, BrowserSelectKeyDirection::Previous),
                 cx,
             ),
-            "home" => self.highlight_selector_from_keyboard(0, cx),
-            "end" => self.highlight_selector_from_keyboard(count - 1, cx),
+            "home" => self.highlight_selector_from_keyboard(&connections, 0, cx),
+            "end" => self.highlight_selector_from_keyboard(&connections, count - 1, cx),
             "enter" | "space" | " " => self.select_connection_for_active_tool(
                 connections[current.min(count - 1)].connection_id.clone(),
                 Some(BrowserFocusOrigin::Keyboard),
@@ -1417,6 +1627,11 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
     ) {
         if self.selected_connection_id.as_deref() != Some(connection_id.as_str()) {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.expanded_probe_connection = None;
+                self.sampler_report = Default::default();
+            }
             if let Some(id) = self.selected_connection_id_owned() {
                 self.cancel_page_reads(cx);
                 self.stop_page_sampling();
@@ -1481,10 +1696,10 @@ impl HostToolsEntity {
     pub(crate) fn request_snapshot(
         &mut self,
         feedback: HostSnapshotFeedback,
-        reprobe: bool,
+        retry_stopped: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.snapshot_allowed(reprobe) {
+        if self.commands_paused() || !self.snapshot_allowed(retry_stopped) {
             return;
         }
         if !self.visibility.sidebar_is_visible()
@@ -1523,7 +1738,7 @@ impl HostToolsEntity {
                     connection_id,
                     runtime,
                     messages.service_connection_missing,
-                    messages.service_action_failed,
+                    messages.service_load_failed,
                     cx,
                 );
                 Vec::new()
@@ -1533,7 +1748,7 @@ impl HostToolsEntity {
                 feedback,
                 self.monitoring.logs_enabled,
                 runtime,
-                messages.log_unknown_error,
+                messages.log_load_failed,
                 cx,
             ),
             ContextSidebarTool::Tmux if self.host_tmux.mux.provider.is_some() => {
@@ -1544,7 +1759,7 @@ impl HostToolsEntity {
                 connection_id,
                 feedback,
                 self.ui.host_tmux_search_query.clone(),
-                messages.tmux_unknown_error,
+                messages.tmux_load_failed,
                 messages.tmux_unavailable,
                 runtime,
                 cx,
@@ -1554,7 +1769,7 @@ impl HostToolsEntity {
                 feedback,
                 self.monitoring.ports_enabled,
                 runtime,
-                messages.port_unknown_error,
+                messages.port_load_failed,
                 cx,
             ),
             ContextSidebarTool::Schedules => self.request_schedule_snapshot(
@@ -1562,7 +1777,7 @@ impl HostToolsEntity {
                 feedback,
                 self.monitoring.schedules_enabled,
                 runtime,
-                messages.schedule_unknown_error,
+                messages.schedule_load_failed,
                 cx,
             ),
             ContextSidebarTool::Filesystems => self.request_filesystem_snapshot(
@@ -1570,7 +1785,7 @@ impl HostToolsEntity {
                 feedback,
                 self.monitoring.filesystems_enabled,
                 runtime,
-                messages.filesystem_unknown_error,
+                messages.filesystem_load_failed,
                 cx,
             ),
             ContextSidebarTool::Packages => self.request_package_snapshot(
@@ -1578,7 +1793,7 @@ impl HostToolsEntity {
                 feedback,
                 self.monitoring.packages_enabled,
                 runtime,
-                messages.package_unknown_error,
+                messages.package_load_failed,
                 cx,
             ),
             ContextSidebarTool::Redis => {
@@ -1677,6 +1892,7 @@ impl HostToolsEntity {
                 && host.page_transport != current;
             host.page_transport = current;
             if replaced {
+                self.sampler_report = Default::default();
                 self.profiler_registry.interrupt_sampling(&id);
                 let tool = self.active_tool();
                 if self.poll_in_flight(tool) && tool.supports_optional_snapshot_polling() {
@@ -1777,7 +1993,9 @@ impl HostToolsEntity {
             }
             #[cfg(not(target_family = "wasm"))]
             HostBackend::Desktop(host) => {
-                let Some((sampler, os_type)) = self.desktop_sampler(host, &connection_id) else {
+                let report = oxideterm_ssh::SshSamplerDiagnostics::default();
+                let Some((sampler, os_type)) = self.desktop_sampler(host, &connection_id, &report)
+                else {
                     return;
                 };
                 let transport = host
@@ -1794,6 +2012,7 @@ impl HostToolsEntity {
                 ) && let HostBackend::Desktop(host) = &mut self.backend
                     && let Some(transport) = transport
                 {
+                    self.sampler_report = report;
                     host.profiler_transports.insert(connection_id, transport);
                 }
                 cx.notify();
@@ -1851,7 +2070,9 @@ impl HostToolsEntity {
                 if let Some(task) = self.host_gpu.sampling_task.take() {
                     task.stop();
                 }
-                let Some((sampler, os_type)) = self.desktop_sampler(host, &connection_id) else {
+                let report = oxideterm_ssh::SshSamplerDiagnostics::default();
+                let Some((sampler, os_type)) = self.desktop_sampler(host, &connection_id, &report)
+                else {
                     return;
                 };
                 if self.host_gpu.snapshot_connection_id.as_deref() != Some(connection_id.as_str()) {
@@ -1871,13 +2092,14 @@ impl HostToolsEntity {
                 if !self.window_active {
                     task.set_background_throttled(true);
                 }
+                self.sampler_report = report;
                 self.host_gpu.sampling_task = Some(task);
                 cx.notify();
             }
         }
     }
 
-    pub(crate) fn gpu_snapshot_for(&self, connection_id: &str) -> Option<GpuSnapshot> {
+    pub(crate) fn gpu_snapshot_for(&self, connection_id: &str) -> Option<Arc<GpuSnapshot>> {
         self.host_gpu
             .snapshot
             .as_ref()
@@ -1926,14 +2148,12 @@ impl HostToolsEntity {
         let signatures = devices
             .iter()
             .map(|device| {
+                let expanded = self.gpu_device_is_expanded(&device.uuid);
                 let process_count = snapshot
+                    .filter(|_| expanded)
                     .map(|snapshot| snapshot.processes_for(device).count())
                     .unwrap_or_default();
-                gpu_device_row_signature(
-                    device,
-                    process_count,
-                    self.gpu_device_is_expanded(&device.uuid),
-                )
+                gpu_device_row_signature(device, process_count, expanded)
             })
             .collect::<Vec<_>>();
         sync_tauri_variable_list_state_by_signatures(
@@ -1999,6 +2219,7 @@ impl HostToolsEntity {
     /// The dialog epoch also rejects completions queued just before cancellation.
     pub(crate) fn invalidate_container_text_dialog(&mut self, cx: &mut Context<Self>) {
         if self.host_container.invalidate_container_text_dialog() {
+            self.dialog_failure = None;
             cx.notify();
         }
     }

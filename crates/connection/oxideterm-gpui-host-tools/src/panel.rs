@@ -250,14 +250,35 @@ pub fn render_host_panel(
     let Some(frame) = window.panel_frame(cx) else {
         return div().into_any_element();
     };
+    #[cfg(not(target_family = "wasm"))]
+    let probe = host_tools.update(cx, |host, cx| host.render_probe_state(&frame.render, cx));
+    #[cfg(target_family = "wasm")]
+    let probe: Option<AnyElement> = None;
     let host = host_tools.read(cx);
     let tool = host.active_tool();
     let content = if host.selected_connection_id().is_none() {
         div().into_any_element()
+    } else if let Some(probe) = probe {
+        probe
     } else if tool.monitoring_enabled(&host.monitoring) {
         render_tool(host_tools, window, tool, &frame.render, cx)
     } else {
-        render_monitoring_disabled(tool, &frame.render, request, cx)
+        let target = host.selected_connection_id_owned();
+        let tools = host_tools.clone();
+        render_monitoring_disabled(
+            tool,
+            &frame.render,
+            move |tool, enabled, window, cx| {
+                let host = tools.read(cx);
+                if host.selected_connection_id() == target.as_deref()
+                    && host.active_tool() == tool
+                    && target.as_deref().is_some_and(|id| host.channel_ready(id))
+                {
+                    request(tool, enabled, window, cx);
+                }
+            },
+            cx,
+        )
     };
     // Anchor the menu to the panel, independent of the title width and page scroll.
     let menu = toolbar.update(cx, |toolbar, cx| {
@@ -313,6 +334,7 @@ fn render_monitoring_disabled(
     let color = theme.text_muted;
     let key = format!("{tool:?}");
     div()
+        .debug_selector(|| "host-tool-disabled".into())
         .size_full()
         .p_4()
         .flex()
@@ -339,27 +361,44 @@ fn render_monitoring_disabled(
                     cx,
                 )),
         )
-        .child(
+        .child({
+            let modern = render.tokens.is_modern_shell();
+            let hover_bg = if modern {
+                oxideterm_gpui_ui::control_soft_hover_color(&render.tokens)
+            } else {
+                rgb(theme.bg_hover)
+            };
             div()
                 .px_3()
                 .py_1()
-                .rounded(px(render.tokens.radii.md))
+                .rounded(px(if modern {
+                    render.tokens.radii.md
+                } else {
+                    render.tokens.radii.md
+                }))
                 .border_1()
-                .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA))
+                .border_color(if modern {
+                    oxideterm_gpui_ui::control_border_color(&render.tokens)
+                } else {
+                    rgba((theme.border << 8) | MONITOR_BORDER_ALPHA)
+                })
+                .when(modern, |button| {
+                    button.bg(oxideterm_gpui_ui::control_soft_fill_color(&render.tokens))
+                })
                 .text_size(px(render.tokens.metrics.ui_text_xs))
                 .cursor_pointer()
-                .hover(move |button| button.bg(rgb(theme.bg_hover)))
+                .hover(move |button| button.bg(hover_bg))
                 .child(render.selectable_text.render_label(
                     HostToolsTextRole::NonSelectable,
                     "host-tool-monitoring-enable",
                     &key,
                     render.i18n.t("sidebar.host_tools_polling.enable_tool"),
-                    color,
+                    if modern { theme.text } else { color },
                     cx,
                 ))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     request(tool, true, window, cx);
-                }),
-        )
+                })
+        })
         .into_any_element()
 }

@@ -133,11 +133,7 @@ impl Browser {
             if let SftpWorkspaceEvent::CancelOrRemoveTransferRequested { id } = event {
                 state.update(cx, |s, cx| {
                     if s.cancel_or_remove_transfer(*id, cx).is_some() {
-                        let batch = s
-                            .transfers
-                            .iter_mut()
-                            .find(|i| i.id == *id)
-                            .and_then(|i| i.batch_id.take());
+                        let batch = s.transfer_mut(*id).and_then(|i| i.batch_id.take());
                         if let Some(batch) = batch {
                             s.complete_transfer_batch_item(batch, SftpTransferState::Cancelled);
                         }
@@ -181,7 +177,7 @@ impl Browser {
                             let result = browser.right.sftp_list(&path).map(|files| {
                                 oxideterm_sftp::RemoteSftpListing {
                                     cwd: path.clone(),
-                                    files,
+                                    files: std::sync::Arc::new(files),
                                 }
                             });
                             let _ = effects.delivery().send(SftpWorkerResult::TreeChildren {
@@ -313,7 +309,7 @@ impl Browser {
         }
         // Preserve transfer jobs and dirty previews when browsing is parked.
         self.state.update(cx, |state, cx| {
-            state.remote_files.clear();
+            state.replace_pane_files(SftpPane::Remote, Vec::new());
             state.remote_selected.clear();
             state.clear_sftp_tree_state();
             cx.notify();
@@ -335,19 +331,19 @@ impl Browser {
             return;
         }
         self.state.update(cx, |s, cx| {
-            let (path, rows) = match pane {
-                SftpPane::Local => (&s.local_path, &mut s.local_files),
-                SftpPane::Remote => (&s.remote_path, &mut s.remote_files),
+            let path = match pane {
+                SftpPane::Local => &s.local_path,
+                SftpPane::Remote => &s.remote_path,
             };
             match self.fs(pane).sftp_list(path) {
                 Ok(files) => {
-                    *rows = files;
+                    s.replace_pane_files(pane, files);
                     s.select_completed_path(pane);
                 }
                 Err(error) => {
-                    rows.clear();
                     s.sync_browsing = false;
                     s.init_error = Some(SftpViewError::Directory(format!("{path}: {error}")));
+                    s.replace_pane_files(pane, Vec::new());
                 }
             }
             if pane == SftpPane::Remote {
@@ -491,11 +487,12 @@ impl Browser {
             return;
         }
         if completed + failed == 0 {
-            let summary = self
-                .i18n
-                .t("sftp.toast.transferred_skipped")
-                .replace("{{count}}", "0")
-                .replace("{{skipped}}", &skipped.to_string());
+            let skipped_text = skipped.to_string();
+            let summary = self.i18n.t_count_with(
+                "sftp.toast.transferred_skipped",
+                0,
+                &[("skipped", skipped_text.as_str())],
+            );
             self.notice(summary, None, TerminalNoticeVariant::Default, cx);
             return;
         }
@@ -508,14 +505,17 @@ impl Browser {
                 } else {
                     "sftp.toast.download_complete"
                 },
-                self.i18n
-                    .t(if skipped == 0 {
-                        "sftp.toast.transferred_count"
-                    } else {
-                        "sftp.toast.transferred_skipped"
-                    })
-                    .replace("{{count}}", &completed.to_string())
-                    .replace("{{skipped}}", &skipped.to_string()),
+                if skipped == 0 {
+                    self.i18n
+                        .t_count("sftp.toast.transferred_count", completed as u64)
+                } else {
+                    let skipped_text = skipped.to_string();
+                    self.i18n.t_count_with(
+                        "sftp.toast.transferred_skipped",
+                        completed as u64,
+                        &[("skipped", skipped_text.as_str())],
+                    )
+                },
             ),
             (direction, 0, _) => (
                 ToastVariant::Error,
@@ -524,9 +524,7 @@ impl Browser {
                 } else {
                     "sftp.toast.download_failed"
                 },
-                self.i18n
-                    .t("sftp.toast.failed_count")
-                    .replace("{{count}}", &failed.to_string()),
+                self.i18n.t_count("sftp.toast.failed_count", failed as u64),
             ),
             (direction, _, _) => (
                 ToastVariant::Warning,
@@ -1060,7 +1058,7 @@ impl Browser {
             elevate_password_ime: self.input_frame(SftpInput::ElevatePassword),
             elevate_server_path_ime: self.input_frame(SftpInput::ElevateServerPath),
             has_background: false,
-            selectable: Rc::new(|_, s, c| div().child(s).text_color(rgb(c)).into_any_element()),
+            selectable: Rc::new(|_, _, s, c| div().child(s).text_color(rgb(c)).into_any_element()),
             dispatch: Rc::new(move |r, _, cx| {
                 let _ = owner.update(cx, |b, cx| b.dialog(r, cx));
             }),

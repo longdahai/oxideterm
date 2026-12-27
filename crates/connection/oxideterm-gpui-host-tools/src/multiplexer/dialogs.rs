@@ -49,18 +49,18 @@ impl HostToolsEntity {
                     tokens,
                     icon,
                     icon_size,
-                    rgb(if danger { MONITOR_RED } else { theme.text }),
+                    rgb(if danger { theme.error } else { theme.text }),
                     oxideterm_gpui_ui::button::IconButtonOptions {
                         size: 22.0,
                         disabled,
                         has_background: true,
                         background: Some(if danger {
-                            rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)
+                            rgba((theme.error << 8) | MONITOR_TINT_ALPHA)
                         } else {
                             rgb(theme.bg_hover)
                         }),
                         hover_background: Some(if danger {
-                            rgba((MONITOR_RED << 8) | 0x30)
+                            rgba((theme.error << 8) | 0x30)
                         } else {
                             rgb(theme.bg_panel)
                         }),
@@ -342,7 +342,7 @@ impl HostToolsEntity {
         // The workspace still opens the terminal through its one-shot window intent.
         let title = mux_row_title(provider, &name);
         let opened = i18n.t("sidebar.multiplexer.toast.attach_opened");
-        let missing = i18n.t("sidebar.multiplexer.toast.connection_missing");
+        let missing = i18n.t("sidebar.host_tools_polling.terminal_failed");
         self.dismiss_mux_input_dialog(cx);
         self.dispatch_mux_terminal(&host, command, title, opened, missing, window, cx);
         true
@@ -364,12 +364,12 @@ impl HostToolsEntity {
                 .child(i18n.t("sidebar.multiplexer.read.loading"))
                 .into_any_element()
         } else if dialog.failed {
-            // A failed capture is answered with the localized fallback only.
-            div()
-                .p_4()
-                .text_color(rgb(MONITOR_RED))
-                .child(i18n.t("sidebar.multiplexer.toast.read_failed"))
-                .into_any_element()
+            self.render_dialog_failure(
+                i18n.t("sidebar.multiplexer.toast.read_failed"),
+                tokens,
+                i18n,
+                cx,
+            )
         } else {
             let output = dialog.output.as_deref();
             let mut lines = div()
@@ -413,82 +413,86 @@ impl HostToolsEntity {
                         cx.stop_propagation();
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(
-                    oxideterm_gpui_ui::modal::dialog_content(tokens)
-                        .w(px(760.0))
-                        .max_h(px(520.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(rgb(theme.border))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(tokens.metrics.ui_text_sm))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(rgb(theme.text))
-                                                .child(
-                                                    i18n.t("sidebar.multiplexer.read.title")
-                                                        .replace(
-                                                            "{{pane}}",
-                                                            &dialog.request.target_label,
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(tokens.metrics.ui_text_2xs))
-                                                .text_color(rgb(theme.text_muted))
-                                                .child(dialog.request.target_id.clone()),
-                                        ),
-                                )
-                                .child(host_tools_tooltip_icon_button(
-                                    tokens,
-                                    "lucide/x.svg",
-                                    14.0,
-                                    rgb(theme.text_muted),
-                                    oxideterm_gpui_ui::button::IconButtonOptions {
-                                        size: 24.0,
-                                        has_background: true,
-                                        background: Some(rgb(theme.bg_hover)),
-                                        hover_background: Some(rgb(theme.bg_panel)),
-                                        idle_opacity: 1.0,
-                                        ..oxideterm_gpui_ui::button::IconButtonOptions::compact(
-                                            24.0,
-                                        )
-                                    },
-                                    i18n.t("sidebar.multiplexer.read.close"),
-                                    "host-mux-read-close",
-                                    true,
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.dismiss_mux_read_dialog(cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("host-mux-read-scroll")
-                                .min_h(px(120.0))
-                                .max_h(px(436.0))
-                                .overflow_y_scroll()
-                                .overflow_x_scroll()
-                                .child(content),
-                        ),
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    tokens,
+                    "host-mux-read-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(
+                        oxideterm_gpui_ui::modal::dialog_content(tokens)
+                            .w(px(760.0))
+                            .max_h(px(520.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(rgb(theme.border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(tokens.metrics.ui_text_sm))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child(
+                                                        i18n.t("sidebar.multiplexer.read.title")
+                                                            .replace(
+                                                                "{{pane}}",
+                                                                &dialog.request.target_label,
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(tokens.metrics.ui_text_2xs))
+                                                    .text_color(rgb(theme.text_muted))
+                                                    .child(dialog.request.target_id.clone()),
+                                            ),
+                                    )
+                                    .child(host_tools_tooltip_icon_button(
+                                        tokens,
+                                        "lucide/x.svg",
+                                        14.0,
+                                        rgb(theme.text_muted),
+                                        oxideterm_gpui_ui::button::IconButtonOptions {
+                                            size: 24.0,
+                                            has_background: true,
+                                            background: Some(rgb(theme.bg_hover)),
+                                            hover_background: Some(rgb(theme.bg_panel)),
+                                            idle_opacity: 1.0,
+                                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(
+                                                24.0,
+                                            )
+                                        },
+                                        i18n.t("sidebar.multiplexer.read.close"),
+                                        "host-mux-read-close",
+                                        true,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.dismiss_mux_read_dialog(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("host-mux-read-scroll")
+                                    .min_h(px(120.0))
+                                    .max_h(px(436.0))
+                                    .overflow_y_scroll()
+                                    .overflow_x_scroll()
+                                    .child(content),
+                            ),
+                    ),
                 ))
                 .into_any_element(),
         )

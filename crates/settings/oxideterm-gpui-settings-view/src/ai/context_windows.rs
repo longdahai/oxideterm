@@ -12,7 +12,6 @@ use oxideterm_gpui_ui::{
     button::{IconButtonOptions, icon_button},
     icons::LucideIcon,
     motion::animated_chevron,
-    segmented_tab, segmented_tabs,
     switch::{SwitchOptions, switch_with},
     tooltip::tooltip_view,
     virtual_list::{
@@ -22,7 +21,7 @@ use oxideterm_gpui_ui::{
 };
 use oxideterm_settings_model::{
     AiProviderModelPanel, ai_model_context_window_panels, ai_model_context_window_row,
-    ai_provider_model_row_signature, ai_provider_views, format_ai_context_window_label,
+    ai_provider_model_row_signature, format_ai_context_window_label,
     persisted_settings_input_value, set_ai_user_context_window,
 };
 
@@ -123,35 +122,43 @@ fn render_compaction_settings(controls: &SettingsControls<'_>, cx: &App) -> AnyE
     const THRESHOLD_PRESETS: [u8; 4] = [70, 80, 85, 90];
     let compaction = controls.settings.ai.compaction;
     let active_threshold = compaction.normalized_threshold_percent();
-    let mut threshold_tabs =
-        segmented_tabs(controls.tokens).w(px(controls.tokens.metrics.settings_select_width));
+    let active_threshold_index = THRESHOLD_PRESETS
+        .iter()
+        .position(|&preset| preset == active_threshold);
+    let mut threshold_tabs = oxideterm_gpui_ui::tabs::spring_tabs_list(
+        controls.tokens,
+        "ai-compaction-threshold-tabs",
+        active_threshold_index,
+        controls.tokens.metrics.settings_select_width,
+        THRESHOLD_PRESETS
+            .into_iter()
+            .map(|preset| {
+                let dispatch = controls.dispatch.clone();
+                let enabled = compaction.auto_compact;
+                oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                    controls.tokens,
+                    format!("{preset}%"),
+                    active_threshold == preset,
+                )
+                .px(px(6.0))
+                .when(enabled, |tab| {
+                    tab.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        dispatch(
+                            SettingsWindowRequest::Edit(Box::new(move |settings| {
+                                settings.ai.compaction.auto_compact_threshold_percent = preset;
+                            })),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    })
+                })
+                .into_any_element()
+            })
+            .collect(),
+    );
     if !compaction.auto_compact {
         threshold_tabs = threshold_tabs.opacity(0.45);
-    }
-    for preset in THRESHOLD_PRESETS {
-        let dispatch = controls.dispatch.clone();
-        let enabled = compaction.auto_compact;
-        threshold_tabs = threshold_tabs.child(
-            segmented_tab(
-                controls.tokens,
-                format!("{preset}%"),
-                active_threshold == preset,
-            )
-            .min_w_0()
-            .px(px(6.0))
-            .when(enabled, |tab| {
-                tab.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    dispatch(
-                        SettingsWindowRequest::Edit(Box::new(move |settings| {
-                            settings.ai.compaction.auto_compact_threshold_percent = preset;
-                        })),
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
-                })
-            }),
-        );
     }
     controls.settings_card(
         "settings_view.ai.compaction_title",
@@ -179,17 +186,6 @@ fn render_compaction_settings(controls: &SettingsControls<'_>, cx: &App) -> AnyE
             ),
         ]),
     )
-}
-
-struct VisibleProviderPanel {
-    provider_index: usize,
-    provider_id: String,
-    provider_name: String,
-    is_active_provider: bool,
-    override_count: usize,
-    /// `(original_model_index, model_name)` so edits always target the exact
-    /// persisted slot in `settings.ai.providers[provider_index]["models"]`.
-    models: Vec<(usize, String)>,
 }
 
 fn render_catalog_sync_row(controls: &SettingsControls<'_>, cx: &App) -> AnyElement {
@@ -237,8 +233,13 @@ fn render_model_context_windows(
         card_rows.push(render_catalog_sync_row(controls, cx));
         card_rows.push(controls.card_separator());
     }
-    let mut panels = ai_model_context_window_panels(settings, &ai_provider_views(settings));
-    if panels.is_empty() {
+    let state = owner.read(cx).context_windows();
+    let query = state.search_query.trim();
+    let customized_only = state.customized_only;
+    let filter_active = !query.is_empty() || customized_only;
+    let Some((visible_panels, total_overrides)) =
+        ai_model_context_window_panels(settings, query, customized_only)
+    else {
         card_rows.push(settings_ai_model_empty_text(
             controls.tokens,
             controls
@@ -250,89 +251,7 @@ fn render_model_context_windows(
             "settings_view.ai.model_context_windows_hint",
             card_rows,
         );
-    }
-    let active_provider_id = settings.ai.active_provider_id.as_deref();
-    let active_model = settings.ai.active_model.as_deref();
-    // Place the active provider first so the active model is immediately visible.
-    panels.sort_by_key(|panel| active_provider_id != Some(panel.provider_id.as_str()));
-
-    let total_overrides: usize = panels.iter().map(|panel| panel.override_count).sum();
-    let (query, customized_only) = {
-        let state = owner.read(cx).context_windows();
-        (
-            state.search_query.trim().to_ascii_lowercase(),
-            state.customized_only,
-        )
     };
-    let filter_active = !query.is_empty() || customized_only;
-
-    let visible_panels = panels
-        .into_iter()
-        .filter_map(|panel| {
-            let AiProviderModelPanel {
-                provider_index,
-                provider_id,
-                provider_name,
-                models,
-                ..
-            } = panel;
-            let is_active_provider = active_provider_id == Some(provider_id.as_str());
-            let provider_overrides = settings.ai.user_context_windows.get(&provider_id);
-            let provider_matches_query =
-                !query.is_empty() && provider_name.to_ascii_lowercase().contains(&query);
-
-            let mut filtered_models: Vec<(usize, String)> = models
-                .into_iter()
-                .enumerate()
-                .filter(|(_, model)| {
-                    let has_override = provider_overrides
-                        .and_then(|entries| entries.get(model.as_str()))
-                        .is_some();
-                    if customized_only && !has_override {
-                        return false;
-                    }
-                    if query.is_empty() || provider_matches_query {
-                        return true;
-                    }
-                    model.to_ascii_lowercase().contains(&query)
-                })
-                .collect();
-
-            if filter_active && filtered_models.is_empty() {
-                return None;
-            }
-
-            // Pin the active model to the top of its provider list.
-            if is_active_provider
-                && let Some(active_name) = active_model
-                && let Some(pos) = filtered_models
-                    .iter()
-                    .position(|(_, model)| model == active_name)
-                && pos > 0
-            {
-                let active_entry = filtered_models.remove(pos);
-                filtered_models.insert(0, active_entry);
-            }
-
-            let override_count = filtered_models
-                .iter()
-                .filter(|(_, model)| {
-                    provider_overrides
-                        .and_then(|entries| entries.get(model.as_str()))
-                        .is_some()
-                })
-                .count();
-
-            Some(VisibleProviderPanel {
-                provider_index,
-                provider_id,
-                provider_name,
-                is_active_provider,
-                override_count,
-                models: filtered_models,
-            })
-        })
-        .collect::<Vec<_>>();
 
     card_rows.reserve(visible_panels.len() * 2 + 2);
     card_rows.push(render_filter_bar(
@@ -389,11 +308,22 @@ fn render_filter_bar(
     } else {
         controls.i18n.t("settings_view.ai.ctx_filter_customized")
     };
-    let scope_tabs = segmented_tabs(controls.tokens)
-        .child(
-            segmented_tab(
+    let all_label = controls.i18n.t("settings_view.ai.ctx_filter_all");
+    let scope_width = oxideterm_gpui_ui::tabs::spring_tabs_width(
+        controls.tokens,
+        156.0,
+        260.0,
+        [all_label.as_str(), customized_label.as_str()],
+    );
+    let scope_tabs = oxideterm_gpui_ui::tabs::spring_tabs_list(
+        controls.tokens,
+        "ai-context-windows-scope-tabs",
+        Some(usize::from(customized_only)),
+        scope_width,
+        vec![
+            oxideterm_gpui_ui::tabs::spring_tabs_trigger(
                 controls.tokens,
-                controls.i18n.t("settings_view.ai.ctx_filter_all"),
+                all_label,
                 !customized_only,
             )
             .px(px(10.0))
@@ -408,24 +338,29 @@ fn render_filter_bar(
                     });
                     cx.stop_propagation();
                 }
-            }),
-        )
-        .child(
-            segmented_tab(controls.tokens, customized_label, customized_only)
-                .px(px(10.0))
-                .on_mouse_down(MouseButton::Left, {
-                    let owner = owner.downgrade();
-                    move |_, _, cx| {
-                        let _ = owner.update(cx, |state, cx| {
-                            if !state.context_windows().customized_only {
-                                state.context_windows_mut().customized_only = true;
-                                cx.notify();
-                            }
-                        });
-                        cx.stop_propagation();
-                    }
-                }),
-        );
+            })
+            .into_any_element(),
+            oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                controls.tokens,
+                customized_label,
+                customized_only,
+            )
+            .px(px(10.0))
+            .on_mouse_down(MouseButton::Left, {
+                let owner = owner.downgrade();
+                move |_, _, cx| {
+                    let _ = owner.update(cx, |state, cx| {
+                        if !state.context_windows().customized_only {
+                            state.context_windows_mut().customized_only = true;
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .into_any_element(),
+        ],
+    );
 
     div()
         .w_full()
@@ -467,12 +402,12 @@ fn provider(
     controls: &SettingsControls<'_>,
     owner: &Entity<impl AiContextOwner>,
     source: SettingsControlsSource,
-    data: VisibleProviderPanel,
+    data: AiProviderModelPanel,
     panel_count: usize,
     filter_active: bool,
     cx: &App,
 ) -> AnyElement {
-    let VisibleProviderPanel {
+    let AiProviderModelPanel {
         provider_id,
         provider_name,
         provider_index,

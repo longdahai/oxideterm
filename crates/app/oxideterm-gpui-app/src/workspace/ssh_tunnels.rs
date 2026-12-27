@@ -26,14 +26,24 @@ pub(in crate::workspace) struct SshTunnels {
 
     pending_starts: HashMap<NodeId, VecDeque<String>>,
     waiting_connections: VecDeque<NodeId>,
-    active_start_nodes: HashSet<NodeId>,
+    active_start_nodes: HashMap<NodeId, (String, tokio::task::AbortHandle)>,
     pending_stops: HashMap<String, super::forwards::ForwardStopRequest>,
     jobs: HashMap<String, Task<()>>,
 }
 
 impl SshTunnels {
+    pub(super) fn stop_pending_starts(&mut self) {
+        self.pending_starts.clear();
+        self.waiting_connections.clear();
+        for (_, (_, worker)) in self.active_start_nodes.drain() {
+            worker.abort();
+        }
+        self.jobs.clear();
+        self.pending_stops.clear();
+    }
+
     pub(super) fn has_pending_start(&self, node: &NodeId) -> bool {
-        self.active_start_nodes.contains(node)
+        self.active_start_nodes.contains_key(node)
             || self
                 .pending_starts
                 .get(node)
@@ -49,13 +59,35 @@ pub(in crate::workspace) struct TunnelForm {
 }
 
 impl WorkspaceApp {
+    pub(in crate::workspace) fn retire_node_forwarding(
+        &mut self,
+        node: &NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_tunnels.pending_starts.remove(node);
+        self.ssh_tunnels.waiting_connections.retain(|id| id != node);
+        if let Some((id, worker)) = self.ssh_tunnels.active_start_nodes.remove(node) {
+            worker.abort();
+            self.ssh_tunnels.jobs.remove(&id);
+        }
+        // Detach the old manager before the node id can be rebound on reconnect.
+        let session = self.forwarding_session_id_for_node(node);
+        if let Some(manager) = self.forwarding_service.registry().take_session(&session) {
+            self.forwarding_runtime.spawn(async move {
+                manager.stop_all().await;
+            });
+        }
+        if !self.ssh_tunnels.pending_stops.is_empty() {
+            self.flush_ssh_tunnel_stops(cx);
+        }
+    }
+
     pub(in crate::workspace) fn saved_ssh_tunnels(&self) -> Vec<PersistedForward> {
         self.forwarding_service
             .registry()
-            .list_all_saved_forwards()
-            .into_iter()
-            .filter(|rule| rule.tunnel.is_some())
-            .collect()
+            .saved_store()
+            .map(|store| store.load_saved_tunnels())
+            .unwrap_or_default()
     }
 
     pub(in crate::workspace) fn open_ssh_tunnel_form(
@@ -260,6 +292,26 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let [id] = ids {
+            if !self.ssh_tunnels.pending_stops.contains_key(id)
+                && let Some(host) = self
+                    .forwarding_service
+                    .registry()
+                    .saved_store()
+                    .and_then(|store| store.tunnel_owner(id))
+                && !super::session_manager::TunnelDisplayStatus::from(self.ssh_tunnel_status(id))
+                    .can_stop()
+            {
+                self.start_tunnel_groups(
+                    VecDeque::from([(host, vec![id.clone()])]),
+                    automatic,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        let statuses = (ids.len() > 1).then(|| self.catalog_tunnel_statuses());
         let ids: HashSet<_> = ids.iter().collect();
         let candidates = self
             .saved_ssh_tunnels()
@@ -267,9 +319,18 @@ impl WorkspaceApp {
             .filter(|rule| {
                 ids.contains(&rule.id)
                     && !self.ssh_tunnels.pending_stops.contains_key(&rule.id)
-                    && !matches!(
-                        self.ssh_tunnel_status(&rule.id),
-                        ForwardStatus::Starting | ForwardStatus::Active | ForwardStatus::Suspended
+                    && !statuses.as_ref().map_or_else(
+                        || {
+                            super::session_manager::TunnelDisplayStatus::from(
+                                self.ssh_tunnel_status(&rule.id),
+                            )
+                            .can_stop()
+                        },
+                        |statuses| {
+                            statuses
+                                .get(&rule.id)
+                                .is_some_and(|status| status.can_stop())
+                        },
                     )
             })
             .filter_map(|rule| Some((rule.owner_connection_id?, rule.id)));
@@ -277,15 +338,13 @@ impl WorkspaceApp {
     }
 
     fn tunnel_names(&self, ids: &[String]) -> String {
-        let saved = self.saved_ssh_tunnels();
+        let names: HashMap<_, _> = self
+            .saved_ssh_tunnels()
+            .into_iter()
+            .filter_map(|s| Some((s.id, s.tunnel?.name)))
+            .collect();
         ids.iter()
-            .map(|id| {
-                saved
-                    .iter()
-                    .find(|s| s.id == *id)
-                    .and_then(|s| s.tunnel.as_ref())
-                    .map_or(id.as_str(), |p| p.name.as_str())
-            })
+            .map(|id| names.get(id).unwrap_or(id).as_str())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -307,7 +366,7 @@ impl WorkspaceApp {
                 );
                 continue;
             };
-            if !host.options.ssh_tools.port_forwarding {
+            if !host.options.available_ssh_tools().port_forwarding {
                 continue;
             }
             if let Some(node) = self.indexed_saved_ssh_node_for_connection(&host_id, &host)
@@ -361,7 +420,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> Option<NodeId> {
         let host = self.connection_store.get(&host_id)?;
-        if !host.options.ssh_tools.port_forwarding {
+        if !host.options.available_ssh_tools().port_forwarding {
             return None;
         }
         let title = host.name.clone();
@@ -496,7 +555,7 @@ impl WorkspaceApp {
         if *readiness != NodeReadiness::Ready {
             return;
         }
-        if self.ssh_tunnels.active_start_nodes.contains(node) {
+        if self.ssh_tunnels.active_start_nodes.contains_key(node) {
             return;
         }
         let Some(id) = self
@@ -527,11 +586,23 @@ impl WorkspaceApp {
                     .start_saved_tunnel(worker_node, owner, worker_id)
                     .await
             }));
-        self.ssh_tunnels.active_start_nodes.insert(node.clone());
+        let abort = worker.abort_handle();
+        let worker_id = abort.id();
+        self.ssh_tunnels
+            .active_start_nodes
+            .insert(node.clone(), (id.clone(), abort));
         let task_id = id.clone();
         let task = cx.spawn(async move |weak, cx| {
             let outcome = worker.await;
             let _ = weak.update(cx, |this, cx| {
+                if this
+                    .ssh_tunnels
+                    .active_start_nodes
+                    .get(&node)
+                    .is_none_or(|(_, handle)| handle.id() != worker_id)
+                {
+                    return;
+                }
                 this.ssh_tunnels.jobs.remove(&task_id);
                 this.ssh_tunnels.active_start_nodes.remove(&node);
                 match outcome {
@@ -581,11 +652,29 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn ssh_tunnel_policy_disabled(&self, rule: &PersistedForward) -> bool {
-        rule.owner_connection_id
-            .as_deref()
-            .and_then(|id| self.connection_store.get(id))
-            .is_some_and(|profile| !profile.options.ssh_tools.port_forwarding)
+    pub(in crate::workspace) fn catalog_tunnel_statuses(
+        &self,
+    ) -> HashMap<String, super::session_manager::TunnelDisplayStatus> {
+        let registry = self.forwarding_service.registry();
+        let mut statuses = HashMap::new();
+        for id in registry.session_ids() {
+            if let Some(manager) = registry.get(&id) {
+                for rule in manager.list_forwards() {
+                    statuses
+                        .entry(rule.id)
+                        .or_insert_with(|| rule.status.into());
+                }
+            }
+        }
+        for id in self
+            .ssh_tunnels
+            .jobs
+            .keys()
+            .chain(self.ssh_tunnels.pending_starts.values().flatten())
+        {
+            statuses.insert(id.clone(), ForwardStatus::Starting.into());
+        }
+        statuses
     }
 
     pub(in crate::workspace) fn ssh_tunnel_status(&self, id: &str) -> ForwardStatus {
@@ -605,9 +694,8 @@ impl WorkspaceApp {
             .session_ids()
             .into_iter()
             .filter_map(|session| self.forwarding_service.registry().get(&session))
-            .flat_map(|manager| manager.list_forwards())
-            .find(|rule| rule.id == id)
-            .map_or(ForwardStatus::Stopped, |rule| rule.status)
+            .find_map(|manager| manager.rule_status(id))
+            .unwrap_or(ForwardStatus::Stopped)
     }
 
     pub(in crate::workspace) fn stop_ssh_tunnel(

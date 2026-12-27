@@ -114,19 +114,19 @@ impl WorkspaceApp {
         if self.focus_detached_tab_window(tab_id, cx) {
             return;
         }
-        if self.tabs(cx).iter().any(|tab| {
-            tab.id == tab_id
-                && !self
-                    .tab_host
-                    .read(cx)
-                    .is_outside_main_window(self.tab_host.read(cx).container_tab_id(tab.id))
-        }) {
+        let host = self.tab_host.read(cx);
+        if let Some(tab) = host.tab_by_id(tab_id)
+            && !host.is_outside_main_window(host.container_tab_id(tab_id))
+        {
+            if host.active_tab_id() == Some(tab_id)
+                && self.active_content_tab_id(cx) == Some(tab_id)
+            {
+                self.focus_active_tab_keyboard_owner(window, cx);
+                self.reveal_active_tab(window, cx);
+                return;
+            }
             if self.active_tab_id(cx) != Some(tab_id) {
-                let kind = self
-                    .tabs(cx)
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .map(|tab| tab.kind.clone());
+                let kind = &tab.kind;
                 tracing::debug!(
                     previous_tab_id = ?self.active_tab_id(cx),
                     tab_id = ?tab_id,
@@ -142,20 +142,58 @@ impl WorkspaceApp {
                 // on the remote host while the user works elsewhere.
                 self.release_remote_desktop_inputs_for_tab(previous_tab_id, cx);
             }
+            let previous = self.active_tab_id(cx);
             self.set_main_window_active_tab(Some(tab_id), cx);
             self.sync_active_tab_surface(cx);
             self.needs_active_pane_focus = self
                 .active_tab(cx)
                 .is_some_and(|tab| is_terminal_tab_kind(&tab.kind));
-            self.focus_active_tab_keyboard_owner(window, cx);
+            if previous != self.active_tab_id(cx) && self.active_remote_desktop_tab_id(cx).is_none()
+            {
+                self.focus_active_pane_inner(window, cx);
+            } else {
+                self.focus_active_tab_keyboard_owner(window, cx);
+            }
             self.reveal_active_tab(window, cx);
             cx.notify();
         }
     }
 
+    pub(in crate::workspace) fn network_settled(&mut self, cx: &mut Context<Self>) {
+        self.sync_standalone_consoles();
+        for ftp in self.ftp_sessions.values() {
+            ftp.invalidate_browse_socket();
+        }
+        for pane in self.tab_host.read(cx).panes().values() {
+            let terminal = pane.read(cx);
+            if matches!(
+                terminal.session_kind(),
+                oxideterm_terminal::TerminalSessionKind::Mosh
+                    | oxideterm_terminal::TerminalSessionKind::Telnet
+            ) {
+                terminal.shared_session().lock().network_resumed();
+            }
+        }
+    }
+
     pub(in crate::workspace) fn sync_active_tab_surface(&mut self, cx: &mut Context<Self>) {
-        self.workspace_runtime
-            .update(cx, |runtime, cx| runtime.clear_latency_demand(cx));
+        let clients = !self.ftp_sessions.is_empty()
+            || !self.standalone_sftp_sessions.is_empty()
+            || self
+                .tabs(cx)
+                .iter()
+                .any(|t| t.kind == TabKind::RemoteDesktop)
+            || self.tab_host.read(cx).panes().values().any(|p| {
+                matches!(
+                    p.read(cx).session_kind(),
+                    oxideterm_terminal::TerminalSessionKind::Mosh
+                        | oxideterm_terminal::TerminalSessionKind::Telnet
+                )
+            });
+        self.workspace_runtime.update(cx, |runtime, cx| {
+            runtime.observe_network_clients(clients);
+            runtime.clear_latency_demand(cx);
+        });
         self.sync_plugin_overlay_visibility(cx);
         if !self.tabs(cx).iter().any(|tab| {
             tab.kind == TabKind::NotificationCenter
@@ -336,6 +374,13 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn focus_active_pane(&mut self, window: &mut Window, cx: &mut App) {
+        self.focus_active_pane_inner(window, cx);
+        self.sync_active_terminal_metadata_context(cx);
+        self.sync_active_terminal_recording_elapsed_tick(cx);
+        self.sync_active_privilege_prompt_inline_hint(cx);
+    }
+
+    fn focus_active_pane_inner(&mut self, window: &mut Window, cx: &mut App) {
         self.blur_terminal_quick_commands_input(cx);
         self.blur_host_tools_input(cx);
         if self.search.blur() {
@@ -357,9 +402,6 @@ impl WorkspaceApp {
         } else {
             window.focus(&self.focus_handle, cx);
         }
-        self.sync_active_terminal_metadata_context(cx);
-        self.sync_active_terminal_recording_elapsed_tick(cx);
-        self.sync_active_privilege_prompt_inline_hint(cx);
     }
 
     pub(super) fn focus_active_tab_keyboard_owner(
@@ -401,12 +443,12 @@ impl WorkspaceApp {
         if !registered {
             return Err(anyhow::anyhow!("workspace runtime is shutting down"));
         }
+        self.invalidate_tab_affinities(cx);
         if let Some(origin) = self.node_router.runtime_store().discovery_origin(node_id) {
             origin.hand_off_open_request();
         }
-        if let Some(node) = self.ssh_nodes.get_mut(node_id)
-            && !node.terminal_ids.contains(&session_id)
-        {
+        // This registration only receives freshly allocated session IDs.
+        if let Some(node) = self.ssh_nodes.get_mut(node_id) {
             node.terminal_ids.push(session_id);
         }
         self.expanded_ssh_nodes.insert(node_id.clone());
@@ -423,48 +465,68 @@ impl WorkspaceApp {
         session_id: TerminalSessionId,
         cx: &mut Context<Self>,
     ) {
-        // This method is also the shared terminal-session close path for local
-        // panes. Revoke only this session; NodeRouter remains the SSH owner.
-        self.ai.authority.update(cx, |runtime, _cx| {
-            runtime.revoke_terminal_session(session_id);
-        });
-        let forwarding_registry = self.forwarding_service.registry().clone();
-        let forwarding_runtime = self.forwarding_runtime.clone();
-        let forwarding_session_id = session_id.0.to_string();
-        forwarding_runtime.spawn(async move {
-            let _ = forwarding_registry.remove(&forwarding_session_id).await;
-        });
-
+        if self
+            .workspace_runtime
+            .read(cx)
+            .ssh_terminal_node_id(session_id)
+            .is_none()
+            && self
+                .tab_host
+                .read(cx)
+                .terminal_location(session_id)
+                .and_then(|location| self.terminal_kind_for_pane(location.pane_id, cx))
+                != Some(oxideterm_terminal::TerminalSessionKind::SshPty)
+        {
+            return;
+        }
+        if let Some(manager) = self
+            .forwarding_service
+            .registry()
+            .take_session(&session_id.0.to_string())
+        {
+            self.forwarding_runtime.spawn(async move {
+                manager.stop_all().await;
+            });
+        }
+        let batching = self.tab_host.read(cx).closing_batch;
         let node_id = self.workspace_runtime.update(cx, |runtime, cx| {
             let removed = runtime.unregister_ssh_terminal_session(session_id);
-            runtime.sync_background_timers(cx);
+            if !batching {
+                runtime.sync_background_timers(cx);
+            }
             removed
         });
+        if node_id.is_some() {
+            self.invalidate_tab_affinities(cx);
+        }
         // Tauri terminal close only removes the terminal/session mapping.
         // Do not health-probe here: a closed shell channel is not evidence
         // that the node-owned SSH transport died, and probing on the last
         // terminal close can incorrectly drive the node into LinkDown.
         let mut projection_changed = false;
-        for (projected_node_id, node) in &mut self.ssh_nodes {
-            if node_id
-                .as_ref()
-                .is_some_and(|runtime_node_id| runtime_node_id != projected_node_id)
-            {
-                continue;
+        let mut remove = |ids: &mut Vec<TerminalSessionId>| {
+            let terminal_count = ids.len();
+            ids.retain(|id| *id != session_id);
+            projection_changed |= ids.len() != terminal_count;
+        };
+        if let Some(id) = &node_id {
+            if let Some(node) = self.ssh_nodes.get_mut(id) {
+                remove(&mut node.terminal_ids);
             }
-            let terminal_count = node.terminal_ids.len();
-            node.terminal_ids.retain(|id| *id != session_id);
-            projection_changed |= node.terminal_ids.len() != terminal_count;
+        } else {
+            // The runtime mapping may already be gone during teardown.
+            for node in self.ssh_nodes.values_mut() {
+                remove(&mut node.terminal_ids);
+            }
         }
         if projection_changed {
-            self.persist_session_tree_snapshot();
+            self.queue_ssh_open_writes(Vec::new(), true, cx);
         }
         if let Some(node_id) = node_id
-            && self
+            && !self
                 .workspace_runtime
                 .read(cx)
-                .ssh_terminal_session_ids_for_node(&node_id)
-                .is_empty()
+                .has_ssh_terminal_for_node(&node_id)
         {
             self.close_embedded_sftp_for_node(&node_id, cx);
         }
@@ -479,6 +541,17 @@ impl WorkspaceApp {
         let Some(location) = self.tab_host.read(cx).terminal_location(session_id) else {
             return false;
         };
+        if self.active_content_tab_id(cx) == Some(location.tab_id)
+            && self.active_pane_id(cx) == Some(location.pane_id)
+            && !self
+                .tab_host
+                .read(cx)
+                .is_outside_main_window(location.tab_id)
+        {
+            self.focus_active_pane_inner(window, cx);
+            self.reveal_active_tab(window, cx);
+            return true;
+        }
         self.tab_host.update(cx, |host, _| {
             host.set_active_pane(Some(location.tab_id), location.pane_id);
         });
@@ -622,14 +695,8 @@ impl WorkspaceApp {
             self.forwarding.update(cx, |forwarding, cx| {
                 forwarding.untrack_port_profiler(affected_node_id, cx);
             });
-            let forwarding_registry = self.forwarding_service.registry().clone();
-            let forwarding_runtime = self.forwarding_runtime.clone();
-            let forwarding_session_id = self.forwarding_session_id_for_node(affected_node_id);
-            forwarding_runtime.spawn(async move {
-                let _ = forwarding_registry.remove(&forwarding_session_id).await;
-            });
+            self.retire_node_forwarding(affected_node_id, cx);
         }
-
         // Tauri's `disconnectNode` closes tabs by affected nodeId, not just by
         // terminal session id. Keep SFTP/forwards tabs from surviving as orphaned
         // node-scoped surfaces after an explicit disconnect.
@@ -749,10 +816,37 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.tabs(cx).iter().position(|tab| tab.id == tab_id) else {
+        let Some(index) = self.tab_index_by_id(tab_id, cx) else {
             return;
         };
         self.close_tab_at_index(index, window, cx);
+    }
+
+    fn close_tab_batch(&mut self, ids: Vec<TabId>, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.active_tab_id(cx);
+        let count = self.tabs(cx).len();
+        let batch = ids.len() > 1 && !self.tab_host.read(cx).closing_batch;
+        if batch {
+            self.tab_host
+                .update(cx, |host, _| host.closing_batch = true);
+        }
+        // Each close still runs its own guards, lease release and animation.
+        for id in ids {
+            self.close_tab_by_id(id, window, cx);
+        }
+        if batch {
+            let removed = self.tabs(cx).len() < count;
+            if removed {
+                self.remove_empty_workspace_tabs(Some(window), cx);
+            }
+            self.tab_host
+                .update(cx, |host, _| host.closing_batch = false);
+            if removed {
+                self.workspace_runtime
+                    .update(cx, |runtime, cx| runtime.sync_background_timers(cx));
+                self.sync_after_tab_removal(previous, self.active_tab_id(cx), Some(window), cx);
+            }
+        }
     }
 
     pub(in crate::workspace) fn request_close_other_tabs_or_active_pane(
@@ -868,6 +962,33 @@ impl WorkspaceApp {
         }
     }
 
+    pub(in crate::workspace) fn request_close_other_panes(
+        &mut self,
+        tab_id: TabId,
+        panes: Vec<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_close_confirmation_enabled()
+            && panes.iter().any(|&pane| {
+                self.terminal_kind_for_pane(pane, cx)
+                    == Some(oxideterm_terminal::TerminalSessionKind::SshPty)
+            })
+        {
+            self.skip_future_ssh_close_confirmations = false;
+            self.tab_host.update(cx, |host, cx| {
+                host.open_close_confirm(TabCloseConfirm::SshPanes { tab_id, panes }, cx)
+            });
+            cx.notify();
+        } else {
+            self.request_local_terminal_close_check(
+                LocalTerminalCloseCheck::Panes { tab_id, panes },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn request_local_terminal_close_check(
         &mut self,
         request: LocalTerminalCloseCheck,
@@ -880,14 +1001,16 @@ impl WorkspaceApp {
             let tab_host = self.tab_host.read(cx);
             tab_ids
                 .iter()
-                .filter_map(|tab_id| self.tabs(cx).iter().find(|tab| tab.id == *tab_id))
+                .filter_map(|tab_id| tab_host.tab_by_id(*tab_id))
                 .filter_map(|tab| tab.root_pane.as_ref())
                 .flat_map(|root_pane| {
                     let mut pane_ids = Vec::new();
                     root_pane.collect_pane_ids(&mut pane_ids);
                     pane_ids
                 })
-                .filter(|pane| !matches!(request, LocalTerminalCloseCheck::Pane {pane_id,..} if pane_id != *pane) && seen_panes.insert(*pane))
+                .filter(|pane| !matches!(request, LocalTerminalCloseCheck::Pane {pane_id,..} if pane_id != *pane)
+                    && !matches!(&request,LocalTerminalCloseCheck::Panes{panes,..} if !panes.contains(pane))
+                    && seen_panes.insert(*pane))
                 .filter_map(|pane_id| {
                     let pane = tab_host.panes().get(&pane_id)?.read(cx);
                     if pane.session_kind() != oxideterm_terminal::TerminalSessionKind::LocalPty {
@@ -906,6 +1029,9 @@ impl WorkspaceApp {
             // Preserve immediate close behavior when the selected tabs do not own a live local
             // terminal pane; there is no process state that needs a background refresh.
             match request {
+                LocalTerminalCloseCheck::Panes { tab_id, panes } => {
+                    self.close_other_panes(tab_id, panes, window, cx)
+                }
                 LocalTerminalCloseCheck::Pane { tab_id, pane_id } => {
                     self.close_terminal_pane_in_tab(tab_id, pane_id, window, cx)
                 }
@@ -913,9 +1039,7 @@ impl WorkspaceApp {
                     self.close_tab_by_id(tab_id, window, cx);
                 }
                 LocalTerminalCloseCheck::Batch { tab_ids } => {
-                    for tab_id in tab_ids {
-                        self.close_tab_by_id(tab_id, window, cx);
-                    }
+                    self.close_tab_batch(tab_ids, window, cx);
                 }
             }
             return;
@@ -942,6 +1066,19 @@ impl WorkspaceApp {
         }
 
         match completion.request {
+            LocalTerminalCloseCheck::Panes { tab_id, panes } => {
+                if completion.has_foreground_child {
+                    self.tab_host.update(cx, |host, cx| {
+                        host.open_close_confirm(
+                            TabCloseConfirm::LocalChildPanes { tab_id, panes },
+                            cx,
+                        )
+                    });
+                    cx.notify();
+                } else {
+                    self.close_other_panes(tab_id, panes, window, cx);
+                }
+            }
             LocalTerminalCloseCheck::Pane { tab_id, pane_id } => {
                 if completion.has_foreground_child {
                     self.tab_host.update(cx, |host, cx| {
@@ -976,9 +1113,7 @@ impl WorkspaceApp {
                     });
                     cx.notify();
                 } else {
-                    for tab_id in tab_ids {
-                        self.close_tab_by_id(tab_id, window, cx);
-                    }
+                    self.close_tab_batch(tab_ids, window, cx);
                 }
             }
         }
@@ -1005,6 +1140,7 @@ impl WorkspaceApp {
                 && matches!(
                     &confirm,
                     TabCloseConfirm::Single { .. }
+                        | TabCloseConfirm::SshPanes { .. }
                         | TabCloseConfirm::SshPane { .. }
                         | TabCloseConfirm::Other { .. }
                 )
@@ -1054,6 +1190,14 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         match confirm {
+            TabCloseConfirm::SshPanes { tab_id, panes } => self.request_local_terminal_close_check(
+                LocalTerminalCloseCheck::Panes { tab_id, panes },
+                window,
+                cx,
+            ),
+            TabCloseConfirm::LocalChildPanes { tab_id, panes } => {
+                self.close_other_panes(tab_id, panes, window, cx)
+            }
             TabCloseConfirm::SshPane { tab_id, pane_id }
             | TabCloseConfirm::LocalChildPane { tab_id, pane_id } => {
                 self.close_terminal_pane_in_tab(tab_id, pane_id, window, cx)
@@ -1079,9 +1223,7 @@ impl WorkspaceApp {
                 );
             }
             TabCloseConfirm::LocalChildProcessBatch { tab_ids } => {
-                for tab_id in tab_ids {
-                    self.close_tab_by_id(tab_id, window, cx);
-                }
+                self.close_tab_batch(tab_ids, window, cx);
             }
         }
     }
@@ -1212,6 +1354,7 @@ impl WorkspaceApp {
         } = transition;
         self.close_plugin_connection_tab(tab.id, cx);
         if tab.kind == TabKind::Settings {
+            self.finish_settings_slider_drag(cx);
             if self
                 .settings_workspace
                 .read(cx)
@@ -1264,7 +1407,7 @@ impl WorkspaceApp {
             .authority
             .update(cx, |runtime, _cx| runtime.revoke_app_surface(tab.id));
         self.apply_tab_mount_cleanup(mount_cleanup, window.as_deref_mut(), cx);
-        self.sync_host_tools_lifecycle(false, cx);
+        let batching = self.tab_host.read(cx).closing_batch;
         if self
             .tab_context_menu
             .as_ref()
@@ -1309,6 +1452,7 @@ impl WorkspaceApp {
                     self.ssh_registry
                         .release(&runtime.connection_id, &runtime.consumer);
                 }
+                self.session_retention.ftp_routes.remove(&endpoint_id);
                 self.ftp_sessions.remove(&endpoint_id);
                 self.container_file_sessions.remove(&endpoint_id);
             }
@@ -1334,23 +1478,42 @@ impl WorkspaceApp {
             root_pane.collect_session_ids(&mut session_ids);
         }
         for session_id in session_ids {
-            self.standalone_connections.release_surface(
-                standalone_connections::StandaloneConnectionSurface::Terminal(session_id),
-            );
-            self.release_public_mcp_terminal_for_closed_session(session_id, cx);
-            self.close_sftp_console_for_session(session_id);
-            self.serial_terminal_configs.remove(&session_id);
-            self.telnet_terminal_profile_ids.remove(&session_id);
-            self.terminal_saved_connection_refs.remove(&session_id);
-            self.clear_terminal_trigger_session_overrides(session_id);
-            self.unregister_ssh_terminal_session(session_id, cx);
+            self.release_terminal_session(session_id, cx);
         }
         for pane_id in pane_ids {
             self.close_terminal_pane(&pane_id, cx);
         }
 
+        if !batching {
+            self.sync_after_tab_removal(
+                previous_active_tab_id,
+                next_active_tab_id,
+                window.as_deref_mut(),
+                cx,
+            );
+        }
+        if let Some(exiting_visual) = exiting_visual {
+            self.begin_tab_visual_exit(exiting_visual, cx);
+        }
+        if !batching {
+            self.remove_empty_workspace_tabs(window, cx);
+        }
+    }
+
+    fn sync_after_tab_removal(
+        &mut self,
+        previous_active_tab_id: Option<TabId>,
+        next_active_tab_id: Option<TabId>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_collapsed_workspace_tabs(cx);
         self.sync_session_retention(cx);
+        let host = self.tab_host.read(cx);
+        if host.synced_main_tabs == [host.group_selection(false), host.group_selection(true)] {
+            // Otherwise the visible-tab transition below already updates these consumers.
+            self.sync_host_tools_lifecycle(false, cx);
+        }
         self.apply_main_window_active_tab_change(previous_active_tab_id, next_active_tab_id, cx);
         self.sync_active_tab_surface(cx);
         self.needs_active_pane_focus = self
@@ -1358,13 +1521,18 @@ impl WorkspaceApp {
             .is_some_and(|tab| is_terminal_tab_kind(&tab.kind));
         // A closed shell has no window to focus. The surviving main window
         // observes the session change and consumes needs_active_pane_focus.
-        if let Some(window) = window.as_deref_mut() {
+        if let Some(window) = window {
             self.focus_active_pane(window, cx);
             self.reveal_active_tab(window, cx);
         }
-        if let Some(exiting_visual) = exiting_visual {
-            self.begin_tab_visual_exit(exiting_visual, cx);
-        }
+        cx.notify();
+    }
+
+    fn remove_empty_workspace_tabs(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let empty = self
             .tabs(cx)
             .iter()
@@ -1380,7 +1548,6 @@ impl WorkspaceApp {
                 self.finish_tab_removal(transition, None, window.as_deref_mut(), cx);
             }
         }
-        cx.notify();
     }
 
     pub(super) fn tab_exit_visual(
@@ -1473,7 +1640,7 @@ impl WorkspaceApp {
     }
 
     fn tab_belongs_to_node(&self, tab: &Tab, node_id: &NodeId, cx: &App) -> bool {
-        self.tab_affinities(tab.id, cx)
+        self.tab_affinities(tab, cx)
             .contains(&TabAffinity::Ssh(node_id.clone()))
     }
 
@@ -1613,8 +1780,7 @@ impl WorkspaceApp {
         title
     }
 
-    pub(in crate::workspace) fn tab_tooltip_title(&self, tab: &Tab) -> String {
-        let display = self.tab_display_title(tab);
+    pub(in crate::workspace) fn tab_tooltip_title(&self, tab: &Tab, display: &str) -> String {
         match tab.kind {
             TabKind::Sftp => {
                 let prefix = self
@@ -1644,7 +1810,7 @@ impl WorkspaceApp {
             }
             TabKind::Ide => format!("IDE · {display}"),
             TabKind::Forwards => format!("{} · {display}", self.i18n.t("forwards.table.title")),
-            _ => display,
+            _ => display.to_owned(),
         }
     }
 

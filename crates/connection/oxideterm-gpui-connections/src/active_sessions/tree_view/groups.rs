@@ -29,6 +29,7 @@ impl SessionTree<'_> {
         let in_selection = member_target
             .as_ref()
             .is_some_and(|target| self.active_sessions.selection.selected.contains(target));
+        let show_bar = self.show_batch_selection_bar(in_selection);
         let default_expanded = !group.user_level;
 
         let expand = Disclosure::Group {
@@ -45,16 +46,34 @@ impl SessionTree<'_> {
             connection_name: group.connection_name.as_deref(),
             expanded,
             focused,
-            selected: in_selection,
+            selected: show_bar,
             privacy_mode: self.privacy_mode,
         }
         .render(self.tokens, self.i18n, move |_, window, cx| {
             dispatch(SessionRequest::Expand(chevron.clone()), window, cx);
             cx.stop_propagation();
         });
+        let single_member_menu = (group.user_level && group.members.len() == 1).then(|| {
+            let member = &group.members[0];
+            self.ssh_node_menu_target(
+                &member.node_id,
+                member.saved_connection_id.as_deref(),
+                member.node_view.status(),
+                cx,
+            )
+        });
+        let single_member_actions = single_member_menu.as_ref().and_then(|target| {
+            self.render_ssh_hover_actions(&format!("session-group-{}", node_id.0), target.clone())
+        });
         let header = header
+            .when_some(single_member_actions, |header, actions| {
+                header.child(actions)
+            })
             .on_click(self.click(member_target, Some(expand)))
-            .on_mouse_down(MouseButton::Right, self.menu(None))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.menu(single_member_menu.unwrap_or(SessionContextMenuTarget::Empty)),
+            )
             .into_any_element();
 
         if !group.user_level {
@@ -72,7 +91,7 @@ impl SessionTree<'_> {
             &group.members,
             |member, depth, rails| {
                 let label = (group.members.len() > 1)
-                    .then(|| self.render_session_group_member_label(member));
+                    .then(|| self.render_session_group_member_label(member, cx));
                 let options = self.session_node_option_items(
                     &member.node_id,
                     &member.node_view,
@@ -109,7 +128,11 @@ impl SessionTree<'_> {
         Some(endpoints.join(" → "))
     }
 
-    fn render_session_group_member_label(&self, member: &ActiveSessionSidebarRow) -> AnyElement {
+    fn render_session_group_member_label(
+        &self,
+        member: &ActiveSessionSidebarRow,
+        cx: &App,
+    ) -> AnyElement {
         let mono_font_family = settings_mono_font_family(self.settings);
         let route = self.session_group_member_route(member).map(|r| {
             if self.privacy_mode {
@@ -149,22 +172,34 @@ impl SessionTree<'_> {
             .selection
             .selected
             .contains(&member_target);
+        let show_bar = self.show_batch_selection_bar(in_selection);
         let owns_active_tab = self.focus.owns(&member.node_id);
         let enter = self.active_sessions.dispatch.clone();
         let leave = enter.clone();
+        let menu_target = self.ssh_node_menu_target(
+            &member.node_id,
+            member.saved_connection_id.as_deref(),
+            member.node_view.status(),
+            cx,
+        );
+        let trailing_actions = self.render_ssh_hover_actions(
+            &format!("session-member-{}", member.node_id.0),
+            menu_target.clone(),
+        );
         MemberLabel {
             id: &member.node_id.0,
             member_title,
             member_port_text,
             route,
             mono_font_family,
-            in_selection,
+            in_selection: show_bar,
             owns_active_tab,
             dot_color: self
                 .session_node_status(member.node_view.status())
                 .dot_color,
         }
         .render(self.tokens)
+        .when_some(trailing_actions, |row, actions| row.child(actions))
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
             enter(
                 SessionRequest::Tooltip(tooltip_id.clone(), tooltip.clone(), event.position),
@@ -178,6 +213,7 @@ impl SessionTree<'_> {
             }
         })
         .on_click(self.click(Some(member_target), None))
+        .on_mouse_down(MouseButton::Right, self.menu(menu_target))
         .into_any_element()
     }
 }

@@ -59,6 +59,22 @@ pub fn set_osc52_clipboard(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.osc52_clipboard = value;
 }
 
+pub fn set_osc_png_read(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_png_read = value;
+}
+
+pub fn set_osc_png_write(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_png_write = value;
+}
+
+pub fn set_local_resume(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.local_resume = value;
+}
+
+pub fn set_osc_notifications(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_notifications = value;
+}
+
 pub fn set_osc52_clipboard_read(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.osc52_clipboard_read = value;
 }
@@ -353,6 +369,31 @@ pub fn built_in_theme_exists(id: &str) -> bool {
     BUILT_IN_THEMES.iter().any(|theme| theme.id == id)
 }
 
+pub(crate) struct BuiltInThemeOrder {
+    pub by_name: Vec<&'static str>,
+    pub oxide: Vec<&'static str>,
+    pub classic: Vec<&'static str>,
+}
+
+pub(crate) static BUILT_IN_THEME_ORDER: std::sync::LazyLock<BuiltInThemeOrder> =
+    std::sync::LazyLock::new(|| {
+        let mut by_name: Vec<_> = BUILT_IN_THEMES.iter().map(|theme| theme.id).collect();
+        by_name.sort_unstable();
+        BuiltInThemeOrder {
+            oxide: OXIDE_THEME_IDS
+                .iter()
+                .copied()
+                .filter(|id| built_in_theme_exists(id))
+                .collect(),
+            classic: by_name
+                .iter()
+                .copied()
+                .filter(|id| !is_oxide_theme(id))
+                .collect(),
+            by_name,
+        }
+    });
+
 pub fn set_terminal_scrollback(settings: &mut PersistedSettings, value: i64) {
     settings.terminal.scrollback = value;
 }
@@ -394,12 +435,7 @@ pub fn sftp_directory_parallelism_options() -> &'static [i64] {
 }
 
 pub fn sftp_transfer_count_label(i18n: &I18n, count: i64) -> String {
-    let key = if count == 1 {
-        "settings_view.sftp.transfer_count_one"
-    } else {
-        "settings_view.sftp.transfer_count_other"
-    };
-    i18n.t(key).replace("{{count}}", &count.to_string())
+    i18n.t_count("settings_view.sftp.transfer_count", count.max(0) as u64)
 }
 
 pub fn set_reconnect_enabled(settings: &mut PersistedSettings, value: bool) {
@@ -663,15 +699,20 @@ pub fn settings_slider_anchor_id(slider: SettingsSlider) -> SelectAnchorId {
     }
 }
 
-pub fn language_options() -> [Language; 11] {
+pub fn language_options() -> [Language; 16] {
     [
         Language::De,
         Language::En,
         Language::EsEs,
         Language::FrFr,
+        Language::Id,
         Language::It,
         Language::Ko,
+        Language::Pl,
         Language::PtBr,
+        Language::Ru,
+        Language::Tr,
+        Language::Uk,
         Language::Vi,
         Language::Ja,
         Language::ZhCn,

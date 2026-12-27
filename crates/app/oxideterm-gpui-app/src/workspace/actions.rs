@@ -5,8 +5,9 @@ use gpui::EntityInputHandler;
 use oxideterm_gpui_editor::{EditorContextMenuLabels, TextEditorView};
 use oxideterm_gpui_terminal::{TerminalSearchAction, TerminalSearchBar};
 use oxideterm_quick_commands::{
-    PreparedQuickCommand, QuickCommand, QuickCommandRisk, QuickCommandTargetContext,
-    classify_command_risk as classify_quick_command_risk, prepare_quick_command,
+    PreparedQuickCommand, QuickCommand, QuickCommandContextNeeds, QuickCommandRisk,
+    QuickCommandTargetContext, classify_command_risk as classify_quick_command_risk,
+    prepare_quick_command_draft,
 };
 use oxideterm_terminal::TerminalSessionKind;
 use zeroize::Zeroizing;
@@ -1263,6 +1264,8 @@ impl WorkspaceApp {
         }
         self.privacy_mode = !self.privacy_mode;
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
+        self.command_palette
+            .update(cx, |model, cx| model.invalidate_display(cx));
         self.connections
             .session_manager
             .update(cx, |_, cx| cx.notify());
@@ -1400,7 +1403,7 @@ impl WorkspaceApp {
         );
     }
 
-    pub(super) fn dispatch_registered_keybinding(
+    pub(super) fn dispatch_workspace_keybinding(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -1410,7 +1413,9 @@ impl WorkspaceApp {
             &event.keystroke,
             &self.settings_store.settings().keybindings.overrides,
         ) else {
-            return false;
+            // A reserved built-in combination must not reach plugins even
+            // when the terminal needs to receive the key unchanged.
+            return self.dispatch_runtime_plugin_keybinding(event, cx);
         };
 
         let terminal_active = self.keyboard_content_tab(cx).is_some_and(|tab| {
@@ -1444,17 +1449,6 @@ impl WorkspaceApp {
         }
 
         self.dispatch_keybinding_action(&definition.id, window, cx)
-    }
-
-    pub(super) fn registered_keybinding_matches(&self, event: &KeyDownEvent) -> bool {
-        // Tauri's capture dispatcher checks built-in actions before plugin
-        // keybindings. Even when terminal gating lets the key pass through, the
-        // plugin layer must not steal a built-in combo.
-        crate::keybindings::matched_action_for_keystroke(
-            &event.keystroke,
-            &self.settings_store.settings().keybindings.overrides,
-        )
-        .is_some()
     }
 
     pub(super) fn dispatch_keybinding_action(
@@ -1925,10 +1919,7 @@ impl WorkspaceApp {
             return;
         }
 
-        if self.ai_sidebar_visible()
-            && (self.ai.state.read(cx).chat_ui().input_focused
-                || self.ai.state.read(cx).model_selector_search_focused())
-        {
+        if self.ai_sidebar_visible() && self.ai.state.read(cx).sidebar_keyboard_target_focused() {
             let _ = self.handle_ai_sidebar_key(event, cx);
             return;
         }
@@ -2938,7 +2929,9 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         self.retain_live_terminal_broadcast_targets(cx);
-        let target_contexts = self.quick_command_target_contexts(cx);
+        // Immediate commands cannot contain substitutions. Gather dynamic values only in the dialog.
+        let target_contexts =
+            self.quick_command_target_contexts(QuickCommandContextNeeds::default(), cx);
         let global_confirmation = self
             .settings_store
             .settings()
@@ -2952,6 +2945,7 @@ impl WorkspaceApp {
             self.terminal.update(cx, |terminal, _cx| {
                 terminal.quick_commands.request_execution(command.clone())
             });
+            self.notify_quick_commands_views(cx);
             cx.notify();
             return;
         };
@@ -2960,17 +2954,21 @@ impl WorkspaceApp {
 
     pub(super) fn quick_command_target_contexts(
         &self,
+        needs: QuickCommandContextNeeds,
         cx: &mut Context<Self>,
     ) -> Vec<(PaneId, QuickCommandTargetContext)> {
         let Some(active_pane_id) = self.active_pane_id(cx) else {
             return Vec::new();
         };
         let mut result = Vec::new();
-        if let Some(context) = self.quick_command_context_for_pane(active_pane_id, cx) {
+        if let Some(context) = self.quick_command_execution_context(active_pane_id, needs, cx) {
             result.push((active_pane_id, context));
         }
+        let mut batch = execution::BatchLookup::default();
         self.visit_broadcast_targets(active_pane_id, cx, |id, session| {
-            if let Some(context) = self.quick_command_context_for_session(id, session, cx) {
+            if let Some(context) =
+                self.quick_command_context_for_session(id, session, needs, Some(&mut batch), cx)
+            {
                 result.push((id, context));
             }
         });
@@ -2982,42 +2980,86 @@ impl WorkspaceApp {
         pane_id: PaneId,
         cx: &App,
     ) -> Option<QuickCommandTargetContext> {
-        self.quick_command_context_for_session(pane_id, self.session_id_for_pane(pane_id, cx), cx)
+        self.quick_command_execution_context(pane_id, QuickCommandContextNeeds::default(), cx)
+    }
+
+    pub(super) fn quick_command_execution_context(
+        &self,
+        pane_id: PaneId,
+        needs: QuickCommandContextNeeds,
+        cx: &App,
+    ) -> Option<QuickCommandTargetContext> {
+        self.quick_command_context_for_session(
+            pane_id,
+            self.session_id_for_pane(pane_id, cx),
+            needs,
+            None,
+            cx,
+        )
     }
 
     fn quick_command_context_for_session(
         &self,
         pane_id: PaneId,
         session: Option<TerminalSessionId>,
+        needs: QuickCommandContextNeeds,
+        batch: Option<&mut execution::BatchLookup>,
         cx: &App,
     ) -> Option<QuickCommandTargetContext> {
         let host = self.tab_host.read(cx);
         let pane = host.panes().get(&pane_id)?.read(cx);
-        let group = self.terminal.read(cx).broadcast.target_group_name(
-            pane_id,
-            &self.settings_store.settings().terminal.broadcast_groups,
-        );
-        if let Some(instance) = session
+        let group = if needs.group
+            && let Some(batch) = batch.as_ref()
+        {
+            self.terminal
+                .read(cx)
+                .broadcast
+                .sync_groups()
+                .member(pane_id)
+                .and_then(|m| m.group)
+                .and_then(|id| batch.group_name(id, self.terminal_broadcast_groups()))
+        } else if needs.group {
+            self.terminal.read(cx).broadcast.target_group_name(
+                pane_id,
+                &self.settings_store.settings().terminal.broadcast_groups,
+            )
+        } else {
+            None
+        };
+        let mut context = if let Some(instance) = session
             .and_then(|id| host.local_sessions.get(&id))
             .filter(|instance| instance.discovery.is_some())
         {
-            return self
+            if !self
                 .plugin_entity
                 .read(cx)
                 .discovery_terminal_is_live(&pane.shared_session())
-                .then(|| targets::provider_context(pane_id, pane, &instance.title, group));
+            {
+                return None;
+            }
+            targets::provider_context(pane_id, &instance.title, group)
+        } else {
+            if !self.discovery_session_allows_target(pane_id, session, cx) {
+                return None;
+            }
+            let mut context = targets::quick_command_context(
+                batch,
+                pane_id,
+                pane,
+                group,
+                self.ssh_target_label(session, cx),
+                session.and_then(|id| self.terminal_saved_connection_refs.get(&id)),
+                &self.connection_store,
+            );
+            if needs.cwd {
+                context.values.cwd = pane.current_working_directory().map(Zeroizing::new);
+            }
+            context
+        };
+        if needs.selection {
+            context.values.selection = pane.selected_text_snapshot().map(Zeroizing::new);
         }
-        if !self.discovery_session_allows_target(pane_id, session, cx) {
-            return None;
-        }
-        Some(targets::quick_command_context(
-            pane_id,
-            pane,
-            group,
-            self.ssh_target_label(session, cx),
-            session.and_then(|id| self.terminal_saved_connection_refs.get(&id)),
-            &self.connection_store,
-        ))
+        Some(context)
     }
 
     pub(super) fn confirm_quick_command_execution(
@@ -3025,30 +3067,31 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(needs) = self
+            .terminal
+            .read(cx)
+            .quick_commands
+            .pending_execution
+            .as_ref()
+            .map(|run| QuickCommandContextNeeds::for_template(&run.command.command))
+        else {
+            return;
+        };
+        let target_contexts = self.quick_command_target_contexts(needs, cx);
         let Some(execution) = self
             .terminal
             .read(cx)
             .quick_commands
             .pending_execution
-            .clone()
+            .as_ref()
         else {
             return;
         };
-        let parameter_values = execution
-            .command
-            .parameters
-            .iter()
-            .zip(execution.parameter_values)
-            .map(|(parameter, value)| (parameter.name.clone(), value))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let target_contexts = self.quick_command_target_contexts(cx);
-        let contexts = target_contexts
-            .iter()
-            .map(|(_, context)| context.clone())
-            .collect::<Vec<_>>();
-        if let Ok(prepared) =
-            prepare_quick_command(&execution.command, &contexts, &parameter_values)
-        {
+        if let Ok(prepared) = prepare_quick_command_draft(
+            &execution.command,
+            target_contexts.iter().map(|(_, context)| context),
+            &execution.parameter_values,
+        ) {
             self.execute_prepared_quick_command(prepared, &target_contexts, window, cx);
         }
     }
@@ -3171,6 +3214,118 @@ impl WorkspaceApp {
         self.stop_session_log(pane, cx);
     }
 
+    pub(super) fn open_terminal_session_log_viewer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use oxideterm_gpui_terminal_tools::session_logs::{
+            SessionLogManagerView, SessionLogViewerFrame, SessionLogViewerRequest,
+        };
+        self.dismiss_terminal_recording_menu();
+        let log_root = settings::terminal_session_log_root_directory(
+            self.settings_store.path(),
+            self.settings_store
+                .settings()
+                .terminal
+                .session_log
+                .directory
+                .as_deref(),
+        );
+        let preferred_file = self.active_terminal_session_log_status(cx).path;
+        let viewer = if let Some(existing) = self.terminal.read(cx).session_log_viewer() {
+            existing
+        } else {
+            let owner = cx.entity().downgrade();
+            let frame_owner = owner.clone();
+            let view = cx.new(|cx| {
+                SessionLogManagerView::new(
+                    move |cx| {
+                        let owner = frame_owner.upgrade()?;
+                        let app = owner.read(cx);
+                        let settings = app.settings_store.settings();
+                        Some(SessionLogViewerFrame {
+                            tokens: app.tokens,
+                            i18n: app.i18n.clone(),
+                            mono_font: settings_mono_font_family(settings),
+                            font_size: settings.terminal.font_size as f32,
+                            log_root: settings::terminal_session_log_root_directory(
+                                app.settings_store.path(),
+                                settings.terminal.session_log.directory.as_deref(),
+                            ),
+                        })
+                    },
+                    move |request, _window, cx| {
+                        let _ = owner.update(cx, |app, cx| match request {
+                            SessionLogViewerRequest::Close => {
+                                app.close_terminal_session_log_viewer(cx);
+                            }
+                            SessionLogViewerRequest::OpenExternal(path) => {
+                                if settings::open_path_external(&path).is_err() {
+                                    app.push_workspace_notice(
+                                        TerminalNotice {
+                                            title: app.i18n.t("terminal.session_log.open_failed"),
+                                            description: None,
+                                            status_text: None,
+                                            progress: None,
+                                            variant: TerminalNoticeVariant::Error,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            SessionLogViewerRequest::OpenFolder(directory) => {
+                                let result = fs::create_dir_all(&directory)
+                                    .and_then(|()| settings::open_path_external(&directory));
+                                if result.is_err() {
+                                    app.push_workspace_notice(
+                                        TerminalNotice {
+                                            title: app.i18n.t("terminal.session_log.open_failed"),
+                                            description: None,
+                                            status_text: None,
+                                            progress: None,
+                                            variant: TerminalNoticeVariant::Error,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            SessionLogViewerRequest::Copied => {
+                                app.push_command_palette_toast(
+                                    app.i18n.t("terminal.session_log.copied"),
+                                    None,
+                                    TerminalNoticeVariant::Success,
+                                    cx,
+                                );
+                            }
+                        });
+                    },
+                    cx,
+                )
+            });
+            self.terminal.update(cx, |terminal, _| {
+                terminal.session_log_viewer = Some(view.clone());
+            });
+            view
+        };
+        viewer.update(cx, |view, cx| {
+            view.open(log_root, preferred_file, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn close_terminal_session_log_viewer(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.terminal.read(cx).session_log_viewer() {
+            let closed = view.update(cx, |view, cx| view.close(cx));
+            if closed {
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn open_active_terminal_session_log(&mut self, cx: &mut Context<Self>) {
         self.dismiss_terminal_recording_menu();
         let Some(pane) = self.active_pane(cx) else {
@@ -3287,21 +3442,27 @@ impl WorkspaceApp {
 
     pub(super) fn pause_active_terminal_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.active_pane(cx) {
-            let _ = pane.update(cx, |pane, cx| pane.pause_recording(cx));
+            if !pane.update(cx, |pane, cx| pane.pause_recording(cx)) {
+                self.capture_failure(cx);
+            }
         }
         cx.notify();
     }
 
     pub(super) fn resume_active_terminal_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.active_pane(cx) {
-            let _ = pane.update(cx, |pane, cx| pane.resume_recording(cx));
+            if !pane.update(cx, |pane, cx| pane.resume_recording(cx)) {
+                self.capture_failure(cx);
+            }
         }
         cx.notify();
     }
 
     pub(super) fn discard_active_terminal_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.active_pane(cx) {
-            let _ = pane.update(cx, |pane, cx| pane.discard_recording(cx));
+            if !pane.update(cx, |pane, cx| pane.discard_recording(cx)) {
+                self.capture_failure(cx);
+            }
         }
         cx.notify();
     }
@@ -3373,17 +3534,7 @@ impl WorkspaceApp {
         false
     }
 
-    pub(super) fn terminal_broadcast_target_panes(
-        &self,
-        source_pane_id: PaneId,
-        cx: &App,
-    ) -> Vec<PaneId> {
-        let mut result = Vec::new();
-        self.visit_broadcast_targets(source_pane_id, cx, |id, _| result.push(id));
-        result
-    }
-
-    fn visit_broadcast_targets(
+    pub(in crate::workspace) fn visit_broadcast_targets(
         &self,
         source_pane_id: PaneId,
         cx: &App,
@@ -3412,6 +3563,17 @@ impl WorkspaceApp {
         });
     }
 
+    pub(in crate::workspace) fn terminal_target_label(
+        &self,
+        session: Option<TerminalSessionId>,
+        pane: &gpui::Entity<TerminalPane>,
+        cx: &App,
+    ) -> String {
+        self.ssh_target_label(session, cx)
+            .map(|node| node.label())
+            .unwrap_or_else(|| pane.read(cx).title().to_string())
+    }
+
     pub(in crate::workspace) fn terminal_broadcast_entries(
         &self,
         cx: &App,
@@ -3422,10 +3584,7 @@ impl WorkspaceApp {
             let Some(pane) = tab_host.panes().get(&pane_id) else {
                 return;
             };
-            let label = self
-                .ssh_target_label(session, cx)
-                .map(|node| node.label())
-                .unwrap_or_else(|| pane.read(cx).title().to_string());
+            let label = self.terminal_target_label(session, pane, cx);
             let saved_connection = session
                 .and_then(|id| self.terminal_saved_connection_refs.get(&id))
                 .map(terminal_broadcast_target_ref);

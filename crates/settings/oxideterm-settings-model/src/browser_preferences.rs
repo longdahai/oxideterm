@@ -120,6 +120,8 @@ struct Appearance {
     manual_scheme: Option<AppearanceScheme>,
     follow_system_appearance: bool,
     system_themes: SystemThemeSettings,
+    #[serde(default)]
+    ui_style: UiStyle,
     ui_density: UiDensity,
     ui_font_family: String,
     ui_font_size: i64,
@@ -128,6 +130,8 @@ struct Appearance {
     animation_speed: AnimationSpeed,
     app_icon: AppIconVariant,
     zen_mode_keep_tabbar: bool,
+    #[serde(default)]
+    dim_inactive_panes: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +211,8 @@ impl Default for CommandBar {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Rails {
     #[serde(default)]
+    hidden_toolbar_items: HiddenToolbarItems,
+    #[serde(default)]
     navigation_hidden: bool,
     #[serde(default)]
     tools_hidden: bool,
@@ -269,6 +275,7 @@ impl BrowserPreferences {
                 manual_scheme: settings.appearance.manual_scheme,
                 follow_system_appearance: settings.appearance.follow_system_appearance,
                 system_themes: settings.appearance.system_themes.clone(),
+                ui_style: settings.appearance.ui_style,
                 ui_density: settings.appearance.ui_density,
                 ui_font_family: settings.appearance.ui_font_family.clone(),
                 ui_font_size: settings.appearance.ui_font_size,
@@ -277,6 +284,7 @@ impl BrowserPreferences {
                 animation_speed: settings.appearance.animation_speed,
                 app_icon: settings.appearance.app_icon,
                 zen_mode_keep_tabbar: settings.appearance.zen_mode_keep_tabbar,
+                dim_inactive_panes: settings.appearance.dim_inactive_panes,
             },
             wallpaper: WallpaperSettings::capture(&settings.terminal),
             terminal: Terminal {
@@ -312,6 +320,7 @@ impl BrowserPreferences {
                 command_bar: CommandBar::from(&settings.terminal.command_bar),
             },
             sidebar_ui: Rails {
+                hidden_toolbar_items: settings.sidebar_ui.hidden_toolbar_items.clone(),
                 navigation_hidden: settings.sidebar_ui.navigation_hidden,
                 tools_hidden: settings.sidebar_ui.tools_hidden,
                 navigation_floating: settings.sidebar_ui.navigation_floating,
@@ -345,6 +354,7 @@ impl BrowserPreferences {
         settings.appearance.manual_scheme = self.appearance.manual_scheme;
         settings.appearance.follow_system_appearance = self.appearance.follow_system_appearance;
         settings.appearance.system_themes = self.appearance.system_themes;
+        settings.appearance.ui_style = self.appearance.ui_style;
         settings.appearance.ui_density = self.appearance.ui_density;
         settings.appearance.ui_font_family = self.appearance.ui_font_family;
         settings.appearance.ui_font_size = self.appearance.ui_font_size;
@@ -353,6 +363,7 @@ impl BrowserPreferences {
         settings.appearance.animation_speed = self.appearance.animation_speed;
         settings.appearance.app_icon = self.appearance.app_icon;
         settings.appearance.zen_mode_keep_tabbar = self.appearance.zen_mode_keep_tabbar;
+        settings.appearance.dim_inactive_panes = self.appearance.dim_inactive_panes;
         if let Some(wallpaper) = &self.wallpaper {
             settings.terminal.background_image = Some(wallpaper.image.key());
             settings.terminal.background_scope = wallpaper.scope;
@@ -414,6 +425,7 @@ impl BrowserPreferences {
         bar.quick_bar_category = saved.quick_bar_category;
         bar.quick_commands_confirm_before_run = saved.quick_commands_confirm_before_run;
         bar.quick_commands_show_toast = saved.quick_commands_show_toast;
+        settings.sidebar_ui.hidden_toolbar_items = self.sidebar_ui.hidden_toolbar_items;
         settings.sidebar_ui.navigation_hidden = self.sidebar_ui.navigation_hidden;
         settings.sidebar_ui.tools_hidden = self.sidebar_ui.tools_hidden;
         settings.sidebar_ui.navigation_floating = self.sidebar_ui.navigation_floating;

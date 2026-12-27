@@ -43,6 +43,7 @@ struct SettingsNavigationDrag {
     background: Rgba,
     border: Rgba,
     text: Rgba,
+    radius: f32,
 }
 
 impl SettingsNavigationDrag {
@@ -61,13 +62,15 @@ impl Render for SettingsNavigationDrag {
                 .max_w(px(300.0))
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(self.radius))
                 .border_1()
                 .border_color(self.border)
                 .bg(self.background)
                 .text_color(self.text)
                 .text_size(px(13.0))
-                .shadow_lg()
+                .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow_for_rgba(
+                    self.background,
+                ))
                 .child(self.label.clone()),
         )
     }
@@ -197,6 +200,11 @@ impl NavigationEditorBody<'_> {
             background: rgb(self.tokens.ui.bg_panel),
             border: rgb(self.tokens.ui.accent),
             text: rgb(self.tokens.ui.text),
+            radius: if self.tokens.is_modern_shell() {
+                self.tokens.radii.modern_row()
+            } else {
+                self.tokens.radii.md
+            },
         }
     }
 
@@ -543,7 +551,6 @@ impl NavigationEditorBody<'_> {
                 .max_h(relative(0.90))
                 .flex()
                 .flex_col()
-                .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                     cx.stop_propagation();
                 })
@@ -613,7 +620,15 @@ impl NavigationEditorBody<'_> {
                 ),
         );
 
-        Some(backdrop.child(form).into_any_element())
+        Some(
+            backdrop
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "settings-navigation-editor-dialog",
+                    form,
+                ))
+                .into_any_element(),
+        )
     }
 }
 

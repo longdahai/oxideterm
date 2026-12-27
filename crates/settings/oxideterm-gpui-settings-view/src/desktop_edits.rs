@@ -106,6 +106,9 @@ impl SettingsWorkspaceEntity {
                 self.open_theme_editor(editor, cx);
                 AppearanceEffect::EditorOpened
             }
+            UiStyle(style) => {
+                AppearanceEffect::Edit(Box::new(move |s| s.appearance.ui_style = style))
+            }
             Corner(style) => {
                 AppearanceEffect::Edit(Box::new(move |s| s.appearance.corner_style = style))
             }
@@ -121,6 +124,9 @@ impl SettingsWorkspaceEntity {
             ZenModeKeepTabbar(enabled) => AppearanceEffect::Edit(Box::new(move |s| {
                 s.appearance.zen_mode_keep_tabbar = enabled
             })),
+            DimInactivePanes(enabled) => {
+                AppearanceEffect::Edit(Box::new(move |s| s.appearance.dim_inactive_panes = enabled))
+            }
         }
     }
 }
@@ -216,11 +222,11 @@ impl SettingsWorkspaceEntity {
                 cx.notify();
             }
             Destination::Import => {
-                self.set_active_tab(SettingsTab::Connections, cx);
                 self.set_connections_page(
                     oxideterm_settings_model::ConnectionsSettingsPage::Import,
                     cx,
                 );
+                self.set_active_tab(SettingsTab::Connections, cx);
             }
             Destination::Knowledge => {
                 self.set_active_tab(SettingsTab::Knowledge, cx);

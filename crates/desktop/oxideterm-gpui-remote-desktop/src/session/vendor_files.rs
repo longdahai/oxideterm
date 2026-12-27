@@ -61,13 +61,12 @@ impl RemoteDesktopSessionEntity {
         self.vnc_files.transfer = None;
     }
 
-    fn vnc_file_capabilities(&self) -> Option<NegotiatedCapabilities> {
-        let snapshot = self.state.snapshot();
+    fn vnc_file_capabilities(&self) -> Option<&NegotiatedCapabilities> {
         if self.profile.protocol == RemoteDesktopProtocol::Vnc
             && self.profile.session_options.clipboard.files
-            && snapshot.status == RemoteDesktopSessionStatus::Connected
+            && self.state.status() == RemoteDesktopSessionStatus::Connected
         {
-            snapshot.negotiated_capabilities
+            self.state.capabilities()
         } else {
             None
         }
@@ -494,10 +493,10 @@ impl DesktopChrome<'_> {
                 .into_any_element()
         });
         let selected_count = browser.selected_paths.len();
-        let selected_label = self
-            .i18n
-            .t("remote_desktop.file_browser_selected")
-            .replace("{{count}}", &selected_count.to_string());
+        let selected_label = self.i18n.t_count(
+            "remote_desktop.file_browser_selected",
+            selected_count as u64,
+        );
 
         dialog_overlay(
             &self.tokens,

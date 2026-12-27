@@ -12,6 +12,8 @@ pub(super) enum SshSessionConnection {
 }
 
 pub struct SshSessionConfig {
+    term_type: Option<String>,
+    shell_reply: Option<tokio::sync::oneshot::Sender<bool>>,
     connection: Option<SshSessionConnection>,
     route_lease: Option<oxideterm_ssh::TerminalRouteAdmission>,
     pending_route: Option<String>,
@@ -33,6 +35,15 @@ pub struct SshSessionConfig {
 const POST_CONNECT_COMMAND_MAX_BYTES: usize = 8192;
 
 impl SshSessionConfig {
+    pub fn with_shell_reply(mut self, reply: Option<tokio::sync::oneshot::Sender<bool>>) -> Self {
+        self.shell_reply = reply;
+        self
+    }
+    pub fn with_terminal_type(mut self, term_type: Option<String>) -> Self {
+        self.term_type = term_type;
+        self
+    }
+
     pub(super) fn audit_context(&self) -> Option<oxideterm_audit::AuditContext> {
         if let (Some(registry), Some(SshSessionConnection::Existing { connection_id, .. })) =
             (&self.registry, &self.connection)
@@ -86,6 +97,8 @@ impl SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command: None,
+            term_type: None,
+            shell_reply: None,
             login_actions: None,
             default_project_directory: None,
         }
@@ -118,6 +131,8 @@ impl SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command: None,
+            term_type: None,
+            shell_reply: None,
             login_actions: None,
             default_project_directory: None,
         }
@@ -252,6 +267,8 @@ impl From<oxideterm_ssh::SshConfig> for SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command,
+            term_type: None,
+            shell_reply: None,
             login_actions: None,
             default_project_directory,
         }
@@ -354,13 +371,8 @@ mod ssh_config_tests {
 
     #[test]
     fn existing_connection_config_retains_only_safe_terminal_metadata() {
-        let config = SshSessionConfig::for_existing_connection(
-            "connection-1",
-            "host",
-            22,
-            "alice",
-        )
-        .with_x11_forwarding_override(Some(X11ForwardPolicy::trusted()));
+        let config = SshSessionConfig::for_existing_connection("connection-1", "host", 22, "alice")
+            .with_x11_forwarding_override(Some(X11ForwardPolicy::trusted()));
 
         assert!(matches!(
             config.connection.as_ref(),

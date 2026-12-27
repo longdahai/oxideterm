@@ -226,6 +226,9 @@ struct NodeConnectionRuntime {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NodeStateEvent {
+    CommandChannelChanged {
+        connection_id: String,
+    },
     RemoteEnvironmentReady {
         connection_id: String,
     },
@@ -267,6 +270,10 @@ pub enum NodeStateEvent {
 impl fmt::Debug for NodeStateEvent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CommandChannelChanged { connection_id } => formatter
+                .debug_struct("CommandChannelChanged")
+                .field("connection_id", connection_id)
+                .finish(),
             Self::RemoteEnvironmentReady { connection_id } => formatter
                 .debug_struct("RemoteEnvironmentReady")
                 .field("connection_id", connection_id)
@@ -378,7 +385,7 @@ struct NodeRuntimeEntry {
     origin: NodeOrigin,
     connection_id: Option<String>,
     terminal_session_id: Option<String>,
-    terminal_endpoints: Vec<TerminalEndpoint>,
+    terminal_endpoints: indexmap::IndexMap<String, TerminalEndpoint>,
     sftp_session_id: Option<String>,
     state: NodeState,
     created_at_ms: u64,

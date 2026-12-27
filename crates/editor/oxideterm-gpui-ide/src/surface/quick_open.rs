@@ -41,7 +41,9 @@ impl IdeSurface {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal() || self.shell_return_requested() || !self.ensure_remote_actions_ready(cx)
+        if self.has_modal()
+            || self.shell_return_requested()
+            || !self.ensure_remote_actions_ready(cx)
         {
             return;
         }
@@ -308,13 +310,16 @@ impl IdeSurface {
         let picker = self.quick_open.as_ref().unwrap();
         let tokens = &self.tokens;
         let selected = picker.selected_index();
-        let mut list = div()
-            .id("ide-quick-open-results")
-            .min_h_0()
-            .max_h(px(336.0))
-            .overflow_y_scroll()
-            .track_scroll(&picker.scroll)
-            .on_scroll(|_, _, cx| cx.stop_propagation());
+        let mut list = {
+            use oxideterm_gpui_ui::scroll::ScrollableElement;
+            div()
+                .min_h_0()
+                .max_h(px(336.0))
+                .overflow_y_scrollbar()
+                .id("ide-quick-open-results")
+                .track_scroll(&picker.scroll)
+                .stop_scroll_propagation()
+        };
         let root = self
             .workspace
             .project_root()
@@ -344,8 +349,19 @@ impl IdeSurface {
                 .min_w_0()
                 .px_2()
                 .py_0()
-                .rounded(px(tokens.radii.sm))
-                .hover(|el| el.bg(rgb(tokens.ui.bg_hover)))
+                .rounded(px(if tokens.is_modern_shell() {
+                    tokens.radii.modern_row()
+                } else {
+                    tokens.radii.sm
+                }))
+                .hover({
+                    let hover_bg = if tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::control_soft_hover_color(tokens)
+                    } else {
+                        rgb(tokens.ui.bg_hover)
+                    };
+                    move |el| el.bg(hover_bg)
+                })
                 .child(div().min_w_0().truncate().child(name))
                 .when_some(parent, |el, parent| {
                     el.child(
@@ -406,10 +422,22 @@ impl IdeSurface {
                 .items_center()
                 .gap_2()
                 .px_2()
-                .rounded(px(tokens.radii.sm))
-                .bg(rgb(tokens.ui.bg_sunken))
+                .rounded(px(if tokens.is_modern_shell() {
+                    tokens.radii.modern_row()
+                } else {
+                    tokens.radii.sm
+                }))
+                .bg(if tokens.is_modern_shell() {
+                    oxideterm_gpui_ui::control_soft_fill_color(tokens)
+                } else {
+                    rgb(tokens.ui.bg_sunken)
+                })
                 .border_1()
-                .border_color(rgb(tokens.ui.accent))
+                .border_color(if tokens.is_modern_shell() {
+                    oxideterm_gpui_ui::control_border_color(tokens)
+                } else {
+                    rgb(tokens.ui.accent)
+                })
                 .child(self.icon(
                     "lucide/search.svg",
                     IDE_FILE_ICON_SIZE,

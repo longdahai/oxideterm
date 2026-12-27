@@ -42,8 +42,9 @@ use super::{
 use crate::entity::ConnectionFlowEntity;
 use crate::form_model::{
     ConnectionTerminalBackspaceSequence, ConnectionTerminalDeleteSequence,
-    ConnectionTerminalEncoding, ConnectionX11ForwardingMode, MoshIpFamily, MoshPredictionMode,
-    SavedUpstreamProxyProtocol, StandaloneSftpTransferMode,
+    ConnectionTerminalEmulationMode, ConnectionTerminalEncoding, ConnectionX11ForwardingMode,
+    DEFAULT_TERMINAL_TYPE, MoshIpFamily, MoshPredictionMode, SavedUpstreamProxyProtocol,
+    StandaloneSftpTransferMode, TERMINAL_TYPE_PRESETS, is_valid_terminal_type,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::form_state::ContainerFormLaunchMode;
@@ -75,7 +76,7 @@ use oxideterm_gpui_ui::{
 use oxideterm_gpui_ui::{
     CheckboxOptions,
     button::{ActionChipOptions, ActionChipTextTone, action_chip, action_chip_foreground},
-    checkbox_with, segmented_tabs,
+    checkbox_with,
     select::select_option_element,
 };
 use oxideterm_remote_desktop::{
@@ -210,7 +211,7 @@ pub enum RemoteDesktopPluginStatus {
 pub struct ConnectionFormEnvironment {
     pub global_upstream_proxy_configured: bool,
     pub browser: Option<BrowserConnectionCapabilities>,
-    pub connections: Vec<ConnectionInfo>,
+    pub connections: Rc<[ConnectionInfo]>,
     pub groups: Vec<String>,
     pub login_credentials: Vec<FormCredentialOption>,
     pub totp: Vec<FormCredentialOption>,
@@ -239,8 +240,17 @@ impl ConnectionFormEnvironment {
         store: &oxideterm_connections::ConnectionStore,
         settings: &oxideterm_settings::PersistedSettings,
     ) -> Self {
+        Self::with_connections(store, settings, store.connection_infos().into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn with_connections(
+        store: &oxideterm_connections::ConnectionStore,
+        settings: &oxideterm_settings::PersistedSettings,
+        connections: Rc<[ConnectionInfo]>,
+    ) -> Self {
         Self {
-            connections: store.connection_infos(),
+            connections,
             global_upstream_proxy_configured: settings.network.upstream_proxy.is_some(),
             groups: store.groups().to_vec(),
             login_credentials: store
@@ -290,7 +300,9 @@ pub(super) struct ConnectionFormView {
     dispatch: FormDispatch,
     selectable_text: Rc<dyn Fn(&str, (&str, &str), String, u32, &mut App) -> AnyElement>,
     pick_path: Rc<dyn Fn(NewConnectionField, &I18n, &mut App)>,
-    serial_ports: Rc<dyn Fn() -> Result<Vec<crate::form_model::SerialPortInfo>, String>>,
+    serial_ports: std::sync::Arc<
+        dyn Fn() -> Result<Vec<crate::form_model::SerialPortInfo>, String> + Send + Sync,
+    >,
     scroll_handles: RefCell<HashMap<String, ScrollHandle>>,
     user_motion: oxideterm_gpui_ui::motion::UserSegmentedControlMotionState,
     #[cfg(not(target_family = "wasm"))]
@@ -319,7 +331,7 @@ impl ConnectionFormView {
                 let flow = flow.clone();
                 move |field, i18n, cx| desktop::pick_path(&flow, field, i18n, cx)
             }),
-            serial_ports: Rc::new(desktop::serial_ports),
+            serial_ports: std::sync::Arc::new(desktop::serial_ports),
             flow: FormOwner::Desktop(flow),
             _flow_changed: flow_changed,
             tokens: theme.tokens,
@@ -377,7 +389,7 @@ impl ConnectionFormView {
             ime,
             dispatch,
             pick_path: picker,
-            serial_ports: Rc::new(move || Ok(serial_ports.clone())),
+            serial_ports: std::sync::Arc::new(move || Ok(serial_ports.clone())),
             selectable_text: Rc::new(|_, _, text, color, _| {
                 div().text_color(rgb(color)).child(text).into_any_element()
             }),
@@ -554,12 +566,7 @@ impl Render for ConnectionFormView {
             FormMount::Body => div()
                 .absolute()
                 .inset_0()
-                .child(if self.environment.tunnel.is_none() {
-                    self.render_new_connection_modal(window, cx)
-                } else {
-                    self.render_ssh_tunnel_form(window, cx)
-                        .unwrap_or_else(|| div().into_any_element())
-                })
+                .child(self.render_studio_overlay(window, cx))
                 .into_any_element(),
             FormMount::Overlays => {
                 let jump_open = self
@@ -587,6 +594,95 @@ const DRILL_DOWN_AUTH_SELECTOR_ID: &str = "drill-down-auth-selector";
 const JUMP_CONNECTION_AUTH_SELECTOR_ID: &str = "jump-connection-auth-selector";
 
 impl ConnectionFormView {
+    // Keep the backdrop and both springs mounted across every built-in protocol.
+    // Replacing a draft must not restart the window-wide fade.
+    fn render_studio_overlay(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let dialog = if self.environment.tunnel.is_some() {
+            self.render_ssh_tunnel_form(window, cx)
+        } else {
+            self.render_new_connection_modal(window, cx)
+        };
+        let Some(dialog) = dialog else {
+            return div().into_any_element();
+        };
+        let form_visible = self.connection_form_state(cx).presence.phase()
+            == oxideterm_gpui_ui::motion::ExitPhase::Visible;
+        oxideterm_gpui_ui::modal::staged_overlay_root()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.environment.tunnel.is_some() {
+                        this.request(FormAction::CloseTunnel, Some(window), cx);
+                    } else {
+                        this.close_new_connection_form(window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(oxideterm_gpui_ui::modal::staged_overlay_scrim(
+                &self.tokens,
+                "new-connection-form-scrim",
+                oxideterm_gpui_ui::modal::TauriBackdropRole::Dialog,
+                true,
+            ))
+            .child(oxideterm_gpui_ui::motion::form_transition(
+                &self.tokens,
+                "new-connection-form-enter",
+                dialog,
+                form_visible,
+            ))
+            .when(!form_visible, |backdrop| {
+                // The exiting payload remains mounted only for painting; this top
+                // event shield prevents stale form actions during delayed cleanup.
+                backdrop.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_scroll(|_event, _window, cx| cx.stop_propagation()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn studio_dialog(&self, width: f32, height: Option<f32>, max_height: f32) -> Div {
+        let theme = self.tokens.ui;
+        let light = theme.is_light();
+        let modal_shadows = vec![
+            gpui::BoxShadow {
+                color: rgba(if light { 0x00000018 } else { 0x00000066 }).into(),
+                offset: point(px(0.0), px(20.0)),
+                blur_radius: px(44.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: rgba(if light { 0x0000000c } else { 0x00000038 }).into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+        ];
+        // An opaque surface keeps workspace text from bleeding through long forms.
+        modal_container(&self.tokens)
+            .bg(rgb(theme.bg_elevated))
+            .shadow(modal_shadows)
+            .overflow_hidden()
+            .w(px(width))
+            .when_some(height, |container, h| container.h(px(h)))
+            .max_h(px(max_height))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
     fn close_new_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request(FormAction::CloseForm, Some(window), cx);
     }

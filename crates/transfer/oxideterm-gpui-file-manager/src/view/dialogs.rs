@@ -63,7 +63,7 @@ impl FileManagerView {
                         .operation_progress
                         .as_ref()
                         .is_some_and(|progress| progress.active),
-                file_manager.clipboard.is_some(),
+                file_manager.clipboard.is_some() && !file_manager.busy(),
             )
         };
         let mut rows: Vec<AnyElement> = Vec::with_capacity(20);
@@ -151,7 +151,7 @@ impl FileManagerView {
                 cx,
             ));
             rows.push(self.render_file_manager_context_menu_guarded_item(
-                LucideIcon::Pencil,
+                LucideIcon::Scissors,
                 self.i18n.t("fileManager.cut"),
                 false,
                 !self.selection_can_move(cx),
@@ -210,7 +210,7 @@ impl FileManagerView {
         }
         if has_clipboard {
             rows.push(self.render_file_manager_context_menu_guarded_item(
-                LucideIcon::Download,
+                LucideIcon::ClipboardPaste,
                 self.i18n.t("fileManager.paste"),
                 false,
                 false,
@@ -487,7 +487,7 @@ impl FileManagerView {
         let disabled = disabled
             || self.file_manager.read(cx).context_menu_presence.phase()
                 == oxideterm_gpui_ui::motion::ExitPhase::Exiting;
-        let color = if danger { FILE_MANAGER_RED } else { theme.text };
+        let color = if danger { theme.error } else { theme.text };
         let item =
             div()
                 .h(px(FILE_MANAGER_CONTEXT_MENU_ITEM_HEIGHT))
@@ -520,7 +520,7 @@ impl FileManagerView {
                     ),
                 ));
         let hover_bg = if danger {
-            rgba((FILE_MANAGER_RED << 8) | 0x1f)
+            rgba((theme.error << 8) | 0x1f)
         } else {
             file_manager_hover_bg(theme.bg_hover, has_background)
         };
@@ -605,7 +605,7 @@ impl FileManagerView {
                 self.render_file_manager_bookmark_dialog(path, has_background, cx)
             }
             FileManagerDialog::Delete { files } => {
-                self.render_file_manager_delete_dialog(files, has_background, cx)
+                self.render_file_manager_delete_dialog(files.len(), has_background, cx)
             }
             FileManagerDialog::Properties { entry, details } => {
                 self.render_file_manager_properties_dialog(entry, details, has_background, cx)
@@ -615,6 +615,17 @@ impl FileManagerView {
             }
         };
         let width = FILE_MANAGER_DIALOG_WIDTH_SM;
+        let modern = self.tokens.is_modern_shell();
+        let shell_radius = if modern {
+            self.tokens.radii.modern_modal()
+        } else {
+            self.tokens.radii.lg
+        };
+        let shell_border = if modern {
+            oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+        } else {
+            rgba((self.tokens.ui.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA)
+        };
         let card = material_surface(&self.tokens, div(), MaterialRole::Dialog)
             .w(px(width.min(f32::from(window.viewport_size().width) - 32.0)))
             .max_h(px(
@@ -622,21 +633,22 @@ impl FileManagerView {
             ))
             .flex()
             .flex_col()
-            .rounded(px(self.tokens.radii.lg))
+            .rounded(px(shell_radius))
+            .when(modern, |card| card.clip_rounded())
             // Tauri DialogContent clips all child paint to the rounded
             // shell. Keep the local file-manager modal on the same
             // contract so body/footer backgrounds cannot leak.
             .overflow_hidden()
             .border_1()
-            .border_color(rgba(
-                (self.tokens.ui.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA,
-            ))
+            .border_color(shell_border)
             // Tauri DialogContent keeps inside clicks from becoming
             // backdrop outside-click dismissals.
             .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                 cx.stop_propagation();
             })
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .child(
                 div()
                     .h(px(48.0))
@@ -750,32 +762,46 @@ impl FileManagerView {
             .child(oxideterm_gpui_ui::motion::form_transition(
                 &self.tokens,
                 "file-manager-preview-transition",
-                div()
-                    .w(px(width))
-                    .h(px(height))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(self.tokens.radii.lg))
-                    .overflow_hidden()
-                    // Tauri QuickLook is a single rounded border-box, but GPUI's
-                    // overflow mask is rectangular. Keep this outer shell
-                    // background-free so edge children own the visible color at
-                    // every corner instead of exposing a second alpha layer.
-                    .border_1()
-                    .border_color(rgba(
-                        (self.tokens.ui.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA,
-                    ))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(self.render_file_manager_preview_dialog(
-                        entry,
-                        rounded_shell_child_radius(self.tokens.radii.lg),
-                        has_background,
-                        window,
-                        cx,
-                    )),
+                {
+                    let modern = self.tokens.is_modern_shell();
+                    let shell_radius = if modern {
+                        self.tokens.radii.modern_modal()
+                    } else {
+                        self.tokens.radii.lg
+                    };
+                    let shell_border = if modern {
+                        oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+                    } else {
+                        rgba((self.tokens.ui.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA)
+                    };
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(shell_radius))
+                        .when(modern, |dialog| dialog.clip_rounded())
+                        .overflow_hidden()
+                        // Tauri QuickLook is a single rounded border-box, but GPUI's
+                        // overflow mask is rectangular. Keep this outer shell
+                        // background-free so edge children own the visible color at
+                        // every corner instead of exposing a second alpha layer.
+                        .border_1()
+                        .border_color(shell_border)
+                        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                            &self.tokens,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(self.render_file_manager_preview_dialog(
+                            entry,
+                            rounded_shell_child_radius(shell_radius),
+                            has_background,
+                            window,
+                            cx,
+                        ))
+                },
                 form_visible,
             ))
             .when(!form_visible, |backdrop| {
@@ -815,111 +841,133 @@ impl FileManagerView {
             .child(oxideterm_gpui_ui::motion::form_transition(
                 &self.tokens,
                 "file-manager-properties-transition",
-                material_surface(&self.tokens, div(), MaterialRole::Dialog)
-                    .w(px(width.max(280.0)))
-                    .max_h(px(
-                        (f32::from(window.viewport_size().height) * 0.86).max(240.0)
-                    ))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(self.tokens.radii.lg))
-                    // Tauri property dialogs inherit DialogContent
-                    // overflow-hidden; GPUI needs the same explicit clipping
-                    // plus footer corner ownership below.
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba((theme.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA))
-                    // Mirrors browser DialogContent bubbling: property fields
-                    // stay interactive while the backdrop remains dismissible.
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .border_b_1()
-                            .border_color(file_manager_border(theme.border, has_background))
-                            .child(icon.render(FILE_MANAGER_ICON_MD, &self.tokens))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(FILE_MANAGER_TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme.text))
-                                    .child(self.render_selectable_display_text(
-                                        "file-manager-dialog-title",
-                                        entry.path.as_str(),
-                                        entry.name.clone(),
-                                        theme.text,
-                                        cx,
-                                    )),
-                            )
-                            .child(self.workspace_icon_action_button(
-                                LucideIcon::X,
-                                FILE_MANAGER_ICON_MD,
-                                rgb(theme.text_muted),
-                                IconButtonOptions {
-                                    hover_background: Some(rgb(theme.bg_hover)),
-                                    // Properties dialog close is an icon-only shadcn button in Tauri.
-                                    // Route it through the shared primitive so disabled/focus behavior
-                                    // stays consistent with other modal actions.
-                                    ..IconButtonOptions::opaque_toolbar(28.0, ButtonRadius::Sm)
-                                },
-                                |this, _event, _window, cx| {
-                                    this.begin_file_manager_rich_dialog_exit(cx);
-                                    cx.stop_propagation();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(self.render_file_manager_properties_dialog(
-                        entry,
-                        details,
-                        has_background,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .border_t_1()
-                            .border_color(file_manager_border(theme.border, has_background))
-                            .bg(file_manager_panel_bg(theme.bg_panel, has_background, 0xff))
-                            .rounded_b(px(rounded_shell_child_radius(self.tokens.radii.lg)))
-                            .flex()
-                            .justify_end()
-                            .child(self.workspace_toolbar_action_button(
-                                "OK".to_string(),
-                                None,
-                                ToolbarButtonOptions {
-                                    background: Some(file_manager_hover_bg(
-                                        theme.bg_hover,
-                                        has_background,
-                                    )),
-                                    text_color: Some(rgb(theme.text)),
-                                    hover_background: Some(rgb(theme.text_muted)),
-                                    // The OK footer action is a button boundary, not selectable text.
-                                    ..ToolbarButtonOptions::compact_text(
-                                        ButtonVariant::Secondary,
-                                        ButtonRadius::Sm,
-                                        28.0,
-                                        12.0,
-                                        FILE_MANAGER_TEXT_XS,
-                                    )
-                                },
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.begin_file_manager_rich_dialog_exit(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )),
-                    ),
+                {
+                    let modern = self.tokens.is_modern_shell();
+                    let shell_radius = if modern {
+                        self.tokens.radii.modern_modal()
+                    } else {
+                        self.tokens.radii.lg
+                    };
+                    let shell_border = if modern {
+                        oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+                    } else {
+                        rgba((theme.border << 8) | FILE_MANAGER_DIALOG_BORDER_ALPHA)
+                    };
+                    material_surface(&self.tokens, div(), MaterialRole::Dialog)
+                        .w(px(width.max(280.0)))
+                        .max_h(px(
+                            (f32::from(window.viewport_size().height) * 0.86).max(240.0)
+                        ))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(shell_radius))
+                        .when(modern, |dialog| dialog.clip_rounded())
+                        // Tauri property dialogs inherit DialogContent
+                        // overflow-hidden; GPUI needs the same explicit clipping
+                        // plus footer corner ownership below.
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(shell_border)
+                        // Mirrors browser DialogContent bubbling: property fields
+                        // stay interactive while the backdrop remains dismissible.
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                            &self.tokens,
+                        ))
+                }
+                .child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .border_b_1()
+                        .border_color(file_manager_border(theme.border, has_background))
+                        .child(icon.render(FILE_MANAGER_ICON_MD, &self.tokens))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(FILE_MANAGER_TEXT_SM))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.text))
+                                .child(self.render_selectable_display_text(
+                                    "file-manager-dialog-title",
+                                    entry.path.as_str(),
+                                    entry.name.clone(),
+                                    theme.text,
+                                    cx,
+                                )),
+                        )
+                        .child(self.workspace_icon_action_button(
+                            LucideIcon::X,
+                            FILE_MANAGER_ICON_MD,
+                            rgb(theme.text_muted),
+                            IconButtonOptions {
+                                hover_background: Some(rgb(theme.bg_hover)),
+                                // Properties dialog close is an icon-only shadcn button in Tauri.
+                                // Route it through the shared primitive so disabled/focus behavior
+                                // stays consistent with other modal actions.
+                                ..IconButtonOptions::opaque_toolbar(28.0, ButtonRadius::Sm)
+                            },
+                            |this, _event, _window, cx| {
+                                this.begin_file_manager_rich_dialog_exit(cx);
+                                cx.stop_propagation();
+                            },
+                            cx,
+                        )),
+                )
+                .child(self.render_file_manager_properties_dialog(
+                    entry,
+                    details,
+                    has_background,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(file_manager_border(theme.border, has_background))
+                        .bg(file_manager_panel_bg(theme.bg_panel, has_background, 0xff))
+                        .rounded_b(px(rounded_shell_child_radius(
+                            if self.tokens.is_modern_shell() {
+                                self.tokens.radii.modern_modal()
+                            } else {
+                                self.tokens.radii.lg
+                            },
+                        )))
+                        .flex()
+                        .justify_end()
+                        .child(self.workspace_toolbar_action_button(
+                            self.i18n.t("modals.host_key.actions.ok"),
+                            None,
+                            ToolbarButtonOptions {
+                                background: Some(file_manager_hover_bg(
+                                    theme.bg_hover,
+                                    has_background,
+                                )),
+                                text_color: Some(rgb(theme.text)),
+                                hover_background: Some(rgb(theme.bg_active)),
+                                // The OK footer action is a button boundary, not selectable text.
+                                ..ToolbarButtonOptions::compact_text(
+                                    ButtonVariant::Secondary,
+                                    ButtonRadius::Sm,
+                                    28.0,
+                                    12.0,
+                                    FILE_MANAGER_TEXT_XS,
+                                )
+                            },
+                            cx.listener(|this, _event, _window, cx| {
+                                this.begin_file_manager_rich_dialog_exit(cx);
+                                cx.stop_propagation();
+                            }),
+                        )),
+                ),
                 form_visible,
             ))
             .when(!form_visible, |backdrop| {
@@ -1083,7 +1131,7 @@ impl FileManagerView {
 
     fn render_file_manager_delete_dialog(
         &self,
-        files: Vec<String>,
+        count: usize,
         _has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1095,8 +1143,7 @@ impl FileManagerView {
             .text_size(px(FILE_MANAGER_TEXT_SM))
             .child(
                 self.i18n
-                    .t("fileManager.confirmDeleteDesc")
-                    .replace("{{count}}", &files.len().to_string()),
+                    .t_count("fileManager.confirmDeleteDesc", count as u64),
             )
             .child(self.render_file_manager_dialog_buttons(true, cx))
             .into_any_element()
@@ -1136,7 +1183,13 @@ impl FileManagerView {
                 if danger {
                     self.i18n.t("fileManager.delete")
                 } else {
-                    self.i18n.t("fileManager.go")
+                    match self.file_manager.read(cx).dialog {
+                        Some(FileManagerDialog::Rename { .. }) => self.i18n.t("fileManager.rename"),
+                        Some(FileManagerDialog::EditBookmark { .. }) => {
+                            self.i18n.t("sftp.preview.save")
+                        }
+                        _ => self.i18n.t("common.actions.confirm"),
+                    }
                 },
                 if danger {
                     ButtonVariant::Destructive
@@ -1224,13 +1277,13 @@ impl FileManagerView {
                             div()
                                 .mt(px(4.0))
                                 .text_size(px(FILE_MANAGER_TEXT_XS))
-                                .text_color(rgb(FILE_MANAGER_ORANGE))
+                                .text_color(rgb(self.tokens.ui.warning))
                                 .child(self.render_display_text_with_role(
                                     SelectableTextRole::PlainDocument,
                                     "file-manager-drive-meta",
                                     (drive.path.as_str(), "read-only"),
                                     self.i18n.t("fileManager.readOnly"),
-                                    FILE_MANAGER_ORANGE,
+                                    self.tokens.ui.warning,
                                     cx,
                                 )),
                         )

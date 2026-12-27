@@ -4,16 +4,18 @@
 mod dispatch;
 mod et;
 pub use dispatch::*;
+pub(crate) use et::prepare_et_with_secrets;
 pub use et::{PreparedEtConnect, SavedEtOpen, prepare_saved_et_open};
 
 use gpui::Context;
 use oxideterm_ble::BleAdapterGuard;
 use oxideterm_connections::{
-    ConnectionStore, ConnectionTerminalOptions, FtpProfile, FtpSecurity, RemoteDesktopProfile,
-    SaveBleProfileRequest, SaveContainerProfileRequest, SaveFtpProfileRequest,
-    SaveMoshProfileRequest, SaveRemoteDesktopProfileRequest, SaveSerialProfileRequest,
-    SaveStandaloneSftpProfileRequest, SaveTelnetProfileRequest, SavedProxyHop,
-    SavedUpstreamProxyAuth, SavedUpstreamProxyPolicy, SecretString, StandaloneSftpTransferMode,
+    ConnectionStore, ConnectionTerminalOptions, FtpPassiveMode, FtpProfile, FtpSecurity,
+    RemoteDesktopProfile, SaveBleProfileRequest, SaveContainerProfileRequest,
+    SaveFtpProfileRequest, SaveMoshProfileRequest, SaveRemoteDesktopProfileRequest,
+    SaveSerialProfileRequest, SaveStandaloneSftpProfileRequest, SaveTelnetProfileRequest,
+    SavedProxyHop, SavedUpstreamProxyAuth, SavedUpstreamProxyPolicy, SecretString,
+    StandaloneSftpTransferMode,
 };
 use oxideterm_i18n::I18n;
 use oxideterm_remote_desktop::{
@@ -64,6 +66,7 @@ pub struct SavedSshEdit {
 }
 
 pub enum SavedSftpOpen {
+    Load(std::sync::Arc<Option<u64>>),
     Existing {
         title: String,
         primary: (String, Option<String>),
@@ -77,7 +80,6 @@ impl ConnectionFlowEntity {
         &mut self,
         id: &str,
         store: &ConnectionStore,
-        settings: &PersistedSettings,
         existing: impl Fn(&str) -> bool,
         i18n: &I18n,
     ) -> Result<Option<SavedSftpOpen>, String> {
@@ -95,8 +97,11 @@ impl ConnectionFlowEntity {
         {
             return Err(i18n.t("settings_view.ssh_login.unavailable"));
         }
-        if existing(id) {
-            let secondary_id = format!("{id}:secondary");
+        let secondary_id = format!("{id}:secondary");
+        if existing(id)
+            && (profile.transfer_mode != StandaloneSftpTransferMode::RemoteRemote
+                || existing(&secondary_id))
+        {
             let secondary = (profile.transfer_mode == StandaloneSftpTransferMode::RemoteRemote
                 && existing(&secondary_id))
             .then(|| {
@@ -114,12 +119,55 @@ impl ConnectionFlowEntity {
                 secondary,
             }));
         }
-        let secrets = store
-            .load_standalone_sftp_profile_runtime_secrets(id)
-            .map_err(|error| error.to_string())?;
-        let (config, intent) = self
+        if self
+            .sftp_opens
+            .get(id)
+            .and_then(|open| open.ticket.upgrade())
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let ticket = std::sync::Arc::new(None);
+        self.sftp_opens
+            .retain(|_, open| open.ticket.strong_count() > 0);
+        self.sftp_opens.insert(
+            id.to_owned(),
+            crate::entity::SftpOpen {
+                ticket: std::sync::Arc::downgrade(&ticket),
+                console: false,
+                lifetime: Default::default(),
+            },
+        );
+        Ok(Some(SavedSftpOpen::Load(ticket)))
+    }
+
+    pub fn request_sftp_console(&mut self, id: &str) {
+        if let Some(open) = self.sftp_opens.get_mut(id) {
+            open.console = true;
+        }
+    }
+
+    pub fn finish_saved_sftp_open(
+        &mut self,
+        store: &ConnectionStore,
+        settings: &PersistedSettings,
+        id: &str,
+        ticket: std::sync::Arc<Option<u64>>,
+        secrets: oxideterm_connections::SavedStandaloneSftpProfileRuntimeSecrets,
+        i18n: &I18n,
+    ) -> Result<Option<SavedSftpOpen>, String> {
+        if !self.accepts_sftp_open(&ticket, Some(id)) {
+            return Ok(None);
+        }
+        let Some(profile) = store.get_standalone_sftp_profile(id) else {
+            return Ok(None);
+        };
+        let (config, mut intent) = self
             .prepare_standalone_sftp_launch(store, settings, profile, secrets, None, None)
             .ok_or_else(|| i18n.t("sftp.standalone.missing_credentials"))?;
+        if let crate::launch::SshConnectionIntent::StandaloneSftp { owner, .. } = &mut intent {
+            *owner = ticket;
+        }
         Ok(Some(SavedSftpOpen::Preflight((
             config,
             profile.name.clone(),
@@ -131,7 +179,9 @@ impl ConnectionFlowEntity {
 impl ConnectionFlowEntity {
     pub fn default_submit_action(&self) -> NewConnectionSubmitAction {
         if self.form.form.as_ref().is_some_and(|form| {
-            form.standalone_connection_id.is_some() || form.discovery_origin.is_some()
+            form.standalone_connection_id.is_some()
+                || form.discovery_origin.is_some()
+                || form.ftp_login_prompt
         }) {
             NewConnectionSubmitAction::Connect
         } else {
@@ -312,6 +362,7 @@ impl ConnectionFlowEntity {
                 config.proxy_chain = Some(chain);
                 config.strict_host_key_checking = true;
             }
+            oxideterm_session_adapter::login::bind_shell_login(&mut config, connection, settings);
             config = config.bind_shared_login_route(store, connection);
         }
         let remaining_tunnels = match action {
@@ -433,7 +484,7 @@ impl ConnectionFlowEntity {
                 terminal_options: SshTerminalConnectionOptions {
                     preflight_attempt_id: None,
                     origin,
-                    terminal: connection.options.terminal.clone(),
+                    terminal: connection.options.ssh_terminal(),
                     dedicated_new_terminal_connection: connection
                         .options
                         .dedicated_new_terminal_connection,
@@ -839,6 +890,7 @@ impl ConnectionFlowEntity {
                 pod_container,
                 user: is_docker_engine.then_some(user).flatten(),
                 working_dir: is_docker_engine.then_some(working_dir).flatten(),
+                term_type: terminal_options.term_type.clone(),
                 launch,
             },
             terminal_options,
@@ -1062,6 +1114,17 @@ fn persist_ssh_form(
         };
     }
 
+    let login_actions = if form.discovery_origin.is_none() {
+        match form.login_editor.save(i18n) {
+            Ok(plan) => Some(plan),
+            Err(message) => {
+                form.error = Some(message);
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     let request = (|| {
         let mut prefix = prefix?;
         let copies = saved_proxy_hop_auth_copies(
@@ -1107,15 +1170,13 @@ fn persist_ssh_form(
         owner.is_none().then_some((node, overrides))
     });
     let saved = match source {
-        Some((node, overrides)) => {
-            store
-                .save_temporary_ssh_profile(request, overrides)
-                .map(|saved| {
-                    runtime.sync_host_tool_profile(node, store.get(&saved.0.id));
-                    saved
-                })
-        }
-        None => store.upsert_with_runtime_secrets(request),
+        Some((node, overrides)) => store
+            .save_temporary_ssh_profile_with_login_actions(request, overrides, login_actions)
+            .map(|saved| {
+                runtime.sync_host_tool_profile(node, store.get(&saved.0.id));
+                saved
+            }),
+        None => store.upsert_with_runtime_secrets_and_login_actions(request, login_actions),
     };
     match saved {
         Ok((connection, secrets)) => Some(SavedConnectionRuntimeHandoff {
@@ -1264,6 +1325,24 @@ pub fn prepare_saved_mosh_open(
     reconnect_id: Option<String>,
     i18n: &I18n,
 ) -> SavedMoshOpen {
+    prepare_mosh_with_secrets(
+        store,
+        id,
+        attempt,
+        reconnect_id,
+        i18n,
+        store.load_mosh_profile_runtime_secrets(id),
+    )
+}
+
+pub(crate) fn prepare_mosh_with_secrets(
+    store: &ConnectionStore,
+    id: &str,
+    attempt: Option<String>,
+    reconnect_id: Option<String>,
+    i18n: &I18n,
+    load: anyhow::Result<oxideterm_connections::SavedMoshProfileRuntimeSecrets>,
+) -> SavedMoshOpen {
     use crate::NewConnectionField as Field;
     let Some(profile) = store.get_mosh_profile(id) else {
         return SavedMoshOpen::Missing;
@@ -1274,7 +1353,6 @@ pub fn prepare_saved_mosh_open(
     {
         return SavedMoshOpen::UnavailableCredential;
     }
-    let load = store.load_mosh_profile_runtime_secrets(id);
     let load_failed = load.is_err();
     match load
         .ok()
@@ -1409,6 +1487,10 @@ fn plan_form_submission(
     }
     Some(match action {
         NewConnectionSubmitAction::Connect => {
+            if form.transport == NewConnectionTransport::Ssh && form.login_editor.enabled {
+                form.error = Some(i18n.t("ssh.login_actions.save_required"));
+                return None;
+            }
             form.save_connection = false;
             let terminal_options = SshTerminalConnectionOptions::from_form(form);
             FormSubmission::Connect(match parent {
@@ -1612,6 +1694,7 @@ pub fn prepare_telnet_form(
             input: terminal_serial_line_ending_from_profile(form.telnet_input_line_ending),
             output: terminal_serial_line_ending_from_profile(form.telnet_output_line_ending),
         },
+        term_type: form.terminal.term_type.clone(),
     };
     let terminal_options = form.terminal.clone();
     form.pending = true;
@@ -2368,17 +2451,40 @@ pub fn prepare_ftp_form(
     if form.pending {
         return None;
     }
-    let mut prepare = || -> Result<_, String> {
+    let existing = form
+        .ftp_profile_id
+        .as_deref()
+        .and_then(|id| store.get_ftp_profile(id))
+        .cloned();
+    // Opening a saved profile is not consent to try the account with an empty
+    // password. Leave explicit empty logins from the connection editor intact.
+    if action == NewConnectionSubmitAction::Connect
+        && !form.ftp_login_prompt
+        && form.password.is_empty()
+        && form.saved_password_keychain_id.is_none()
+        && existing
+            .as_ref()
+            .is_some_and(|profile| profile.password_keychain_id.is_none())
+    {
+        form.ftp_login_prompt = true;
+        form.focused_field = crate::NewConnectionField::Password;
+        form.field_focused = true;
+        form.empty_password = false;
+        form.save_password = false;
+        form.error = None;
+        crate::form_state::clear_connection_selection(form);
+        return None;
+    }
+    let prepare = || -> Result<_, String> {
         let security = if form.ftp_tls {
             FtpSecurity::ExplicitTls
         } else {
             FtpSecurity::Plain
         };
         let mut profile = match form.ftp_profile_id.as_deref() {
-            Some(id) => store
-                .get_ftp_profile(id)
-                .cloned()
-                .ok_or_else(|| i18n.t("modals.new_connection.ftp_profile_missing"))?,
+            Some(_) => {
+                existing.ok_or_else(|| i18n.t("modals.new_connection.ftp_profile_missing"))?
+            }
             None => FtpProfile::new(
                 form.name.clone(),
                 form.host.clone(),
@@ -2386,31 +2492,50 @@ pub fn prepare_ftp_form(
                 security,
             ),
         };
-        profile.name = form.name.clone();
-        profile.host = form.host.trim().into();
-        profile.username = form.username.trim().into();
-        profile.security = security;
-        profile.port = form
+        let port = form
             .port
             .trim()
             .parse::<u16>()
             .map_err(|_| i18n.t("modals.new_connection.ftp_invalid"))?;
-        profile.connect_timeout_seconds =
-            form.connect_timeout_seconds_text
+        if form.ftp_login_prompt {
+            // A password-only prompt cannot edit a profile or follow a changed target.
+            if profile.host != form.host
+                || profile.port != port
+                || profile.username != form.username
+                || profile.security != security
+                || profile.password_keychain_id != form.saved_password_keychain_id
+            {
+                return Err(i18n.t("modals.new_connection.ftp_profile_changed"));
+            }
+            if form.empty_password {
+                form.password.zeroize();
+            } else if form.password.is_empty() {
+                return Err(i18n.t("sessionManager.edit_properties.password_required"));
+            }
+        } else {
+            profile.name = form.name.clone();
+            profile.host = form.host.trim().into();
+            profile.username = form.username.trim().into();
+            profile.security = security;
+            profile.passive_mode = form.ftp_passive_mode;
+            profile.port = port;
+            profile.connect_timeout_seconds = form
+                .connect_timeout_seconds_text
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| i18n.t("ssh.form.connect_timeout_invalid"))?;
-        profile.group =
-            if form.group.trim().is_empty() || form.group == i18n.t("ssh.form.ungrouped") {
-                None
-            } else {
-                Some(form.group.clone())
-            };
-        profile.notes = Some(form.notes.clone());
-        profile.initial_path = form.sftp_initial_remote_path.clone();
-        profile.icon = Some(form.icon.clone());
-        profile.color = Some(form.color.clone());
-        profile.icon_background_color = Some(form.icon_background_color.clone());
+            profile.group =
+                if form.group.trim().is_empty() || form.group == i18n.t("ssh.form.ungrouped") {
+                    None
+                } else {
+                    Some(form.group.clone())
+                };
+            profile.notes = Some(form.notes.clone());
+            profile.initial_path = form.sftp_initial_remote_path.clone();
+            profile.icon = Some(form.icon.clone());
+            profile.color = Some(form.color.clone());
+            profile.icon_background_color = Some(form.icon_background_color.clone());
+        }
         profile
             .validate()
             .map_err(|_| i18n.t("modals.new_connection.ftp_invalid"))?;
@@ -2435,16 +2560,20 @@ pub fn prepare_ftp_form(
         {
             return Err(unavailable());
         }
-        let reuse = form.password.is_empty() && profile.password_keychain_id.is_some();
+        let reuse = !form.ftp_login_prompt
+            && form.password.is_empty()
+            && profile.password_keychain_id.is_some();
         let saved = (reuse && connecting)
             .then(|| read_password(store, &profile))
             .transpose()?;
         // Do not consume a typed proxy password until the saved FTP secret is available.
-        profile.upstream_proxy = saved_upstream_proxy_policy_from_form(form)
-            .map_err(|_| i18n.t("modals.new_connection.ftp_proxy_failed"))?;
+        if !form.ftp_login_prompt {
+            profile.upstream_proxy = saved_upstream_proxy_policy_from_form(form)
+                .map_err(|_| i18n.t("modals.new_connection.ftp_proxy_failed"))?;
+        }
         let mut password =
             saved.unwrap_or_else(|| SecretString::from(std::mem::take(&mut form.password)));
-        if should_save {
+        if should_save && (!form.ftp_login_prompt || form.save_password) {
             let replace = form.save_password && !reuse;
             profile = store
                 .upsert_ftp_profile(SaveFtpProfileRequest {
@@ -2470,6 +2599,11 @@ pub fn prepare_ftp_form(
             port: profile.port,
             username: profile.username.clone(),
             password: password.into_zeroizing(),
+            passive_mode: match profile.passive_mode {
+                FtpPassiveMode::Auto => oxideterm_ftp::PassiveMode::Auto,
+                FtpPassiveMode::Epsv => oxideterm_ftp::PassiveMode::Epsv,
+                FtpPassiveMode::Pasv => oxideterm_ftp::PassiveMode::Pasv,
+            },
             security: if security == FtpSecurity::ExplicitTls {
                 oxideterm_ftp::Security::ExplicitTls
             } else {
@@ -2532,6 +2666,9 @@ impl crate::entity::ConnectionFlowEntity {
         Some((
             primary,
             crate::launch::SshConnectionIntent::StandaloneSftp {
+                owner: std::sync::Arc::new(
+                    self.form.form.as_ref().map(|_| self.form.draft_generation),
+                ),
                 saved_profile_id: Some(profile.id.clone()),
                 initial_remote_path: profile.initial_remote_path.clone(),
                 pair_launch_token,
@@ -2541,7 +2678,7 @@ impl crate::entity::ConnectionFlowEntity {
 }
 
 pub enum SavedDesktopOpen {
-    Prompt(Box<NewConnectionForm>),
+    Prompt(Box<RemoteDesktopProfile>),
     Launch {
         profile: RemoteDesktopConnectionProfile,
         password: Option<SecretString>,
@@ -2570,11 +2707,7 @@ pub fn prepare_saved_desktop_open(
     ) {
         if saved.protocol == RemoteDesktopProtocol::Rdp && password.is_none() {
             // Imported and synced profiles may lack device-local credentials.
-            let mut form =
-                crate::form_state::form_from_remote_desktop_profile(&saved, String::new());
-            form.error = Some(i18n.t("modals.new_connection.remote_desktop_password_required"));
-            form.focused_field = crate::NewConnectionField::Password;
-            return Ok(Some(SavedDesktopOpen::Prompt(Box::new(form))));
+            return Ok(Some(SavedDesktopOpen::Prompt(Box::new(saved))));
         }
         oxideterm_session_adapter::rdp_socks_proxy_from_saved_policy(
             store,

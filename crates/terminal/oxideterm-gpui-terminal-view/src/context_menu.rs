@@ -16,7 +16,6 @@ pub struct MenuBody {
     pub find: AnyElement,
     pub commands: Option<AnyElement>,
     pub session: Option<AnyElement>,
-    pub encoding: Option<AnyElement>,
     pub clear: AnyElement,
 }
 impl MenuBody {
@@ -36,7 +35,6 @@ impl MenuBody {
                 .child(self.find)
                 .children(self.commands)
                 .children(self.session)
-                .children(self.encoding)
                 .child(context_menu_separator(tokens))
                 .child(self.clear),
         )
@@ -108,6 +106,7 @@ pub fn submenu_trigger<H: 'static>(
             gpui::svg()
                 .path("lucide/chevron-right.svg")
                 .size(px(tokens.metrics.ui_menu_indicator_size))
+                .flex_none()
                 .text_color(rgb(tokens.ui.text_muted)),
         )
         .on_hover(cx.listener(move |this, inside: &bool, _window, cx| {

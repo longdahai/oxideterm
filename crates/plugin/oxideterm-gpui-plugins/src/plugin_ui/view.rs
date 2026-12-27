@@ -32,6 +32,7 @@ pub trait ControlHost {
     ) -> AnyElement;
     fn icon_button(
         &self,
+        key: u64,
         icon: LucideIcon,
         options: IconButtonOptions,
         label: String,
@@ -411,6 +412,7 @@ impl ControlPanel {
         if matches!(control.kind.as_str(), "iconButton" | "icon-button") {
             let tooltip = label;
             return self.host.icon_button(
+                native_plugin_ui_control_key(&context),
                 icon_name.unwrap_or(LucideIcon::Puzzle),
                 oxideterm_gpui_ui::IconButtonOptions {
                     size: native_plugin_button_icon_size(&self.tokens, control.size.as_deref()),
@@ -626,15 +628,22 @@ impl ControlPanel {
             (key, ui.value(key).unwrap_or(serde_json::Value::Null))
         });
         let mut group = oxideterm_gpui_ui::radio_group::radio_group(&self.tokens);
-        for option in control.options.clone().unwrap_or_default() {
+        for (option_idx, option) in control
+            .options
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
             let selected = option.value == value;
             let option_value = option.value.clone();
             let row = div()
                 .flex()
                 .items_center()
                 .gap(px(self.tokens.spacing.two))
-                .child(oxideterm_gpui_ui::radio_group::radio_group_item(
+                .child(oxideterm_gpui_ui::radio_group::radio_group_item_animated(
                     &self.tokens,
+                    ("plugin-ui-radio", (key << 16) | option_idx as u64),
                     selected,
                     control.disabled,
                 ))
@@ -838,7 +847,11 @@ impl ControlPanel {
             return;
         };
         let width = f32::from(bounds.size.width).max(1.0);
-        let fraction = (f32::from(pointer_x - bounds.left()) / width).clamp(0.0, 1.0);
+        let fraction = oxideterm_gpui_ui::slider::slider_pointer_percent(
+            f32::from(pointer_x - bounds.left()),
+            width,
+            oxideterm_gpui_ui::slider::slider_thumb_width(&self.tokens),
+        );
         let raw = min + (max - min) * fraction;
         let value = min + ((raw - min) / step).round() * step;
         self.set_native_plugin_ui_control_value(

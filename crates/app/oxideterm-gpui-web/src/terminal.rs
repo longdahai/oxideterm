@@ -5,7 +5,6 @@ use crate::{
 };
 use futures::{StreamExt, channel::mpsc};
 use gpui::{prelude::*, *};
-use oxideterm_gpui_shell::RailSide;
 use oxideterm_gpui_terminal_view::*;
 use oxideterm_workspace::*;
 use zeroize::Zeroizing;
@@ -314,6 +313,7 @@ impl Workspace {
                     h.changed(cx);
                 }
             }
+            TerminalViewEvent::ProgramActivity => h.changed(cx),
             TerminalViewEvent::Bell => {
                 if let Some(id) = h.session_tab(session) {
                     h.layout.mark_bell(id);
@@ -424,6 +424,7 @@ impl Workspace {
                     h.changed(cx);
                 }
             }
+            TerminalViewEvent::ProgramActivity => h.changed(cx),
             TerminalViewEvent::Bell => {
                 if let Some(tab_id) = h.session_tab(session) {
                     h.layout.mark_bell(tab_id);
@@ -797,7 +798,7 @@ impl Workspace {
                     if !preview {
                         self.record_connection_use(&node, cx);
                         if self.rails.left.overlay_generation() == origin
-                            && self.rails.overlay() != Some(RailSide::Right)
+                            && !self.rails.right.overlay_open()
                         {
                             if open_files
                                 && let Some(tab) = self.session_tab(id)

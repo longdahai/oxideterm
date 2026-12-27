@@ -136,10 +136,10 @@ jobs:
         with:
           script: |
             const packageTargets = [
-              { label: 'macos-arm64', os: 'macos-15', target: 'aarch64-apple-darwin', xcode: '26.3' },
+              { label: 'macos-arm64', os: 'macos-26', target: 'aarch64-apple-darwin', xcode: '26.6' },
               // Cross-compile on Apple Silicon with the universal Xcode macOS SDK;
               // GitHub's hosted Intel runner is much slower for ThinLTO release builds.
-              { label: 'macos-x64', os: 'macos-15', target: 'x86_64-apple-darwin', xcode: '26.3' },
+              { label: 'macos-x64', os: 'macos-26', target: 'x86_64-apple-darwin', xcode: '26.6' },
               { label: 'windows-x64', os: 'windows-latest', target: 'x86_64-pc-windows-msvc' },
               { label: 'windows-arm64', os: 'windows-latest', target: 'aarch64-pc-windows-msvc' },
             ];
@@ -1001,15 +1001,6 @@ jobs:
           echo "version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
 
-      - name: Publish on-demand font assets
-        # The binaries pin these artifacts by digest, so publishing installers
-        # without them would ship terminals that can never render their fallback
-        # weights. Upload is idempotent: existing assets with the same bytes are
-        # kept, and any mismatch aborts the release.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -u scripts/release/publish_font_assets.py --upload
-
       - name: Resolve release notes
         id: release_notes
         shell: bash
@@ -1152,7 +1143,9 @@ jobs:
     name: Generate updater manifest
     needs: release
     runs-on: ubuntu-latest
-    if: inputs.upload_release
+    # Use always() with explicit needs result checks so skipped upstream
+    # reuse_run_id jobs do not transitively skip post-release jobs.
+    if: always() && inputs.upload_release && needs.release.result == 'success'
     permissions:
       contents: write
     steps:
@@ -1369,7 +1362,12 @@ jobs:
       - release
       - publish-updater
     runs-on: ubuntu-latest
-    if: needs.release.outputs.prerelease == 'true' && (startsWith(needs.release.outputs.tag, 'gpui-v') || contains(needs.release.outputs.version, 'gpui-preview') || contains(needs.release.outputs.version, 'native-preview') || contains(needs.release.outputs.version, 'rustnative-preview'))
+    if: >-
+      always() &&
+      needs.release.result == 'success' &&
+      needs.publish-updater.result == 'success' &&
+      needs.release.outputs.prerelease == 'true' &&
+      (startsWith(needs.release.outputs.tag, 'gpui-v') || contains(needs.release.outputs.version, 'gpui-preview') || contains(needs.release.outputs.version, 'native-preview') || contains(needs.release.outputs.version, 'rustnative-preview'))
     permissions:
       contents: write
     steps:
@@ -1450,7 +1448,11 @@ jobs:
       - release
       - publish-updater
     runs-on: ubuntu-latest
-    if: inputs.upload_release
+    if: >-
+      always() &&
+      inputs.upload_release &&
+      needs.release.result == 'success' &&
+      needs.publish-updater.result == 'success'
     permissions:
       contents: write
     steps:
@@ -1483,7 +1485,12 @@ jobs:
       - publish-updater
       - cleanup-sigs
     runs-on: ubuntu-latest
-    if: inputs.upload_release
+    if: >-
+      always() &&
+      inputs.upload_release &&
+      needs.release.result == 'success' &&
+      needs.publish-updater.result == 'success' &&
+      needs.cleanup-sigs.result == 'success'
     permissions:
       contents: read
     steps:

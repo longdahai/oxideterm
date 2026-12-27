@@ -8,10 +8,14 @@ mod panel;
 mod rows;
 mod selection;
 mod tree_view;
-pub use tree_view::{Disclosure, SessionFocus, SessionMetadata, SessionRequest, SessionTree};
+pub use tree_view::{
+    Disclosure, OpenNodePage, OpenNodePageKind, SessionFocus, SessionMetadata, SessionRequest,
+    SessionTree,
+};
 mod drag;
 pub use panel::{SessionFrame, SessionPanelHost};
 pub use rows::*;
+pub use selection::active_session_row_removal_target;
 pub use selection::{ActiveSessionSelectionMode, ActiveSessionSelectionTarget, SessionSelection};
 
 use gpui::{AnyView, App, AppContext, WeakEntity};
@@ -64,13 +68,47 @@ pub fn standalone_session_actions(
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SessionContextMenuTarget {
+    #[default]
+    Empty,
+    SshNode {
+        node_id: NodeId,
+        saved_connection_id: Option<String>,
+        status: ActiveSessionStatus,
+        reconnecting: bool,
+        deploy_ready: bool,
+    },
+    LocalGroup {
+        profile_id: Option<String>,
+        can_create: bool,
+    },
+    Standalone {
+        connection_id: String,
+        status: ActiveSessionStatus,
+    },
+}
+
+impl SessionContextMenuTarget {
+    pub fn deploy_ready_node(&self) -> Option<NodeId> {
+        match self {
+            Self::SshNode {
+                node_id,
+                deploy_ready: true,
+                ..
+            } => Some(node_id.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct ActiveSessions {
     pub panel: AnyView,
     dispatch: tree_view::Dispatch,
     pub mode: ActiveSessionSidebarViewMode,
     pub selection: SessionSelection,
     pub local_expanded: bool,
-    pub context_menu: Option<(f32, f32, Option<NodeId>)>,
+    pub context_menu: Option<(f32, f32, SessionContextMenuTarget)>,
     groups: HashMap<NodeId, bool>,
 }
 impl ActiveSessions {

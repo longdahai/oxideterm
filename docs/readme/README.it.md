@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../../docs/media/readme-header/it.png" alt="OxideTerm — Un client SSH nativo e gratuito per lavorare sui server remoti." width="920">
+<img src="../../docs/media/readme-header/en.png" alt="OxideTerm — Un client SSH nativo e gratuito per lavorare sui server remoti." width="920">
 
 ---
 
@@ -15,9 +15,10 @@
 [**Scarica**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**Documentazione**](https://oxideterm.app) ·
 [**Registro delle modifiche**](../../.github/release-notes/stable-changelog.md) ·
+[**FAQ**](#faq) ·
 [**Segnala un problema**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
-[English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
+[English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Polski](README.pl.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
 <img src="../../docs/screenshots/dashboard.png" alt="Dashboard topologica delle connessioni con statistiche del pool locale e nodi SSH, Mosh e RDP attivi" width="920">
 
@@ -34,7 +35,7 @@ OxideTerm è un client SSH nativo, gratuito e open source per macOS, Windows e L
 - **Porta con te i tuoi host.** Importa da `~/.ssh/config` oppure da SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell e XTerminal, con anteprima prima del salvataggio.
 - **Funziona ovunque, si collega a tutto.** macOS, Windows e Linux (x64, ARM64, RISC-V, LoongArch64), oltre a [iOS e Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, seriale, Telnet e BLE, dai vecchi server OpenSSH al KEX post-quantistico e a SM2/SM3/SM4 (GMSSL).
 - **Manutenzione attiva e aggiornamenti regolari.**
-- **Leggero sulla memoria.** Disegnato sulla GPU con [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), il framework alla base di Zed. Niente Electron, niente WebView, niente GC. Circa 81 MB a riposo su macOS e 24 MB su Windows, con scrollback compresso.
+- **Leggero sulla memoria.** Disegnato sulla GPU con [GPUI](https://gpui.rs/), il framework alla base di Zed. Niente Electron, niente WebView, niente GC. Circa 81 MB a riposo su macOS e 24 MB su Windows, con scrollback compresso.
 - **Su misura per te.** Temi separati per app e terminale, editor di temi integrato, effetto vetro smerigliato, sfondi immagine e video e fino a 16 riquadri divisi per scheda.
 - **Pronto per l’offline, IA facoltativa.** Un interruttore, o l’opzione `--offline`, disattiva i controlli degli aggiornamenti, la cronologia delle versioni e le richieste al marketplace dei plugin, mentre le connessioni locali e intranet continuano a funzionare: ideale per reti isolate. L’IA resta disattivata finché non la attivi. Nessun account e nessuna telemetria, in ogni caso.
 - **Pensato per gli agenti di programmazione.** Claude Code e Codex si collegano tramite ACP, le altre CLI per agenti si avviano con un clic e, tramite MCP, gli agenti possono leggere i terminali aperti e collegarsi agli host con permessi revocabili. Inclusi skill `SKILL.md` e un IDE remoto integrato.
@@ -294,7 +295,7 @@ Le voci segnate *(plugin)* si installano dal marketplace dei plugin nell’app.
 - Liste di font con caratteri CJK dedicati, legature e pesi, e tipografia separata per l’editor
 - Scala interfaccia, stile cursore, spazi interni e animazioni
 - Scorciatoie personalizzate e impostazioni ricercabili e riordinabili
-- 11 lingue di interfaccia, input IME e testo bidirezionale
+- 16 lingue di interfaccia, input IME e testo bidirezionale
 
 ### Plugin
 
@@ -401,6 +402,23 @@ La [documentazione](https://oxideterm.app) descrive il resto. Per compilare, ved
 
 ---
 
+<a id="faq"></a>
+
+## Domande frequenti (FAQ)
+
+- **Serve un account, telemetria o l’IA per usarlo?**
+  No. Non esistono account né telemetria e OxideSens AI è disattivato per impostazione predefinita. Con `--offline` (o la modalità offline nelle Impostazioni) disattivi controlli di aggiornamento, cronologia versioni e richieste al marketplace dei plugin mantenendo attive le connessioni locali e intranet.
+- **Dove vengono salvate password e chiavi private?**
+  Le credenziali vanno nel portachiavi di sistema (macOS Keychain, Gestione credenziali di Windows o libsecret su Linux) e i segreti in memoria vengono azzerati al rilascio. I normali file di configurazione conservano solo metadati non sensibili e riferimenti sicuri.
+- **Posso importare i miei host esistenti?**
+  Sì. Importa direttamente da `~/.ssh/config`, SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal, PuTTY e pacchetti `.oxide`, con anteprima prima del salvataggio.
+- **Cosa fare se la finestra non si disegna o resta vuota?**
+  Avvia OxideTerm con `OXIDETERM_RENDER_PROFILE=compatibility` e consulta la [guida alla risoluzione dei problemi](../user-guide/en/troubleshooting.md) per GPU, Wayland/X11 e IME.
+- **Dove trovo i riferimenti di CLI, API dei plugin e MCP?**
+  Vedi il [riferimento CLI](../user-guide/en/cli.md), la [guida sviluppo e API plugin](../user-guide/en/plugin-development.md), la [guida IA e MCP](../user-guide/en/ai-and-mcp.md) e la [guida utente completa](../user-guide/en/README.md).
+
+---
+
 <a id="build-from-source"></a>
 
 ## Compilare dai sorgenti
@@ -441,7 +459,7 @@ crates/
 ├── oxideterm-gpui-ide/        # Remote IDE
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
-├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
+├── oxideterm-i18n/            # Locale catalogs for the 16 interface languages
 └── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
@@ -478,7 +496,7 @@ Grazie a tutte le persone che contribuiscono a migliorare OxideTerm.
 OxideTerm si basa su questi progetti open source:
 
 - [russh](https://github.com/warp-tech/russh) e [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH e crittografia
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): framework grafico GPU di Zed
+- [GPUI](https://gpui.rs/): framework grafico GPU di Zed
 - [Alacritty](https://github.com/alacritty/alacritty): base per la gestione dello schermo, la PTY nativa e i test di riferimento del [motore di terminale di OxideTerm](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): shell locali con ConPTY su Windows
 - [Tokio](https://tokio.rs): runtime asincrono

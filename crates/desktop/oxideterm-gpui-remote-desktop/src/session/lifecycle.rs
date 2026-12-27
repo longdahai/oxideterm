@@ -46,6 +46,7 @@ impl RemoteDesktopSessionEntity {
             self.provider = provider;
             true
         } else {
+            self.reset_keys_menu();
             self.state.apply_event(RemoteDesktopHelperEvent::Status {
                 status: RemoteDesktopSessionStatus::Disconnected,
                 message: None,
@@ -120,7 +121,7 @@ impl RemoteDesktopSessionEntity {
         }
     }
     pub fn install_release_handler(&self, cx: &mut Context<Self>) {
-        cx.on_release(|session, _cx| {
+        cx.on_release(|session, cx| {
             // Entity destruction owns helper shutdown, but never shared SSH
             // nodes, SFTP sessions, or forwarding runtimes.
             if let Some(worker_wake) = session.worker_wake.take() {
@@ -128,6 +129,7 @@ impl RemoteDesktopSessionEntity {
             }
             session.cancel_automatic_reconnect();
             session.shutdown_worker();
+            session.release_render_resources(None, cx);
             drop(session.ssh_tunnel.take());
             drop(session.password.take());
             session.credential_prompt_task.take();
@@ -139,8 +141,17 @@ impl RemoteDesktopSessionEntity {
         let window_changed = self.window_handle != window_handle;
         self.window_handle = window_handle;
         if window_changed {
+            self.presentation_window = None;
+            if let Some(compositor) = &self.compositor {
+                compositor.release_display();
+            }
+            self.cursor_repaint_pending = false;
+            self.reset_local_pointer();
+            self.pending_viewport_resize = None;
             self.clipboard_activation = None;
             self.resize_anchor = None;
+            self.suppressed_mapped_keys.clear();
+            self.reset_keys_menu();
         }
         if window_changed && let Some(worker_wake) = self.worker_wake.as_ref() {
             // A wake may have targeted the old window during handoff. Store
@@ -150,6 +161,12 @@ impl RemoteDesktopSessionEntity {
     }
 
     pub(super) fn shutdown_worker(&mut self) {
+        self.compositor.take();
+        self.presentation_window = None;
+        self.pending_viewport_resize = None;
+        self.reset_local_pointer();
+        self.reset_keys_menu();
+        self.reset_keyboard_input();
         self.audio_routing_lease.release();
         self.interrupt_gesture();
         self.last_synced_clipboard = None;
@@ -171,6 +188,10 @@ impl RemoteDesktopSessionEntity {
         self.automatic_reconnect_worker_generation = None;
         self.automatic_reconnect_attempt = 0;
         drop(self.automatic_reconnect_task.take());
+    }
+
+    pub fn set_network_availability(&mut self, network: tokio::sync::watch::Receiver<bool>) {
+        self.network = Some(network);
     }
 
     fn begin_automatic_reconnect(
@@ -210,8 +231,41 @@ impl RemoteDesktopSessionEntity {
         self.automatic_reconnect_attempt = self.automatic_reconnect_attempt.saturating_add(1);
         self.automatic_reconnect_worker_generation = Some(failed_generation);
         let delay = remote_desktop_automatic_reconnect_delay(attempt);
+        let mut network = self.network.clone();
+        if let Some(rx) = network.as_mut() {
+            rx.borrow_and_update();
+        }
+        let mut listener = self
+            .ssh_tunnel
+            .as_ref()
+            .and_then(|lease| lease.ready.clone());
         let reconnect_task = cx.spawn(async move |session, cx| {
-            Timer::after(delay).await;
+            if let Some(rx) = network.as_mut() {
+                if *rx.borrow() {
+                    tokio::select! {
+                        _ = Timer::after(delay) => {},
+                        _ = rx.changed() => {}
+                    }
+                }
+            } else {
+                Timer::after(delay).await;
+            }
+            // Wait on owned notifications rather than retrying a dead loopback port.
+            loop {
+                if let Some(rx) = network.as_mut()
+                    && rx.wait_for(|ready| *ready).await.is_err()
+                {
+                    return;
+                }
+                if let Some(rx) = listener.as_mut()
+                    && rx.wait_for(|ready| *ready).await.is_err()
+                {
+                    return;
+                }
+                if network.as_ref().is_none_or(|rx| *rx.borrow()) {
+                    break;
+                }
+            }
             let window_handle = session
                 .update(cx, |session, _cx| {
                     (session.automatic_reconnect_worker_generation == Some(failed_generation)
@@ -243,7 +297,7 @@ impl RemoteDesktopSessionEntity {
         self.automatic_reconnect_task = Some(reconnect_task);
     }
 
-    pub fn shutdown(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub fn shutdown(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let had_worker = self.worker.is_some();
         if self.connect_audit.is_some() {
             self.finish_connection_audit(oxideterm_audit::AuditOutcome::Cancelled);
@@ -266,14 +320,29 @@ impl RemoteDesktopSessionEntity {
         drop(self.ssh_tunnel.take());
         drop(self.password.take());
         self.credential_prompt_task.take();
+        self.release_render_resources(window, cx);
+    }
+
+    fn release_render_resources(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        // A tab may move before its first paint in the new window. Capture
+        // the actual atlas owner before retiring the frame.
+        let owner = self
+            .state
+            .frame_renderer_window()
+            .unwrap_or(self.window_handle);
         let images = self.state.take_all_images();
         let textures = self.state.take_all_textures();
         for image in images {
             cx.drop_image(image, window.as_deref_mut());
         }
-        // A destroyed window has already released its texture atlas.
-        if let Some(window) = window {
+        if let Some(window) = window.filter(|window| window.window_handle() == owner) {
             Self::drop_textures(textures, window);
+        } else if !textures.is_empty() {
+            // Plugin shutdown can run inside an update of the still-live owner.
+            // Defer until it is accessible again. Destroyed windows have no atlas.
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |_, window, _| Self::drop_textures(textures, window));
+            });
         }
     }
 
@@ -284,16 +353,18 @@ impl RemoteDesktopSessionEntity {
     ) -> RemoteDesktopDeliveryOutcome {
         let drain = delivery::drain_channel(&self.delivery_rx, REMOTE_DESKTOP_DELIVERY_BUDGET);
         let mut changed = false;
-        let mut frame_changed = false;
         let mut intents = Vec::new();
         for delivery in drain.items {
             match delivery {
                 RemoteDesktopWorkerDelivery::FrameReady { tab_id, generation } => {
                     debug_assert_eq!(tab_id, self.tab_id);
-                    if self.frame_slot.is_visible()
-                        && self.apply_frame_ready(generation, window, cx)
-                    {
-                        frame_changed = true;
+                    if generation != self.worker_generation || self.compositor.is_none() {
+                        continue;
+                    }
+                    if self.ui_frame_visible && self.panel.is_some() {
+                        self.request_presentation(cx);
+                    } else {
+                        self.take_composed_frame(generation, false, cx);
                     }
                 }
                 RemoteDesktopWorkerDelivery::FrameRecoveryRequired { tab_id, generation } => {
@@ -301,13 +372,9 @@ impl RemoteDesktopSessionEntity {
                     if self.worker_generation != generation {
                         continue;
                     }
-                    // Saturation breaks delta continuity, so the session asks
-                    // its helper for one new base frame.
-                    if let Some(worker) = self.worker.as_ref() {
-                        self.render_diagnostics.recovery_requests =
-                            self.render_diagnostics.recovery_requests.saturating_add(1);
-                        worker.send(RemoteDesktopHelperRequest::RequestFrame);
-                    }
+                    // The worker already requested the base; never issue a second request on paint.
+                    self.render_diagnostics.recovery_requests =
+                        self.render_diagnostics.recovery_requests.saturating_add(1);
                 }
                 RemoteDesktopWorkerDelivery::Event {
                     tab_id,
@@ -326,6 +393,7 @@ impl RemoteDesktopSessionEntity {
                         RemoteDesktopHelperEvent::CredentialsRequired { challenge_id } => {
                             self.handle_credentials_required(generation, challenge_id);
                         }
+                        RemoteDesktopHelperEvent::AudioStatus { .. } => continue,
                         RemoteDesktopHelperEvent::AudioPlaybackState {
                             active,
                             generation: audio_generation,
@@ -525,6 +593,7 @@ impl RemoteDesktopSessionEntity {
                             changed = true;
                         }
                         RemoteDesktopHelperEvent::ConnectionFailure { message, category } => {
+                            self.compositor.take();
                             tracing::warn!(
                                 protocol = ?self.profile.protocol,
                                 host = %self.profile.endpoint.host,
@@ -621,6 +690,7 @@ impl RemoteDesktopSessionEntity {
                                     }
                             );
                             if disconnected {
+                                self.compositor.take();
                                 self.release_pointer();
                                 self.audio_routing_lease.release();
                                 self.finish_connection_audit(oxideterm_audit::AuditOutcome::Failed);
@@ -646,6 +716,7 @@ impl RemoteDesktopSessionEntity {
                             }
                             if matches!(&event, RemoteDesktopHelperEvent::Cursor { .. }) {
                                 self.relative_cursor_estimate = None;
+                                self.last_absolute_move = None;
                             }
                             self.state.apply_event(event);
                             if connection_established {
@@ -690,9 +761,6 @@ impl RemoteDesktopSessionEntity {
                             None,
                         );
                     }
-                    if self.frame_slot.is_visible() {
-                        let _ = self.apply_frame_ready(generation, window, cx);
-                    }
                     if self.has_connected {
                         // A helper transport may be replaced only after this
                         // tab has proven that its profile can establish.
@@ -716,66 +784,66 @@ impl RemoteDesktopSessionEntity {
             }
         }
 
-        if changed {
-            cx.notify();
+        if changed && self.state.status() != RemoteDesktopSessionStatus::Connected {
+            self.reset_keys_menu();
+            self.suppressed_mapped_keys.clear();
+        }
+        // A window handoff can consume the original wake on the previous window.
+        if self.compositor.as_ref().is_some_and(|c| c.has_output()) {
+            self.request_presentation(cx);
         }
         RemoteDesktopDeliveryOutcome {
-            changed: changed || frame_changed,
+            changed,
             backlog_remaining: drain.outcome.backlog_remaining,
             intents,
         }
     }
 
-    pub(super) fn apply_frame_ready(
+    fn start_compositor(
         &mut self,
         generation: u64,
-        window: &mut Window,
+        slot: &RemoteDesktopFrameDeliverySlot,
+        cx: &Context<Self>,
+    ) -> RemoteDesktopWorkerWake {
+        let mut wake = RemoteDesktopWorkerWake::default();
+        self.compositor = Some(compositor::DesktopCompositor::start(
+            self,
+            generation,
+            slot.clone(),
+            &mut wake,
+            cx,
+        ));
+        wake
+    }
+
+    fn take_composed_frame(&mut self, generation: u64, display_tick: bool, cx: &mut Context<Self>) {
+        if let Some(result) = self
+            .compositor
+            .as_ref()
+            .and_then(|c| c.take_latest(display_tick))
+        {
+            self.finish_composition(generation, result, cx);
+        }
+    }
+
+    fn finish_composition(
+        &mut self,
+        generation: u64,
+        result: crate::state::FrameComposition,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if self.worker_generation != generation || !self.frame_slot.is_visible() {
-            return false;
-        }
-        let frame_slot = self.frame_slot.clone();
-        let delay = frame_slot.next_frame_ready_delay();
-        if !delay.is_zero() {
-            self.schedule_frame_apply(generation, delay, cx);
-            return false;
-        }
-
-        let mut events = Vec::new();
-        let started_at = Instant::now();
-        let mut budget_hit = false;
-        for index in 0..REMOTE_DESKTOP_FRAME_READY_DRAIN_LIMIT {
-            if index > 0 && started_at.elapsed() >= REMOTE_DESKTOP_FRAME_READY_DRAIN_BUDGET {
-                budget_hit = true;
-                break;
-            }
-            let Some(event) = frame_slot.take() else {
-                break;
-            };
-            // Apply one bounded batch so image uploads cannot monopolize GPUI.
-            events.push(event);
-        }
-        let drained_events = events.len();
-        if drained_events == 0 {
-            frame_slot.complete_delivery();
-            return false;
-        }
-
-        frame_slot.mark_frame_presented();
-        let apply_started_at = Instant::now();
+    ) {
         let previous_status = self.state.status();
-        let apply_stats = self.state.apply_frame_events(events);
+        let apply_stats = result.stats;
+        let drained_events = apply_stats.events;
+        let apply_elapsed = result.elapsed;
+        let budget_hit = result.budget_hit;
+        self.state.publish_composition(result);
         let status = self.state.status();
         if status == RemoteDesktopSessionStatus::Connected {
             self.mark_connection_established();
         }
-        let apply_elapsed = apply_started_at.elapsed();
         let retired_images = self.state.take_retired_images();
         let retired_textures = self.state.take_retired_textures();
-        for buffer in self.state.take_recycled_frame_buffers() {
-            frame_slot.recycle_frame_buffer(buffer);
-        }
         let retired_image_count = retired_images.len();
         let retired_texture_count = retired_textures.len();
         self.render_diagnostics.record_batch(
@@ -815,19 +883,57 @@ impl RemoteDesktopSessionEntity {
                 self.render_diagnostics,
             );
         }
-        self.drop_images(retired_images, window, cx);
-        Self::drop_textures(retired_textures, window);
-        if frame_slot.complete_delivery() && frame_slot.mark_frame_ready_queued() {
-            self.schedule_frame_apply(generation, frame_slot.next_frame_ready_delay(), cx);
+        if !retired_images.is_empty() || !retired_textures.is_empty() {
+            let owner = self.window_handle;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |_, window, cx| {
+                    for image in retired_images {
+                        cx.drop_image(image, Some(window));
+                    }
+                    Self::drop_textures(retired_textures, window);
+                });
+            });
         }
-        // The session is also read by the connection sidebar, including when
-        // its desktop is detached. Frames must only invalidate the mounted panel.
         if status != previous_status {
             cx.notify();
-        } else if let Some(panel) = &self.panel {
-            App::notify(cx, panel.entity_id());
         }
-        true
+    }
+
+    fn request_presentation(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_frame_visible || self.panel.is_none() || self.presentation_window.is_some() {
+            return;
+        }
+        self.presentation_window = Some(self.window_handle);
+        self.schedule_window_event(DesktopWindowDelivery::Frame(self.worker_generation), cx);
+    }
+
+    fn schedule_presentation(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.window_handle;
+        let session = cx.entity().downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = session.update(cx, |session, cx| {
+                if session.worker_generation != generation
+                    || session.presentation_window != Some(owner)
+                {
+                    return;
+                }
+                session.presentation_window = None;
+                let display_tick = session.ui_frame_visible && session.panel.is_some();
+                session.take_composed_frame(generation, display_tick, cx);
+                // Read the latest completed packet at the display tick, not the
+                // packet that woke us. MCP-only observers demand no window work.
+                if session.ui_frame_visible
+                    && let Some(panel) = &session.panel
+                {
+                    App::notify(cx, panel.entity_id());
+                }
+            });
+        });
     }
 
     fn start_worker(
@@ -850,7 +956,7 @@ impl RemoteDesktopSessionEntity {
         let frame_slot = self.frame_slot.clone();
         let delivery_tx = self.delivery_tx.clone();
         let generation = next_remote_desktop_worker_generation(self.worker_generation);
-        let worker_wake = RemoteDesktopWorkerWake::default();
+        let worker_wake = self.start_compositor(generation, &frame_slot, cx);
         let monitor_layout = remote_desktop_monitor_layout(&profile, cx);
         let worker = RemoteDesktopWorkerOwner::spawn(
             self.tab_id,
@@ -874,7 +980,7 @@ impl RemoteDesktopSessionEntity {
         self.last_sent_resize = None;
         self.last_viewport_scale_factor = scale_factor;
         self.last_monitor_layout = monitor_layout;
-        self.last_lock_keys = None;
+        self.reset_keyboard_input();
         self.wheel_pixel_remainder = remote_desktop_empty_wheel_delta();
         self.state.apply_event(RemoteDesktopHelperEvent::Status {
             status: RemoteDesktopSessionStatus::Connecting,
@@ -911,7 +1017,7 @@ impl RemoteDesktopSessionEntity {
         // Helper replacement preserves presentation visibility independently
         // from the worker lifetime.
         frame_slot.set_visible(self.frame_slot.is_visible());
-        let worker_wake = RemoteDesktopWorkerWake::default();
+        let worker_wake = self.start_compositor(generation, &frame_slot, cx);
         let monitor_layout = remote_desktop_monitor_layout(&profile, cx);
         let worker = RemoteDesktopWorkerOwner::spawn(
             self.tab_id,
@@ -940,8 +1046,8 @@ impl RemoteDesktopSessionEntity {
         self.last_sent_resize = None;
         self.last_viewport_scale_factor = scale_factor;
         self.last_monitor_layout = monitor_layout;
-        self.resize_generation = Arc::new(AtomicU64::new(0));
-        self.last_lock_keys = None;
+        self.pending_viewport_resize = None;
+        self.reset_local_pointer();
         self.wheel_pixel_remainder = remote_desktop_empty_wheel_delta();
         if let Some(previous_worker_wake) = previous_worker_wake {
             previous_worker_wake.stop();
@@ -951,7 +1057,7 @@ impl RemoteDesktopSessionEntity {
         self.schedule_worker_wake(generation, worker_wake, cx);
     }
 
-    fn sync_monitor_layout(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_monitor_layout(&mut self, cx: &mut Context<Self>) {
         if !self.profile.session_options.display.use_all_monitors
             || !self.provider.capabilities.multi_monitor
         {
@@ -975,7 +1081,7 @@ impl RemoteDesktopSessionEntity {
         if layout == self.last_monitor_layout {
             return;
         }
-        self.resize_generation.fetch_add(1, Ordering::Relaxed);
+        self.pending_viewport_resize = None;
         self.last_sent_resize = None;
         let mut requested = layout.clone();
         if requested.monitors.len() == 1 {
@@ -1016,9 +1122,7 @@ impl RemoteDesktopSessionEntity {
 
     pub(super) fn resize_capability(&self) -> NegotiatedCapabilityStatus {
         self.state
-            .snapshot()
-            .negotiated_capabilities
-            .as_ref()
+            .capabilities()
             .map(|capabilities| capabilities.resize)
             .unwrap_or(NegotiatedCapabilityStatus::Unknown)
     }
@@ -1030,7 +1134,7 @@ impl RemoteDesktopSessionEntity {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.uses_monitor_layout()
-            || self.state.snapshot().status != RemoteDesktopSessionStatus::Connected
+            || self.state.status() != RemoteDesktopSessionStatus::Connected
             || !self.resize_capability().is_supported()
         {
             return false;
@@ -1043,7 +1147,7 @@ impl RemoteDesktopSessionEntity {
 
         // Explicit actions cancel any pending layout debounce and cross the
         // existing session-owned helper channel without changing its lifetime.
-        self.resize_generation.fetch_add(1, Ordering::Relaxed);
+        self.pending_viewport_resize = None;
         self.last_sent_resize = Some(resize_request);
         self.state.mark_resize_requested(size);
         worker.send(RemoteDesktopHelperRequest::Resize { size, scale_factor });
@@ -1079,6 +1183,7 @@ impl RemoteDesktopSessionEntity {
             return false;
         }
         self.follow_window_size = enabled;
+        self.pending_viewport_resize = None;
         if enabled {
             self.fit_current_viewport_immediately(scale_factor, cx);
         }
@@ -1111,11 +1216,8 @@ impl RemoteDesktopSessionEntity {
             // before deciding whether the helper can start.
             self.last_viewport_scale_factor = Some(scale_factor);
         }
-        // Local layout passes also run without incoming RDP frames (for example after hotplug).
-        if self.worker.is_some() {
-            self.sync_monitor_layout(cx);
-        }
-        let snapshot = self.state.snapshot();
+        let snapshot = self.state.presentation();
+        let status = snapshot.status;
         let Some(viewport_size) = self.geometry.viewport_size() else {
             return false;
         };
@@ -1133,7 +1235,7 @@ impl RemoteDesktopSessionEntity {
                 return false;
             }
             if matches!(
-                snapshot.status,
+                status,
                 RemoteDesktopSessionStatus::Idle
                     | RemoteDesktopSessionStatus::Connecting
                     | RemoteDesktopSessionStatus::Reconnecting
@@ -1147,11 +1249,17 @@ impl RemoteDesktopSessionEntity {
             }
             return false;
         }
-        if snapshot.status != RemoteDesktopSessionStatus::Connected {
+        if status != RemoteDesktopSessionStatus::Connected {
             return false;
         }
         if self.uses_monitor_layout() || !self.follow_window_size {
             return false;
+        }
+        if let Some((scheduled, _)) = &self.pending_viewport_resize {
+            if *scheduled == resize_request {
+                return false;
+            }
+            self.pending_viewport_resize = None;
         }
         let should_send_resize = remote_desktop_resize_request_needed_for_capability(
             self.resize_capability().is_supported(),
@@ -1171,30 +1279,26 @@ impl RemoteDesktopSessionEntity {
             return false;
         }
 
-        self.last_sent_resize = Some(resize_request);
-        self.state.mark_resize_requested(request_size);
-        let generation = self.resize_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let resize_generation = self.resize_generation.clone();
-        let Some(request_tx) = self
-            .worker
-            .as_ref()
-            .and_then(RemoteDesktopWorkerOwner::request_sender_cloned)
-        else {
-            return true;
-        };
-        thread::Builder::new()
-            .name("remote-desktop-resize-debounce".to_string())
-            .spawn(move || {
-                thread::sleep(REMOTE_DESKTOP_RESIZE_DEBOUNCE);
-                if resize_generation.load(Ordering::Relaxed) == generation {
-                    let _ = request_tx.send(RemoteDesktopHelperRequest::Resize {
-                        size: resize_request.size,
-                        scale_factor: resize_request.scale_factor,
-                    });
+        let generation = self.worker_generation;
+        let deadline = cx
+            .background_executor()
+            .timer(REMOTE_DESKTOP_RESIZE_DEBOUNCE);
+        let task = cx.spawn(async move |session, cx| {
+            deadline.await;
+            let _ = session.update(cx, |session, cx| {
+                if session.worker_generation != generation || !session.follow_window_size {
+                    return;
                 }
-            })
-            .ok();
-        true
+                session.pending_viewport_resize = None;
+                session.send_resize_immediately(
+                    resize_request.size,
+                    resize_request.scale_factor,
+                    cx,
+                );
+            });
+        });
+        self.pending_viewport_resize = Some((resize_request, task));
+        false
     }
 
     pub fn schedule_initial_layout_probe(
@@ -1313,7 +1417,7 @@ impl RemoteDesktopSessionEntity {
                             }
                         }
                         DesktopWindowDelivery::Frame(_) => {
-                            session.apply_frame_ready(generation, window, cx);
+                            session.schedule_presentation(generation, window, cx);
                         }
                     }
                 });
@@ -1341,14 +1445,26 @@ impl RemoteDesktopSessionEntity {
     }
 
     pub fn set_frame_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let became_visible = visible && !self.ui_frame_visible;
         self.ui_frame_visible = visible;
+        if became_visible
+            && (self.state.frame_size().is_some()
+                || self.compositor.as_ref().is_some_and(|c| c.has_output()))
+        {
+            self.request_presentation(cx);
+        }
         if !visible {
             self.clipboard_activation = None;
         }
         self.apply_frame_visibility(cx);
+        if !visible && self.presentation_window.take().is_some() {
+            // A hidden window may never tick. Consume its outstanding notice
+            // now so a later MCP-only size or epoch change can wake us.
+            self.take_composed_frame(self.worker_generation, false, cx);
+        }
     }
 
-    pub(super) fn apply_frame_visibility(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn apply_frame_visibility(&mut self, _cx: &mut Context<Self>) {
         let effective_visible = self.ui_frame_visible || self.public_mcp_frame_observers > 0;
         let visibility_changed = self.frame_slot.is_visible() != effective_visible;
         let recovery_required = self.frame_slot.set_visible(effective_visible);
@@ -1362,8 +1478,11 @@ impl RemoteDesktopSessionEntity {
             // sparse deltas do not become an unbounded off-screen history.
             let _ = request_tx.send(RemoteDesktopHelperRequest::RequestFrame);
         }
-        if effective_visible && visibility_changed && self.frame_slot.has_queued_frame_events() {
-            self.schedule_frame_apply(self.worker_generation, Duration::ZERO, cx);
+        if let Some(compositor) = &self.compositor {
+            compositor.set_visible(
+                self.ui_frame_visible,
+                effective_visible && visibility_changed,
+            );
         }
     }
 }

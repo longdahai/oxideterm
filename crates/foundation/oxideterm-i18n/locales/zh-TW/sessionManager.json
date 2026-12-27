@@ -32,6 +32,9 @@
       "connect_group": "連線分組",
       "confirm_delete_group": "刪除群組 \"{{name}}\"？此群組及其巢狀群組中的已儲存連線將移至未分組。"
     },
+    "sort": {
+      "custom": "自訂順序"
+    },
     "table": {
       "name": "名稱",
       "host": "主機",
@@ -85,6 +88,9 @@
     "toast": {
       "connection_deleted": "連線已刪除",
       "connections_deleted": "已刪除 {{count}} 個連線",
+      "delete_failed": "無法儲存刪除結果，請重試。",
+      "cleanup_failed": "部分相關記錄未能清除。",
+      "delete_skipped": "略過 {{count}} 項",
       "connection_duplicated": "連線已複製",
       "connection_not_found": "找不到已儲存的連線",
       "connect_group_skipped": "{{count}} 個設定在連線前需要憑證或需要處理",

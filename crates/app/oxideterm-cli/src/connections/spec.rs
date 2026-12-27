@@ -325,6 +325,7 @@ pub(super) fn connection_request_from_spec(
             .map(|connection| connection.options.dedicated_new_terminal_connection)
             .unwrap_or(false),
         open_sftp_on_connect: oxideterm_connections::SshToolPreferences {
+            ssh_config_auth: None,
             sftp_on_connect: existing
                 .is_some_and(|connection| connection.options.open_sftp_on_connect),
             ssh_tools: existing
@@ -345,6 +346,8 @@ pub(super) fn connection_request_from_spec(
         default_project_directory: spec.default_project_directory.unwrap_or_else(|| {
             existing.and_then(|connection| connection.options.default_project_directory.clone())
         }),
+        disable_remote_env_detection: existing
+            .is_some_and(|connection| connection.options.disable_remote_env_detection),
         pre_connect_command: spec.pre_connect_command.unwrap_or_else(|| {
             existing.and_then(|connection| connection.options.pre_connect_command.clone())
         }),

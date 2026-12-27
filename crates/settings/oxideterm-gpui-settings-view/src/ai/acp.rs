@@ -181,27 +181,48 @@ impl AcpPage<'_> {
         self.i18n.t(key).replace("{{error}}", error)
     }
 
-    fn i18n_count(&self, key: &str, count: usize) -> String {
-        self.i18n.t(key).replace("{{count}}", &count.to_string())
-    }
-
     fn current_settings_input_value(&self, input: SettingsInput, _: &App) -> String {
         persisted_settings_input_value(self.settings, input).unwrap_or_default()
     }
     fn ai_readonly_value(&self, label: String) -> AnyElement {
+        let modern = self.tokens.is_modern_shell();
         div()
             .w(px(AI_READONLY_VALUE_WIDTH))
             .max_w_full()
             .min_w(px(0.0))
-            .h(px(32.0))
-            .rounded(px(self.tokens.radii.md))
+            .h(px(if modern {
+                self.tokens.metrics.ui_control_height
+            } else {
+                32.0
+            }))
+            .rounded(px(if modern {
+                self.tokens.radii.md
+            } else {
+                self.tokens.radii.md
+            }))
             .border_1()
-            .border_color(rgba((self.tokens.ui.border << 8) | 0x66))
-            .bg(rgba((self.tokens.ui.bg << 8) | 0x66))
-            .px(px(10.0))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(self.tokens)
+            } else {
+                rgba((self.tokens.ui.border << 8) | 0x66)
+            })
+            .bg(if modern {
+                oxideterm_gpui_ui::control_field_fill_color(self.tokens)
+            } else {
+                rgba((self.tokens.ui.bg << 8) | 0x66)
+            })
+            .px(px(if modern {
+                self.tokens.metrics.ui_control_padding_x
+            } else {
+                10.0
+            }))
             .flex()
             .items_center()
-            .text_size(px(12.0))
+            .text_size(px(if modern {
+                self.tokens.metrics.ui_text_sm
+            } else {
+                12.0
+            }))
             .text_color(rgb(self.tokens.ui.text_muted))
             .child(div().min_w(px(0.0)).truncate().child(label))
             .into_any_element()
@@ -230,7 +251,8 @@ impl AcpPage<'_> {
                     .child(settings_ai_section_heading(
                         self.tokens,
                         self.i18n.t("ai.model_selector.custom_acp_agents"),
-                        self.i18n_count("settings_view.ai.acp_agents_summary", agent_count),
+                        self.i18n
+                            .t_count("settings_view.ai.acp_agents_summary", agent_count as u64),
                     ))
                     .child(
                         div()

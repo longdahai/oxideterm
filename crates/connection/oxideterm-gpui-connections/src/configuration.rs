@@ -140,6 +140,7 @@ pub fn form_from_saved_connection(
         .unwrap_or_default();
     let upstream_proxy_form = upstream_proxy_form_fields(&conn.upstream_proxy);
     let mut form = NewConnectionForm::default();
+    form.ssh_config_auth = conn.ssh_import_policy().map(|p| Box::new(p.into_owned()));
     form.name = conn.name.clone();
     form.host = conn.host.clone();
     form.port = conn.port.to_string();
@@ -208,6 +209,7 @@ pub fn form_from_saved_connection(
     form.keep_alive_count_max = conn.options.effective_keep_alive_count_max();
     form.keep_alive_count_max_text = form.keep_alive_count_max.to_string();
     form.dedicated_new_terminal_connection = conn.options.dedicated_new_terminal_connection;
+    form.remote_env_detection = !conn.options.disable_remote_env_detection;
     form.sftp_on_connect_policy = conn.options.sftp_on_connect_policy();
     form.ssh_tools = conn.options.ssh_tools;
     form.ssh_channel_strategy = conn.options.ssh_channel_strategy;
@@ -216,7 +218,7 @@ pub fn form_from_saved_connection(
         form.agent_forwarding = false;
         form.x11_forwarding = ConnectionX11ForwardingOptions::default();
     }
-    form.terminal = conn.options.terminal.clone();
+    form.terminal = conn.options.ssh_terminal();
     // Every saved-connection form receives the complete non-secret route so
     // edit, duplicate, prompt, and SSH-config entry points cannot diverge.
     form.proxy_hops = conn
@@ -243,9 +245,8 @@ pub fn restore_legacy_jump_host_in_form(
         return;
     };
     let Some(jump) = store
-        .connection_infos()
-        .into_iter()
-        .find(|candidate| candidate.id == jump_id)
+        .get(jump_id)
+        .map(oxideterm_connections::ConnectionInfo::from)
     else {
         return;
     };
@@ -522,10 +523,12 @@ pub fn save_request_from_form_with_proxy_hop_prefix(
             form,
             proxy_hop_prefix,
             persist_password_draft,
+            id.is_some(),
         ),
         id,
         None,
     )?;
+    request.open_sftp_on_connect.ssh_config_auth = form.ssh_config_auth.clone();
     request.upstream_proxy = saved_upstream_proxy_policy_from_form(form)?;
     request.proxy_command = saved_proxy_command_from_form(form);
     Ok(request)
@@ -539,10 +542,16 @@ pub fn save_request_from_form_with_existing_auth(
     validate_save_form_non_secret(form, &[])?;
     let persist_password_draft = form.password_loaded && !form.password_from_store;
     let mut request = save_request_from_draft(
-        connection_draft_from_form_with_proxy_hop_prefix(form, &mut [], persist_password_draft),
+        connection_draft_from_form_with_proxy_hop_prefix(
+            form,
+            &mut [],
+            persist_password_draft,
+            id.is_some(),
+        ),
         id,
         existing_auth,
     )?;
+    request.open_sftp_on_connect.ssh_config_auth = form.ssh_config_auth.clone();
     request.upstream_proxy = saved_upstream_proxy_policy_from_form(form)?;
     request.proxy_command = saved_proxy_command_from_form(form);
     Ok(request)
@@ -594,6 +603,7 @@ fn connection_draft_from_form_with_proxy_hop_prefix(
     form: &mut NewConnectionForm,
     proxy_hop_prefix: &mut [NewConnectionProxyHop],
     persist_password_draft: bool,
+    editing: bool,
 ) -> ConnectionDraft {
     ConnectionDraft {
         totp_credential_id: form.totp_credential_id.clone(),
@@ -627,6 +637,7 @@ fn connection_draft_from_form_with_proxy_hop_prefix(
         keep_alive_interval_seconds: form.keep_alive_interval_seconds,
         keep_alive_count_max: form.keep_alive_count_max,
         dedicated_new_terminal_connection: form.dedicated_new_terminal_connection,
+        disable_remote_env_detection: !form.remote_env_detection,
         ssh_tools: form.ssh_tools,
         open_sftp_on_connect: form.sftp_on_connect_policy
             == oxideterm_connections::ConnectionSftpOnConnectPolicy::Enabled,
@@ -637,7 +648,15 @@ fn connection_draft_from_form_with_proxy_hop_prefix(
         post_connect_command: form.post_connect_command.clone(),
         default_project_directory: form.normalized_project_directory(),
         pre_connect_command: form.pre_connect_command.clone(),
-        terminal: form.terminal.clone(),
+        terminal: {
+            let mut terminal = form.terminal.clone();
+            // When editing an existing SSH profile, an explicit reset back to Default
+            // sends an empty marker so ConnectionStore clears legacy `options.term_type`.
+            if editing && terminal.term_type.is_none() {
+                terminal.term_type = Some(String::new());
+            }
+            terminal
+        },
     }
 }
 

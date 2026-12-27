@@ -236,6 +236,16 @@ impl WebSender {
     fn toolbar_action(&mut self, action: ToolbarAction, w: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
         match action {
+            ToolbarAction::Customize(position) => {
+                use oxideterm_gpui_shell::{ShellHost, ShellRequest, toolbar_menu::Area};
+                let _ = self.host.update(cx, |host, cx| {
+                    host.request(
+                        ShellRequest::CustomizeToolbar(Area::Terminal, position),
+                        w,
+                        cx,
+                    );
+                });
+            }
             ToolbarAction::Visibility => {
                 let visible = self.model.update(cx, |m, cx| m.toggle_visible(cx));
                 self.last_show_command_sender = visible;
@@ -312,6 +322,7 @@ impl WebSender {
         mono_font: SharedString,
         font_size: f32,
         background: Rgba,
+        focused: bool,
         quick: Option<bool>,
         i18n: &I18n,
         cx: &mut Context<Self>,
@@ -324,35 +335,54 @@ impl WebSender {
         let draft =
             zeroize::Zeroizing::new(m.active_compact_draft().unwrap_or_default().to_owned());
         self.compact.update(cx, |f, cx| f.sync_value(&draft, cx));
-        let run = icon_button_with_tooltip(
-            tokens,
-            if running {
-                LucideIcon::Square
-            } else {
-                LucideIcon::Play
-            }
-            .path(),
-            14.,
-            rgb(tokens.ui.text_muted),
-            IconButtonOptions::opaque_toolbar(24., ButtonRadius::Md),
-            i18n.t(if running {
-                "terminal.sender.stop"
-            } else {
-                "terminal.sender.start"
-            }),
-            "sender-run",
-            true,
-            cx.listener(move |s, _, _, cx| {
+        let has_draft = !draft.is_empty();
+        let run = if tokens.is_modern_shell() {
+            dock::compact_submit_button(
+                tokens,
+                has_draft,
+                running,
+                cx.listener(move |s, _, _, cx| {
+                    if running {
+                        s.model.update(cx, |m, cx| m.stop(id, cx));
+                    } else {
+                        s.run(id, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+        } else {
+            icon_button_with_tooltip(
+                tokens,
                 if running {
-                    s.model.update(cx, |m, cx| m.stop(id, cx));
+                    LucideIcon::Square
                 } else {
-                    s.run(id, cx);
+                    LucideIcon::Play
                 }
-            }),
-        );
+                .path(),
+                14.,
+                rgb(tokens.ui.text_muted),
+                IconButtonOptions::opaque_toolbar(24., ButtonRadius::Md),
+                i18n.t(if running {
+                    "terminal.sender.stop"
+                } else {
+                    "terminal.sender.start"
+                }),
+                "sender-run",
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    if running {
+                        s.model.update(cx, |m, cx| m.stop(id, cx));
+                    } else {
+                        s.run(id, cx);
+                    }
+                }),
+            )
+            .into_any_element()
+        };
         dock::compact_sender(
             tokens,
             background,
+            focused,
             quick,
             None,
             div()
@@ -361,17 +391,19 @@ impl WebSender {
                 .text_size(px(font_size))
                 .child(self.compact.clone()),
             cx.listener(|s, _, w, cx| s.focus_draft(w, cx)),
-            cx.listener(|s, _, w, cx| {
-                s.toolbar_action(ToolbarAction::QuickCommands, w, cx);
-                cx.stop_propagation();
-            }),
-            Some(run.into_any_element()),
+            {
+                let owner = cx.weak_entity();
+                move |action, w, cx| {
+                    let _ = owner.update(cx, |s, cx| s.toolbar_action(action, w, cx));
+                }
+            },
+            Some(run),
         )
     }
 }
 
 impl Render for WebSender {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(host) = self.host.upgrade() else {
             return div().into_any_element();
         };
@@ -426,11 +458,17 @@ impl Render for WebSender {
                 .map(|g| (g.id, g.name.clone()))
                 .collect(),
         });
+        let buttons = toolbar::Buttons::new(&prefs.sidebar_ui.hidden_toolbar_items.terminal);
         let toolbar = Toolbar {
+            buttons,
             tokens: &tokens,
             i18n: &i18n,
             divider,
-            directory: self.directory_chip(&tokens, cx),
+            directory: if buttons.shows(toolbar::BarButton::Directory) {
+                self.directory_chip(&tokens, cx)
+            } else {
+                None
+            },
             git: None,
             project: None,
             latency: None,
@@ -470,7 +508,16 @@ impl Render for WebSender {
                 |_, _, _| {},
             )
         } else {
-            self.compact_row(&tokens, mono_font, font_size, compact_bg, quick, &i18n, cx)
+            self.compact_row(
+                &tokens,
+                mono_font,
+                font_size,
+                compact_bg,
+                self.compact.focus_handle(cx).is_focused(window),
+                quick.filter(|open| *open || buttons.shows(toolbar::BarButton::Quick)),
+                &i18n,
+                cx,
+            )
         };
         self.measurements
             .stack(
@@ -498,6 +545,8 @@ impl Workspace {
                 .command_bar
                 .quick_bar_category
                 .as_deref(),
+            background: self.chrome_fill(self.tokens.ui.bg),
+            border: self.chrome_divider(),
         }
     }
 

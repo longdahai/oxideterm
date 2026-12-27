@@ -117,6 +117,8 @@ pub enum StandaloneConnectionLaunch {
 
 pub struct StandaloneConnectionRecord {
     pending_ble: Option<crate::ble::BlePendingOpen>,
+    pending_start: Option<gpui::Task<()>>,
+    preflight: Option<crate::entity::OpenLifetime>,
     pub id: StandaloneConnectionId,
     attempt_id: String,
     pub kind: StandaloneConnectionKind,
@@ -188,6 +190,7 @@ pub fn container_launch_config_from_profile(
         pod_container: profile.pod_container.clone(),
         user: profile.user.clone(),
         working_dir: profile.working_dir.clone(),
+        term_type: profile.terminal.term_type.clone(),
         launch: profile.launch.clone(),
     }
 }
@@ -220,22 +223,14 @@ pub fn saved_container_error_label(
 pub async fn resolve_saved_container_launch(
     profile: oxideterm_connections::ContainerProfile,
 ) -> Result<oxideterm_docker::ContainerConnectionConfig, SavedContainerResolveError> {
-    let engine = profile.engine.clone();
-    let containers = oxideterm_docker::list_containers(&engine)
-        .await
-        .map_err(SavedContainerResolveError::Engine)?;
-    let entry = containers
-        .into_iter()
-        .find(|entry| {
-            entry.name == profile.container_name
-                && match (&entry.namespace, &profile.namespace) {
-                    (Some(namespace), Some(profile_namespace)) => namespace == profile_namespace,
-                    // Docker entries carry no namespace; a namespace match is
-                    // only enforceable when both sides report one.
-                    _ => true,
-                }
-        })
-        .ok_or(SavedContainerResolveError::ContainerNotFound)?;
+    let entry = oxideterm_docker::list::resolve_named(
+        &profile.engine,
+        &profile.container_name,
+        profile.namespace.as_deref(),
+    )
+    .await
+    .map_err(SavedContainerResolveError::Engine)?
+    .ok_or(SavedContainerResolveError::ContainerNotFound)?;
     // Normalize the pin with the rule the form applies on selection; keeping
     // the launch identity equal to a form-opened session lets reconnect dedup
     // match instead of stacking a second pane.
@@ -248,13 +243,14 @@ pub async fn resolve_saved_container_launch(
     }
     let pod_container = entry.normalize_pod_container(profile.pod_container.as_deref());
     Ok(oxideterm_docker::ContainerConnectionConfig {
-        engine: profile.engine,
+        engine: entry.launch_target(),
         container_id: entry.id,
         label: profile.name,
         namespace: profile.namespace,
         pod_container,
         user: profile.user,
         working_dir: profile.working_dir,
+        term_type: profile.terminal.term_type,
         launch: profile.launch,
     })
 }
@@ -262,7 +258,10 @@ pub async fn resolve_saved_container_launch(
 #[derive(Default)]
 pub struct StandaloneConnectionRegistry {
     records: Vec<StandaloneConnectionRecord>,
+    surface_revision: u64,
     snapshot_path: Option<PathBuf>,
+    writer: std::sync::Arc<persistence::SnapshotWriter>,
+    write_runtime: Option<tokio::runtime::Handle>,
 }
 
 impl StandaloneConnectionLaunch {
@@ -395,6 +394,20 @@ impl StandaloneConnectionRegistry {
                 ));
             }
         }
+        if let Some(id) = intent.standalone_attempt()
+            && let Some(record) = self.records.iter_mut().find(|r| r.attempt_id == id)
+        {
+            record.preflight = Some(Default::default());
+        }
+    }
+
+    pub fn preflight_cancellation(&self, id: &str) -> Option<tokio_util::sync::CancellationToken> {
+        self.records
+            .iter()
+            .find(|r| r.attempt_id == id)?
+            .preflight
+            .as_ref()
+            .map(|guard| guard.0.clone())
     }
     pub fn reconnect_plan(
         &self,
@@ -519,6 +532,7 @@ impl StandaloneConnectionRegistry {
                                 ),
                             host: profile.host.clone(),
                             port: profile.port,
+                            term_type: profile.terminal.term_type.clone(),
                         },
                     ),
                     terminal_options: current_profile.map_or_else(
@@ -758,6 +772,7 @@ mod tests {
             pod_container: None,
             user: None,
             working_dir: None,
+            term_type: None,
             launch: oxideterm_docker::ContainerLaunchMode::Shell { shell: None },
         }
     }
@@ -968,7 +983,13 @@ impl StandaloneConnectionRegistry {
         self.records.iter().find(|record| record.id == id)
     }
 
+    // A reconnect can change the owner of an existing pane without a tab edit.
+    pub fn surface_revision(&self) -> u64 {
+        self.surface_revision
+    }
+
     pub fn record_mut(&mut self, id: &str) -> Option<&mut StandaloneConnectionRecord> {
+        self.surface_revision = self.surface_revision.wrapping_add(1);
         self.records.iter_mut().find(|record| record.id == id)
     }
 
@@ -1016,9 +1037,12 @@ impl StandaloneConnectionRegistry {
         launch: StandaloneConnectionLaunch,
         surface: StandaloneConnectionSurface,
     ) -> StandaloneConnectionId {
+        self.surface_revision = self.surface_revision.wrapping_add(1);
         let id = uuid::Uuid::new_v4().to_string();
         self.records.push(StandaloneConnectionRecord {
             pending_ble: None,
+            pending_start: None,
+            preflight: None,
             id: id.clone(),
             attempt_id: id.clone(),
             kind,
@@ -1040,6 +1064,8 @@ impl StandaloneConnectionRegistry {
         let id = uuid::Uuid::new_v4().to_string();
         self.records.push(StandaloneConnectionRecord {
             pending_ble: None,
+            pending_start: None,
+            preflight: None,
             id: id.clone(),
             attempt_id: id.clone(),
             kind,
@@ -1068,7 +1094,10 @@ impl StandaloneConnectionRegistry {
             return false;
         };
         record.surface = Some(surface);
+        self.surface_revision = self.surface_revision.wrapping_add(1);
         record.pending_ble = None;
+        record.pending_start = None;
+        record.preflight = None;
         record.readiness = ActiveSessionReadiness::Connecting;
         true
     }
@@ -1082,6 +1111,7 @@ impl StandaloneConnectionRegistry {
             return;
         };
         // The logical connection remains available for a fresh surface after teardown.
+        self.surface_revision = self.surface_revision.wrapping_add(1);
         record.surface = None;
         record.readiness = ActiveSessionReadiness::Disconnected;
     }
@@ -1095,15 +1125,20 @@ impl StandaloneConnectionRegistry {
             if record.readiness != ActiveSessionReadiness::Connecting {
                 return;
             }
+            self.surface_revision = self.surface_revision.wrapping_add(1);
             record.surface = None;
             record.readiness = ActiveSessionReadiness::Error;
             record.pending_ble = None;
+            record.pending_start = None;
+            record.preflight = None;
         }
     }
 
     pub fn mark_disconnected(&mut self, id: &str) {
         if let Some(record) = self.record_mut(id) {
             record.pending_ble = None;
+            record.pending_start = None;
+            record.preflight = None;
             record.surface = None;
             record.readiness = ActiveSessionReadiness::Disconnected;
         }
@@ -1115,6 +1150,33 @@ impl StandaloneConnectionRegistry {
                 && record.surface.is_none()
                 && record.readiness == ActiveSessionReadiness::Connecting
         })
+    }
+
+    pub fn track_start(&mut self, attempt: Option<&str>, task: gpui::Task<()>) {
+        let Some(attempt) = attempt else {
+            task.detach();
+            return;
+        };
+        if let Some(record) = self.records.iter_mut().find(|record| {
+            record.attempt_id == attempt
+                && record.surface.is_none()
+                && record.readiness == ActiveSessionReadiness::Connecting
+        }) {
+            record.pending_start = Some(task);
+        }
+    }
+
+    pub fn cancel_pending_starts(&mut self) {
+        for record in &mut self.records {
+            if (record.pending_ble.take().is_some()
+                | record.preflight.take().is_some()
+                | record.pending_start.take().is_some())
+                && record.surface.is_none()
+                && record.readiness == ActiveSessionReadiness::Connecting
+            {
+                record.readiness = ActiveSessionReadiness::Disconnected;
+            }
+        }
     }
 
     pub fn set_ble_pending(&mut self, attempt_id: &str, task: crate::ble::BlePendingOpen) {
@@ -1137,6 +1199,8 @@ impl StandaloneConnectionRegistry {
             .find(|record| record.attempt_id == attempt_id)
         {
             record.pending_ble = None;
+            record.pending_start = None;
+            record.preflight = None;
             record.readiness = ActiveSessionReadiness::Disconnected;
         }
     }
@@ -1179,6 +1243,10 @@ impl StandaloneConnectionRegistry {
         else {
             return;
         };
+        let already_saved = matches!(
+            &record.launch,
+            StandaloneConnectionLaunch::SavedContainer { .. }
+        ) && record.title == title;
         match &mut record.launch {
             StandaloneConnectionLaunch::Container {
                 config: existing, ..
@@ -1189,7 +1257,9 @@ impl StandaloneConnectionRegistry {
             _ => {}
         }
         record.title = title.to_string();
-        self.persist();
+        if !already_saved {
+            self.persist();
+        }
     }
 
     /// Reopening a saved container profile revives its released row instead of
@@ -1249,6 +1319,8 @@ impl StandaloneConnectionRegistry {
     pub fn begin_reconnect(&mut self, id: &str) -> Option<String> {
         let record = self.record_mut(id)?;
         record.pending_ble = None;
+        record.pending_start = None;
+        record.preflight = None;
         let attempt_id = uuid::Uuid::new_v4().to_string();
         record.attempt_id = attempt_id.clone();
         record.surface = None;
@@ -1261,10 +1333,20 @@ impl StandaloneConnectionRegistry {
     /// manager open of that profile revives this row instead of stacking a
     /// second row for the same device.
     pub fn released_saved_ble_record(&self, profile_id: &str) -> Option<String> {
+        self.released_saved_record(StandaloneConnectionKind::Ble, profile_id)
+    }
+
+    pub fn released_saved_record(
+        &self,
+        kind: StandaloneConnectionKind,
+        profile_id: &str,
+    ) -> Option<String> {
         self.records.iter().rev().find_map(|record| {
-            let matches_profile = matches!(
+            let matches_profile = record.kind == kind && matches!(
                 &record.launch,
-                StandaloneConnectionLaunch::SavedBle { profile_id: id, .. } if id == profile_id
+                StandaloneConnectionLaunch::SavedBle { profile_id: id, .. }
+                | StandaloneConnectionLaunch::SavedSerial { profile_id: id, .. }
+                | StandaloneConnectionLaunch::SavedTelnet { profile_id: id, .. } if id == profile_id
             );
             if matches_profile
                 && record.surface.is_none()
@@ -1287,20 +1369,31 @@ impl StandaloneConnectionRegistry {
             .position(|record| record.attempt_id == attempt_id)
         {
             self.records.remove(index);
+            self.surface_revision = self.surface_revision.wrapping_add(1);
             self.persist();
         }
     }
 
     pub fn remove_closed_records(&mut self, ids: &HashSet<String>) {
+        self.surface_revision = self.surface_revision.wrapping_add(1);
+        let before = self.records.len();
         self.records.retain(|record| !ids.contains(&record.id));
-        self.persist();
+        if self.records.len() != before {
+            // Expiration is a deletion boundary: a restart must not restore the old rows.
+            self.persist();
+            self.flush();
+        }
     }
 
     pub fn remove(&mut self, id: &str) -> Option<StandaloneConnectionRecord> {
         let index = self.records.iter().position(|record| record.id == id)?;
         let mut record = self.records.remove(index);
+        self.surface_revision = self.surface_revision.wrapping_add(1);
         record.pending_ble = None;
+        record.pending_start = None;
+        record.preflight = None;
         self.persist();
+        self.flush();
         Some(record)
     }
 
@@ -1317,6 +1410,15 @@ impl StandaloneConnectionRegistry {
         else {
             return;
         };
+        if matches!(&record.launch,
+            StandaloneConnectionLaunch::SavedMosh{profile_id:id}|
+            StandaloneConnectionLaunch::SavedEt{profile_id:id}|
+            StandaloneConnectionLaunch::SavedBle{profile_id:id,..}|
+            StandaloneConnectionLaunch::SavedSerial{profile_id:id,..}|
+            StandaloneConnectionLaunch::SavedTelnet{profile_id:id,..} if id==&profile_id
+        ) {
+            return;
+        }
         match record.kind {
             StandaloneConnectionKind::Container => {
                 // Container launches keep their own config; a saved profile

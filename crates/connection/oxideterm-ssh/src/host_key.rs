@@ -484,38 +484,49 @@ impl client::Handler for PreflightHandler {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let PublicKeyOrCertificate::PublicKey {
-            key: server_public_key,
-            ..
-        } = server_key
-        else {
-            // Host certificates require CA, principal, validity, and revocation
-            // checks; treating the embedded key as a raw known-hosts key would
-            // silently bypass that trust policy.
+        let Some(status) = preflight_status(&self.host, self.port, server_key)? else {
             return Ok(false);
-        };
-        let status = match verify_host_key(&self.host, self.port, server_public_key)? {
-            HostKeyVerification::Verified => HostKeyStatus::Verified,
-            HostKeyVerification::Unknown {
-                fingerprint,
-                key_type,
-            } => HostKeyStatus::Unknown {
-                fingerprint,
-                key_type,
-            },
-            HostKeyVerification::Changed {
-                expected_fingerprint,
-                actual_fingerprint,
-                key_type,
-            } => HostKeyStatus::Changed {
-                expected_fingerprint,
-                actual_fingerprint,
-                key_type,
-            },
         };
         *self.status.lock().await = Some(status);
         Err(SshTransportError::PreflightComplete)
     }
+}
+
+pub(crate) fn preflight_status(
+    host: &str,
+    port: u16,
+    server_key: &PublicKeyOrCertificate,
+) -> Result<Option<HostKeyStatus>, SshTransportError> {
+    let PublicKeyOrCertificate::PublicKey {
+        key: server_public_key,
+        ..
+    } = server_key
+    else {
+        // Host certificates require CA, principal, validity, and revocation
+        // checks; treating the embedded key as a raw known-hosts key would
+        // silently bypass that trust policy.
+        return Ok(None);
+    };
+    let status = match verify_host_key(host, port, server_public_key)? {
+        HostKeyVerification::Verified => HostKeyStatus::Verified,
+        HostKeyVerification::Unknown {
+            fingerprint,
+            key_type,
+        } => HostKeyStatus::Unknown {
+            fingerprint,
+            key_type,
+        },
+        HostKeyVerification::Changed {
+            expected_fingerprint,
+            actual_fingerprint,
+            key_type,
+        } => HostKeyStatus::Changed {
+            expected_fingerprint,
+            actual_fingerprint,
+            key_type,
+        },
+    };
+    Ok(Some(status))
 }
 
 fn preflight_client_config(
@@ -524,12 +535,11 @@ fn preflight_client_config(
     algorithms: &SshAlgorithmPreferences,
 ) -> Result<client::Config, crate::SshAlgorithmPreferenceError> {
     // Host-key capture happens after algorithm negotiation, so preflight must use the login policy.
-    Ok(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(timeout_secs)),
-        preferred: crate::preferred_algorithms(legacy_compatibility, algorithms)?,
-        gex: crate::algorithms::preferred_gex(legacy_compatibility, algorithms),
-        ..client::Config::default()
-    })
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(timeout_secs));
+    config.preferred = crate::preferred_algorithms(legacy_compatibility, algorithms)?;
+    config.gex = crate::algorithms::preferred_gex(legacy_compatibility, algorithms);
+    Ok(config)
 }
 
 pub async fn check_host_key(host: &str, port: u16, timeout_secs: u64) -> HostKeyStatus {
@@ -821,14 +831,16 @@ mod tests {
                 verify_host_key("127.0.0.1", port, &old_key).unwrap(),
                 HostKeyVerification::Verified
             );
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let connections = accepted.clone();
             let server = tokio::spawn(async move {
-                let config = Arc::new(russh::server::Config {
-                    keys: vec![new_key],
-                    ..Default::default()
-                });
+                let mut config = russh::server::Config::default();
+                config.keys = vec![new_key];
+                let config = Arc::new(config);
                 let mut sessions = tokio::task::JoinSet::new();
                 loop {
                     let (stream, _) = listener.accept().await.unwrap();
+                    connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let config = config.clone();
                     sessions.spawn(async move {
                         if let Ok(session) = russh::server::run_stream(config, stream, Peer).await {
@@ -888,7 +900,42 @@ mod tests {
                 check_host_key("127.0.0.1", port, 5).await,
                 HostKeyStatus::Verified
             );
+            let mut direct = crate::SshConfig::password("127.0.0.1", port, "fixture", "unused");
+            direct.strict_host_key_checking = true;
+            direct.timeout_secs = 5;
+            // The completed gate belongs only to this attempt. Reusing the live
+            // handshake must still recheck the server key after trust changes.
+            direct.pre_connect_command = Some("fixture-gate".into());
+            direct.pre_connect_completed = true;
+            let before = accepted.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                direct.preflight_direct_terminal().await,
+                HostKeyStatus::Verified
+            );
+            crate::SshTransportClient::new(direct.clone())
+                .test_connection()
+                .await
+                .unwrap();
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1
+            );
+
+            assert_eq!(
+                direct.preflight_direct_terminal().await,
+                HostKeyStatus::Verified
+            );
             remove_host_key("127.0.0.1", port, "ssh-ed25519", &actual).unwrap();
+            assert!(matches!(
+                crate::SshTransportClient::new(direct)
+                    .test_connection()
+                    .await,
+                Err(SshTransportError::HostKeyUnknown { .. })
+            ));
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                before + 2
+            );
             assert_eq!(
                 check_host_key("127.0.0.1", port, 5).await,
                 HostKeyStatus::Unknown {

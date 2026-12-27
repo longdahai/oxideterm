@@ -167,10 +167,23 @@ pub fn decode_event_line(
     decode_line(line)
 }
 
+impl RemoteDesktopHelperEvent {
+    pub fn has_draw_commands(&self) -> bool {
+        match self {
+            Self::FrameUpdate { update } => update.draw.is_some(),
+            Self::FrameUpdateBatch { batch } => batch.updates.iter().any(|u| u.draw.is_some()),
+            _ => false,
+        }
+    }
+}
+
 pub fn write_event_line(
     writer: &mut impl Write,
     event: &RemoteDesktopHelperEvent,
 ) -> Result<(), RemoteDesktopJsonLineError> {
+    if event.has_draw_commands() {
+        return Err(RemoteDesktopJsonLineError::InvalidFrameUpdateBatch);
+    }
     match event {
         RemoteDesktopHelperEvent::Frame { frame } => write_binary_event(
             writer,
@@ -403,7 +416,9 @@ fn read_binary_event(
         RemoteDesktopBinaryEventHeader::FrameUpdateBatchBinary {
             updates,
             payload_len,
-        } => return read_binary_frame_update_batch(reader, updates, payload_len),
+        } => {
+            return read_binary_frame_update_batch(reader, updates, payload_len, take_frame_buffer);
+        }
         header => header,
     };
     let payload_len = match &header {
@@ -418,7 +433,10 @@ fn read_binary_event(
         ));
     }
     let mut payload = match &header {
-        RemoteDesktopBinaryEventHeader::FrameBinary { .. } => take_frame_buffer(payload_len),
+        RemoteDesktopBinaryEventHeader::FrameBinary { .. }
+        | RemoteDesktopBinaryEventHeader::FrameUpdateBinary { .. } => {
+            take_frame_buffer(payload_len)
+        }
         _ => vec![0; payload_len],
     };
     reader.read_exact(&mut payload)?;
@@ -471,6 +489,7 @@ fn read_binary_frame_update_batch(
     reader: &mut impl Read,
     updates: Vec<RemoteDesktopBinaryFrameUpdateHeader>,
     payload_len: usize,
+    take_frame_buffer: &mut impl FnMut(usize) -> Vec<u8>,
 ) -> Result<RemoteDesktopHelperEvent, RemoteDesktopJsonLineError> {
     if updates.is_empty() || updates.len() > REMOTE_DESKTOP_MAX_FRAME_UPDATE_BATCH_REGIONS {
         return Err(RemoteDesktopJsonLineError::InvalidFrameUpdateBatch);
@@ -493,7 +512,7 @@ fn read_binary_frame_update_batch(
     // batch-sized payload buffer while the UI is under graphics pressure.
     let mut decoded_updates = Vec::with_capacity(updates.len());
     for update in updates {
-        let mut bytes = vec![0; update.payload_len];
+        let mut bytes = take_frame_buffer(update.payload_len);
         reader.read_exact(&mut bytes)?;
         let decoded_update =
             RemoteDesktopFrameUpdate::new(update.size, update.rect, update.format, bytes)

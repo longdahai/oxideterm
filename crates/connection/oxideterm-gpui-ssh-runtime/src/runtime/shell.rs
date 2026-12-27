@@ -62,21 +62,7 @@ impl WorkspaceRuntimeEntity {
 
     pub fn remote_shell_integration_host_key(&self, node_id: &NodeId) -> Option<String> {
         let store = self.node_router.runtime_store();
-        let mut route = Vec::new();
-        for node in store.path_to_node(node_id).ok()? {
-            let snapshot = store.snapshot(&node)?;
-            if let Some(hops) = snapshot.config.proxy_chain.as_ref() {
-                for hop in hops {
-                    route.push((hop.host.clone(), hop.port, hop.username.clone()));
-                }
-            }
-            route.push((
-                snapshot.config.host,
-                snapshot.config.port,
-                snapshot.config.username,
-            ));
-        }
-        // Only endpoint identity is persisted, never authentication or agent settings.
+        let route = store.shell_integration_route(node_id)?;
         serde_json::to_string(&route).ok()
     }
 
@@ -86,6 +72,18 @@ impl WorkspaceRuntimeEntity {
         force_install: bool,
     ) -> bool {
         use settings::RemoteShellIntegrationFailure;
+        // The remote environment gate supplies HOME and the login shell, which
+        // are unavailable when this profile disables post-connect detection.
+        if !self
+            .node_router
+            .runtime_store()
+            .remote_env_detection_enabled(&node_id)
+        {
+            return false;
+        }
+        if !self.remote_shell_integration.needs_terminal_gate(&node_id) {
+            return false;
+        }
         if !force_install
             && self
                 .remote_shell_integration_host_key(&node_id)
@@ -113,14 +111,10 @@ impl WorkspaceRuntimeEntity {
                     .map_err(|_| RemoteShellIntegrationFailure::ConnectionUnavailable)?;
                 // Detection starts only after the first visible Shell request,
                 // preserving PAM, MOTD, and Last login output ordering.
-                let mut remote_env = resolved.handle.remote_env();
-                for _ in 0..80 {
-                    if remote_env.is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    remote_env = resolved.handle.remote_env();
-                }
+                let remote_env = resolved
+                    .handle
+                    .wait_for_remote_env(Duration::from_secs(8))
+                    .await;
                 let remote_env = remote_env.ok_or(RemoteShellIntegrationFailure::Integration(
                     oxideterm_terminal::RemoteShellIntegrationError::EnvironmentUnavailable,
                 ))?;

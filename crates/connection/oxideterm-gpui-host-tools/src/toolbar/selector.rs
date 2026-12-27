@@ -38,6 +38,22 @@ impl HostToolsToolbar {
         if !host.selector_open() || key.modifiers.platform || key.modifiers.control {
             return false;
         }
+        if !matches!(
+            key.key.as_str(),
+            "tab"
+                | "right"
+                | "arrowright"
+                | "left"
+                | "arrowleft"
+                | "enter"
+                | "space"
+                | " "
+                | "contextmenu"
+                | "f10"
+        ) {
+            self.row_control = None;
+            return false;
+        }
         let connections = host.monitor_connections();
         let Some(index) = host.selector_highlighted_index(&connections) else {
             return false;
@@ -50,7 +66,9 @@ impl HostToolsToolbar {
                 // Focus stays on the trigger. Only the highlighted host owns a keyboard action.
                 self.row_control = match (self.row_control, back) {
                     (None, false) if interval => Some(Control::Interval),
-                    (None | Some(Control::Interval), false) => Some(Control::Power),
+                    (None | Some(Control::Interval), false) if target.channel_ready => {
+                        Some(Control::Power)
+                    }
                     (Some(Control::Power), true) if interval => Some(Control::Interval),
                     (Some(_), true) => None,
                     _ if key.key == "tab" => return false,
@@ -110,6 +128,7 @@ impl HostToolsToolbar {
         &self,
         tokens: &ThemeTokens,
         i18n: &I18n,
+        enabled: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> (AnyElement, String) {
@@ -124,13 +143,13 @@ impl HostToolsToolbar {
             .map(|connection| monitor_connection_display_label(connection, &connections))
             .unwrap_or_else(|| i18n.t("sidebar.host_tools_polling.choose_host"));
         let can_open = !connections.is_empty();
+        let selected_id = connections.get(selected).map(|c| c.connection_id.clone());
         let open = can_open && host.selector_open();
         let origin = host.selector_focus_origin();
         let focused = window.last_input_was_keyboard()
             && (self.selector_focus.is_focused(window)
                 || browser_focus_visible(origin.is_some(), origin));
-        let running = host.active_tool().monitoring_enabled(&host.monitoring)
-            && id.is_some_and(|id| host.connection_indicator_active(id));
+        let running = enabled && id.is_some_and(|id| host.connection_indicator_active(id));
         let tooltip = connection
             .and_then(connection_tooltip)
             .map_or_else(|| label.clone(), |endpoint| format!("{label}\n{endpoint}"));
@@ -143,7 +162,7 @@ impl HostToolsToolbar {
                 "trigger",
             ))
             .debug_selector(|| "host-tools-connection".into())
-            .flex_initial()
+            .w_full()
             .min_w_0()
             .h(px(24.))
             .px_1()
@@ -158,18 +177,12 @@ impl HostToolsToolbar {
                 "lucide/server.svg",
                 12.,
                 rgb(if running {
-                    MONITOR_EMERALD
+                    theme.success
                 } else {
                     theme.text_muted
                 }),
             )))
-            .child(
-                div()
-                    .flex_initial()
-                    .min_w_0()
-                    .truncate()
-                    .child(label.clone()),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
             .when(can_open, |trigger| {
                 trigger
                     .role(gpui::Role::Button)
@@ -198,7 +211,12 @@ impl HostToolsToolbar {
                             // Outside-down capture already closed an open popup on this click.
                             if !open {
                                 this.host.update(cx, |host, cx| {
-                                    host.open_selector(selected, BrowserFocusOrigin::Pointer, cx)
+                                    host.open_selector(
+                                        selected,
+                                        selected_id.as_deref(),
+                                        BrowserFocusOrigin::Pointer,
+                                        cx,
+                                    )
                                 });
                             }
                             cx.stop_propagation();
@@ -240,11 +258,13 @@ impl HostToolsToolbar {
                 .overflow_y_scroll()
                 .track_scroll(host.selector_scroll_handle())
                 .p(px(menu_padding));
+            let labels = ConnectionLabelIndex::new(&connections);
             for (index, connection) in connections.iter().enumerate() {
                 let connection_id = connection.connection_id.clone();
+                let hover_id = connection_id.clone();
                 let selected = Some(connection.connection_id.as_str()) == selected_id;
                 let highlighted = highlighted == Some(index);
-                let display_label = monitor_connection_display_label(connection, &connections);
+                let display_label = labels.display(connection);
                 let secondary_host =
                     connection_secondary_host(connection, &display_label).map(str::to_owned);
                 let target = Target::capture(host, Some(&connection_id));
@@ -315,7 +335,7 @@ impl HostToolsToolbar {
                             if this.menu.is_none() {
                                 this.row_control = None;
                                 this.host.update(cx, |host, cx| {
-                                    host.highlight_selector_index(index, cx)
+                                    host.highlight_selector_id(&hover_id, cx)
                                 });
                             }
                         })),
@@ -365,11 +385,24 @@ impl HostToolsToolbar {
                         }
                     }))
                     .overflow_hidden()
-                    .rounded(px(tokens.radii.md))
+                    .rounded(px(if tokens.is_modern_shell() {
+                        tokens.radii.modern_menu()
+                    } else {
+                        tokens.radii.md
+                    }))
+                    .when(tokens.is_modern_shell(), |popup| popup.clip_rounded())
                     .border_1()
-                    .border_color(rgb(tokens.ui.border))
-                    .bg(rgb(tokens.ui.bg_panel))
-                    .shadow_lg(),
+                    .border_color(if tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+                    } else {
+                        rgb(tokens.ui.border)
+                    })
+                    .bg(rgb(if tokens.is_modern_shell() {
+                        tokens.ui.bg_elevated
+                    } else {
+                        tokens.ui.bg_panel
+                    }))
+                    .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens)),
             )
             .child(options)
             .vertical_scrollbar(host.selector_scroll_handle());

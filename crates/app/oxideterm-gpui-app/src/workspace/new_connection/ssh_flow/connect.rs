@@ -60,6 +60,12 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         for result in results {
+            if let SshConnectionWorkerResult::Preflight { intent, .. } = &result
+                && let Some(id) = intent.standalone_attempt()
+                && !self.standalone_connections.is_connecting_attempt(id)
+            {
+                continue;
+            }
             if let SshConnectionWorkerResult::Preflight { config, status, .. } = &result
                 && let Some(origin) = &config.discovery_origin
             {
@@ -124,6 +130,27 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         let mut adopt = |endpoint: oxideterm_gpui_connections::views::SftpConnectedEndpoint| {
+            // Another launch can win while this dedicated transport authenticates.
+            if self
+                .standalone_sftp_sessions
+                .get(&endpoint.id)
+                .is_some_and(|ep| {
+                    ep.handle.has_open_transport()
+                        && matches!(
+                            ep.handle.state(),
+                            oxideterm_ssh::ConnectionState::Active
+                                | oxideterm_ssh::ConnectionState::Idle
+                        )
+                })
+            {
+                self.ssh_registry
+                    .release(endpoint.handle.connection_id(), &endpoint.consumer);
+                return (endpoint.id, endpoint.path);
+            }
+            if let Some(previous) = self.standalone_sftp_sessions.remove(&endpoint.id) {
+                self.ssh_registry
+                    .release(&previous.connection_id, &previous.consumer);
+            }
             self.standalone_sftp_sessions.insert(
                 endpoint.id.clone(),
                 crate::workspace::sftp::StandaloneSftpRuntime {
@@ -137,20 +164,15 @@ impl WorkspaceApp {
         };
         let (primary, primary_path) = adopt(sftp.primary);
         let secondary = sftp.secondary.map(adopt);
-        let open_in_console = sftp
-            .saved_profile_id
-            .as_deref()
-            .is_some_and(|id| self.pending_sftp_console_standalone_profiles.remove(id))
-            || self
-                .pending_sftp_console_standalone_profiles
-                .remove(&primary);
+        self.sync_standalone_consoles();
         if let Some(profile_id) = sftp.saved_profile_id {
-            let _ = self
-                .connection_store
-                .mark_standalone_sftp_profile_used(&profile_id);
+            self.record_profile_usage(oxideterm_connections::UsageKind::Sftp, profile_id, cx);
         }
         self.set_connection_status(None, cx);
-        if open_in_console && secondary.is_none() {
+        if sftp.console
+            && secondary.is_none()
+            && self.settings_store.settings().sftp.console_enabled
+        {
             self.open_sftp_console_for_standalone(primary, sftp.title, primary_path, window, cx);
             return;
         }
@@ -287,19 +309,18 @@ impl WorkspaceApp {
             open_sftp_on_connect,
             ..
         } = &mut intent
-            && let Some((node_id, node_config)) =
-                oxideterm_gpui_ssh_runtime::nodes::prepare_saved_proxy_reuse(
-                    &mut self.saved_ssh_nodes,
-                    &mut self.ssh_nodes,
-                    &self.node_router,
-                    &self.connection_store,
-                    id,
-                    &config,
-                    &title,
-                )
+            && let Some(node_id) = oxideterm_gpui_ssh_runtime::nodes::prepare_saved_proxy_reuse(
+                &mut self.saved_ssh_nodes,
+                &mut self.ssh_nodes,
+                &self.node_router,
+                &self.connection_store,
+                id,
+                &config,
+                &title,
+            )
         {
             self.associate_existing_node_with_saved_connection(&node_id, id);
-            self.sync_saved_ssh_tools(cx);
+            self.sync_ssh_tool_policies(Some(&node_id), cx);
             self.arm_saved_auth_save(&node_id, auth_save_target.take());
             let open_sftp = self.resolve_open_sftp_on_connect(Some(id), *open_sftp_on_connect);
             let (id, origin) = (id.clone(), *origin);
@@ -317,13 +338,13 @@ impl WorkspaceApp {
             {
                 return;
             }
-            self.connections.finish_verified_saved_form(cx);
+            self.connections
+                .finish_verified_saved_form(attempt.as_deref(), cx);
             let result = self.queue_ssh_terminal_tab_for_node_with_mark_used(
                 origin,
                 node_id,
                 SshOpenPreflight::Verified(attempt.as_deref()),
                 config.post_connect_command.take(),
-                node_config,
                 title,
                 Some(id.clone()),
                 Some(id),
@@ -411,6 +432,7 @@ impl WorkspaceApp {
         let (previous, request) = self.connections.flow.update(cx, |flow, cx| {
             let previous = flow.active_proxy_step().map(|(_, id)| id);
             let request = flow.next_proxy_chain_request(
+                self.forwarding_runtime.handle().clone(),
                 &self.node_router,
                 &self.connection_store,
                 &self.i18n,
@@ -495,7 +517,6 @@ impl WorkspaceApp {
             terminal.node_id,
             SshOpenPreflight::Verified(None),
             post_connect_command,
-            terminal.config,
             terminal.title,
             terminal.saved_id.clone(),
             terminal.saved_id,
@@ -716,7 +737,11 @@ impl WorkspaceApp {
                 self.public_mcp
                     .cancel_public_mcp_terminal_open_if_request_ended(token)
             },
-            |id| self.standalone_sftp_sessions.contains_key(id),
+            |id| {
+                self.standalone_sftp_sessions
+                    .get(id)
+                    .is_some_and(|ep| ep.handle.has_open_transport())
+            },
             cx,
         ) else {
             return;
@@ -898,13 +923,7 @@ impl WorkspaceApp {
                     self.mark_manual_terminal_created(session_id, cx);
                 }
                 if let Some(id) = launch.saved_profile_id {
-                    let mosh = matches!(kind, SavedConnectionKind::Mosh);
-                    self.register_terminal_saved_connection(session_id, kind, id.clone(), cx);
-                    if mosh {
-                        let _ = self.connection_store.mark_mosh_profile_used(&id);
-                    } else {
-                        let _ = self.connection_store.mark_et_profile_used(&id);
-                    }
+                    self.register_terminal_saved_connection(session_id, kind, id, cx);
                 }
                 if let Some(token) = launch.token {
                     self.complete_public_mcp_standalone_terminal_open(
@@ -972,14 +991,14 @@ impl WorkspaceApp {
             self.restore_discovery_transport(node, config, cx);
             return Ok(());
         }
-        let (node_id, direct_config) = match route {
-            VerifiedManualSshRoute::Direct => (
-                self.materialize_ssh_root_node(config.clone(), title.clone(), None),
-                Some(config),
-            ),
+        let post_connect_command = config.post_connect_command.clone();
+        let node_id = match route {
+            VerifiedManualSshRoute::Direct => {
+                self.materialize_ssh_root_node(config, title.clone(), None)
+            }
             VerifiedManualSshRoute::SessionTree => {
-                let expansion = self.expand_ssh_connection_tree(None, config, title.clone())?;
-                (expansion.target_node_id, None)
+                self.expand_ssh_connection_tree(None, config, title.clone())?
+                    .target_node_id
             }
         };
         let open_sftp_on_connect = options.resolves_open_sftp_on_connect(
@@ -990,22 +1009,11 @@ impl WorkspaceApp {
             node.dedicated_new_terminal_connection = options.dedicated_new_terminal_connection;
             node.ssh_channel_strategy = options.ssh_channel_strategy;
         }
-        let Some(config) = direct_config.or_else(|| {
-            self.node_router
-                .node_runtime_snapshot(&node_id)
-                .map(|snapshot| snapshot.config)
-        }) else {
-            return Err(anyhow::anyhow!(
-                self.i18n.t("ssh.form.runtime_node_missing")
-            ));
-        };
-        let post_connect_command = config.post_connect_command.clone();
         self.queue_ssh_terminal_tab_for_node_with_mark_used(
             options.origin,
             node_id,
             SshOpenPreflight::Verified(preflight),
             post_connect_command,
-            config,
             title,
             None,
             None,
@@ -1035,7 +1043,13 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(message) = self.connections.flow.update(cx, |flow, cx| {
-            flow.start_connection_test(config, &self.connection_store, &self.i18n, cx)
+            flow.start_connection_test(
+                self.forwarding_runtime.handle().clone(),
+                config,
+                &self.connection_store,
+                &self.i18n,
+                cx,
+            )
         }) {
             self.set_connection_status(Some(message), cx);
         }

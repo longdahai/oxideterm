@@ -6,7 +6,7 @@ use oxideterm_modem_transfer::{ModemTransfer, ModemTransferRequest};
 use oxideterm_pty::tty::{self, Shell};
 use oxideterm_terminal_encoding::TerminalInputEncoder;
 use oxideterm_terminal_engine::{
-    event::{Event as AlacEvent, EventListener, Notify, OnResize},
+    event::{Event as AlacEvent, EventListener, OnResize},
     grid::{Dimensions, Scroll},
     screen::{Config, Osc52, Term},
     sync::FairMutex,
@@ -30,10 +30,13 @@ mod local_shell;
 mod local_shell_integration;
 mod output;
 mod privilege_prompt;
+pub mod resume;
 pub use output::OutputCapture;
 pub mod login;
 mod process;
 mod process_lifecycle;
+#[cfg(unix)]
+pub use process_lifecycle::finish_local_pty_closes;
 mod recording_output;
 #[cfg(test)]
 #[path = "../tests/support/recording.rs"]
@@ -97,7 +100,12 @@ pub use oxideterm_terminal_encoding::{
     EncodingHint, EncodingMismatchDetector, TERMINAL_ENCODINGS, TerminalEncoding,
     TerminalInputEncoder as RawTerminalInputEncoder, TerminalOutputDecoder,
 };
-pub use oxideterm_terminal_engine::screen::{TermMode, UnicodeWidthPolicy};
+pub use oxideterm_terminal_engine::clipboard as mime_clipboard;
+pub use oxideterm_terminal_engine::screen::{
+    TERMINAL_EMULATION_MODES, TermMode, TerminalEmulationMode, UnicodeWidthPolicy,
+};
+pub use oxideterm_terminal_engine::signals;
+pub use oxideterm_terminal_graphics::GraphicsLimits;
 pub use oxideterm_trzsz::{TrzszTransferDirection, TrzszTransferPolicy, TrzszTransferSelection};
 pub use privilege_prompt::{
     TerminalPrivilegePrompt, TerminalPrivilegePromptEvent, detect_terminal_privilege_prompt,
@@ -120,20 +128,20 @@ pub use oxideterm_ble::BleAdapterGuard;
 pub use session::{
     BLE_GATT_PROPERTY_INDICATE, BLE_GATT_PROPERTY_NOTIFY, BLE_GATT_PROPERTY_READ,
     BLE_GATT_PROPERTY_WRITE, BLE_GATT_PROPERTY_WRITE_WITHOUT_RESPONSE, InProcessInput,
-    InProcessTerminalHandle, InProcessTerminalSession,
+    InProcessOutput, InProcessTerminalHandle, InProcessTerminalSession,
 };
 pub use session::{
     BleConnectionStatus, BleGattCharacteristicInfo, BleGattError, BleGattHandle,
     BleGattServiceInfo, BleResolveError, BleResolveStage, BleResolvedLink, BleSessionConfig,
-    DockerExecSessionConfig, EtConnectionStatus, EtTerminalConfig, EtTerminalSession,
-    EtTerminalStatus, EtTunnelStatus, MoshConnectionStatus, MoshPredictionDisplay,
-    MoshTerminalConfig, ObservedInputOutcome, SerialControlLine, SerialControlState,
-    SerialDisplayMode, SerialError, SerialErrorCode, SerialFlowControl, SerialLineEnding,
-    SerialParity, SerialPortInfo, SerialRuntimeOptions, SerialSendMode, SerialSessionConfig,
-    SshPtySession, SshSessionConfig, SshShellReadiness, TelnetControlCommand, TelnetLineEndings,
-    TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget, TerminalDrainReport,
-    TerminalMagicKind, TerminalOutputProcessor, TerminalResize, TerminalSession,
-    TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
+    CheckedSerialConfig, DockerExecSessionConfig, EtConnectionStatus, EtTerminalConfig,
+    EtTerminalSession, EtTerminalStatus, EtTunnelStatus, MoshConnectionStatus,
+    MoshPredictionDisplay, MoshTerminalConfig, ObservedInputOutcome, SerialControlLine,
+    SerialControlState, SerialDisplayMode, SerialError, SerialErrorCode, SerialFlowControl,
+    SerialLineEnding, SerialParity, SerialPortInfo, SerialRuntimeOptions, SerialSendMode,
+    SerialSessionConfig, SshPtySession, SshSessionConfig, SshShellReadiness, TelnetControlCommand,
+    TelnetLineEndings, TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget,
+    TerminalDrainReport, TerminalMagicKind, TerminalOutputProcessor, TerminalResize,
+    TerminalSession, TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
     ble_device_reservation_label, ble_resolve_profile_to_session, serial_list_ports,
 };
 pub use shell_completion::{
@@ -161,7 +169,8 @@ use oxideterm_terminal_emulator::{
 };
 
 use local_graphics_event_loop::{
-    LocalGraphicsEventLoop, LocalGraphicsMsg, LocalGraphicsNotifier, LocalPtyReadReport,
+    LocalGraphicsEventLoop, LocalGraphicsMsg, LocalGraphicsNotifier,
+    backlog::{OutputReceiver, ReadReports, graphics_bytes, output_channel},
 };
 use local_shell::shell_args_for_profile;
 use local_shell_integration::{LocalShellIntegration, prepare_local_shell_launch};
@@ -184,6 +193,7 @@ fn interactive_terminal_config(scrollback_lines: usize) -> Config {
     let mut config = Config::default();
     config.scrolling_history = scrollback_lines;
     config.kitty_keyboard = true;
+    config.program_version = Some(oxideterm_environment::app_version());
     // Parse OSC 52 queries for interactive sessions; the GPUI permission gate decides whether
     // local clipboard contents are returned to the requesting process.
     config.osc52 = Osc52::CopyPaste;

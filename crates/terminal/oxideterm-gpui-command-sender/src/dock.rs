@@ -5,14 +5,108 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use oxideterm_gpui_ui::{
-    WORKSPACE_STATUS_BAR_HEIGHT as TERMINAL_SENDER_COMPACT_HEIGHT, icons::LucideIcon,
+    WORKSPACE_STATUS_BAR_HEIGHT as TERMINAL_SENDER_CLASSIC_COMPACT_HEIGHT, icons::LucideIcon,
 };
 use oxideterm_theme::ThemeTokens;
 use std::{cell::Cell, rc::Rc};
-const TERMINAL_SENDER_COMPACT_HORIZONTAL_PADDING: f32 = 12.0;
+pub const TERMINAL_SENDER_MODERN_COMPACT_HEIGHT: f32 = 38.0;
+const TERMINAL_SENDER_CLASSIC_HORIZONTAL_PADDING: f32 = 12.0;
+const TERMINAL_SENDER_MODERN_HORIZONTAL_PADDING: f32 = 12.0;
+/// Shared horizontal inset for both the Modern toolbar and flush Modern input
+/// row so the collapse chevron and prompt chevron stay vertically aligned.
+pub(crate) const TERMINAL_SENDER_MODERN_CONTENT_INSET: f32 =
+    TERMINAL_SENDER_MODERN_HORIZONTAL_PADDING;
 pub const TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT: f32 = 24.0;
 pub const TERMINAL_SENDER_COMPACT_BACKGROUND_ALPHA: u32 = 0xf2;
-const TERMINAL_SENDER_COMPACT_BORDER_ALPHA: u32 = 0x73;
+const TERMINAL_SENDER_COMPACT_BORDER_ALPHA: u32 = 0x36;
+
+/// Soft pill fill for Modern context chips (directory, git, project, latency).
+pub fn modern_context_chip_fill(tokens: &ThemeTokens, active: bool) -> Rgba {
+    let theme = tokens.ui;
+    if active {
+        rgba((theme.accent << 8) | if theme.is_light() { 0x1c } else { 0x26 })
+    } else {
+        rgba((theme.text << 8) | if theme.is_light() { 0x0d } else { 0x12 })
+    }
+}
+
+/// Subtle hairline used on the Modern bottom command dock and its internal
+/// split between the context row and the flush input row.
+pub(crate) fn modern_dock_hairline(tokens: &ThemeTokens, focused: bool) -> Rgba {
+    let theme = tokens.ui;
+    if focused {
+        rgba((theme.accent << 8) | if theme.is_light() { 0x66 } else { 0x7a })
+    } else {
+        rgba((theme.border << 8) | if theme.is_light() { 0x66 } else { 0x52 })
+    }
+}
+
+pub fn compact_sender_height(tokens: &ThemeTokens) -> f32 {
+    if tokens.is_modern_shell() {
+        TERMINAL_SENDER_MODERN_COMPACT_HEIGHT
+    } else {
+        TERMINAL_SENDER_CLASSIC_COMPACT_HEIGHT
+    }
+}
+
+/// Rounded Enter/Send action button placed at the trailing edge of the Modern
+/// compact command row. Stays quiet while the draft is empty and lights up to
+/// high contrast once input is present or a command is running.
+pub fn compact_submit_button(
+    tokens: &ThemeTokens,
+    emphasized: bool,
+    running: bool,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = tokens.ui;
+    let light = theme.is_light();
+    let (bg, hover_bg, fg) = if running {
+        (
+            rgb(theme.error),
+            rgba((theme.error << 8) | 0xd9),
+            rgb(theme.accent_text),
+        )
+    } else if emphasized {
+        let fg_hex = if light { theme.bg_card } else { theme.bg_panel };
+        (
+            rgb(theme.text_heading),
+            rgba((theme.text_heading << 8) | 0xd9),
+            rgb(fg_hex),
+        )
+    } else {
+        (
+            rgba((theme.text << 8) | if light { 0x12 } else { 0x16 }),
+            rgba((theme.text << 8) | if light { 0x1f } else { 0x24 }),
+            rgb(theme.text_muted),
+        )
+    };
+    div()
+        .id("terminal-command-submit-compact")
+        .flex_none()
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(if tokens.is_modern_shell() {
+            tokens.radii.modern_row()
+        } else {
+            tokens.radii.md
+        }))
+        .cursor_pointer()
+        .bg(bg)
+        .hover(move |style| style.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, on_press)
+        .child(icon(
+            if running {
+                LucideIcon::Square
+            } else {
+                LucideIcon::CornerDownLeft
+            },
+            if running { 11.0 } else { 14.0 },
+            fg,
+        ))
+        .into_any_element()
+}
 
 #[derive(Clone)]
 pub struct DockMeasurements {
@@ -130,19 +224,30 @@ impl DockMeasurements {
 #[derive(Clone, Copy)]
 pub struct SenderLayout {
     pub expanded: bool,
+    visible: bool,
     height: f32,
+    available_height: f32,
     resizing: bool,
 }
 impl SenderLayout {
     pub fn read(model: &TerminalCommandSenderEntity) -> Self {
         Self {
             expanded: model.is_expanded(),
+            visible: model.is_visible(),
             height: model.panel_height(),
+            available_height: model.available_height.get(),
             resizing: model.is_resizing(),
         }
     }
     pub fn reveal(self, mut tokens: ThemeTokens, content: AnyElement) -> AnyElement {
-        let target_height = self.height;
+        let compact_height = compact_sender_height(&tokens);
+        let target_height = if !self.visible {
+            0.0
+        } else if self.expanded {
+            self.height
+        } else {
+            compact_height.min(self.available_height.max(0.0))
+        };
         if self.resizing {
             tokens.motion.spatial_enabled = false;
         }
@@ -150,7 +255,7 @@ impl SenderLayout {
             >= if self.expanded {
                 TERMINAL_SENDER_MIN_HEIGHT
             } else {
-                TERMINAL_SENDER_COMPACT_HEIGHT
+                compact_height
             };
         let reveal = oxideterm_gpui_ui::motion::auto_height(
             &tokens,
@@ -250,87 +355,144 @@ impl SenderLayout {
 pub fn compact_sender(
     tokens: &ThemeTokens,
     background: Rgba,
+    focused: bool,
     quick: Option<bool>,
     suggestions: Option<AnyElement>,
     compact_input: impl IntoElement,
     focus: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    toggle_quick: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    quick_action: impl Fn(crate::toolbar::ToolbarAction, &mut Window, &mut App) + 'static,
     pointer_action: Option<AnyElement>,
 ) -> AnyElement {
     let theme = tokens.ui;
-    div()
-        .relative()
-        .flex_none()
-        .h(px(TERMINAL_SENDER_COMPACT_HEIGHT))
-        .px(px(TERMINAL_SENDER_COMPACT_HORIZONTAL_PADDING))
-        .py(px(4.0))
+    let modern = tokens.is_modern_shell();
+    let quick_hover = if modern {
+        oxideterm_gpui_ui::control_soft_hover_color(tokens)
+    } else {
+        rgb(theme.bg_hover)
+    };
+    let prompt_color = if modern && focused {
+        rgb(theme.accent)
+    } else {
+        rgb(theme.text_muted)
+    };
+    let input_row = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .border_t_1()
-        .border_color(rgba(
-            (theme.border << 8) | TERMINAL_SENDER_COMPACT_BORDER_ALPHA,
-        ))
-        .bg(background)
-        .children(suggestions)
+        .gap(px(if modern { 6.0 } else { 8.0 }))
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, focus)
+        .child(
+            div()
+                .flex_none()
+                .size(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    LucideIcon::ChevronRight,
+                    if modern { 14.0 } else { 16.0 },
+                    prompt_color,
+                )),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .h(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
                 .overflow_hidden()
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, focus)
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(LucideIcon::ChevronRight, 16.0, rgb(theme.text_muted))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
-                        .overflow_hidden()
-                        .child(compact_input),
-                ),
-        )
-        .when_some(quick, |row, quick_commands_open| {
-            row.child(
-                div()
-                    .id("terminal-command-quick-commands-compact")
-                    .flex_none()
-                    .size(px(TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(tokens.radii.md))
-                    .cursor_pointer()
-                    .bg(if quick_commands_open {
-                        rgba((theme.accent << 8) | 0x1a)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
-                    .on_mouse_down(MouseButton::Left, toggle_quick)
-                    .child(icon(
-                        LucideIcon::Zap,
-                        14.0,
-                        if quick_commands_open {
-                            rgb(theme.accent)
-                        } else {
-                            rgb(theme.text_muted)
-                        },
-                    )),
-            )
-        })
-        .children(pointer_action)
-        .into_any_element()
+                .child(compact_input),
+        );
+    let quick_button = quick.map(|quick_commands_open| {
+        div()
+            .id("terminal-command-quick-commands-compact")
+            .flex_none()
+            .size(px(if modern {
+                26.0
+            } else {
+                TERMINAL_SENDER_COMPACT_EDITOR_HEIGHT
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(if modern { 7.0 } else { tokens.radii.md }))
+            .cursor_pointer()
+            .bg(if quick_commands_open {
+                rgba((theme.accent << 8) | 0x1a)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |style| style.bg(quick_hover))
+            .on_any_mouse_down(move |event, window, cx| {
+                use crate::toolbar::ToolbarAction;
+                let action = match event.button {
+                    MouseButton::Left => ToolbarAction::QuickCommands,
+                    MouseButton::Right => ToolbarAction::Customize(event.position),
+                    _ => return,
+                };
+                quick_action(action, window, cx);
+                cx.stop_propagation();
+            })
+            .child(icon(
+                LucideIcon::Zap,
+                14.0,
+                if quick_commands_open {
+                    rgb(theme.accent)
+                } else {
+                    rgb(theme.text_muted)
+                },
+            ))
+    });
+    if modern {
+        // Full-width flush input band separated from the context row above by a
+        // soft internal hairline instead of a nested bordered capsule.
+        let row_bg = if focused && background.a >= 0.9 {
+            if theme.is_light() {
+                rgb(theme.bg_card)
+            } else {
+                rgb(theme.bg_elevated)
+            }
+        } else {
+            background
+        };
+        div()
+            .relative()
+            .flex_none()
+            .h(px(TERMINAL_SENDER_MODERN_COMPACT_HEIGHT))
+            .px(px(TERMINAL_SENDER_MODERN_HORIZONTAL_PADDING))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .border_t_1()
+            .border_color(modern_dock_hairline(tokens, focused))
+            .bg(row_bg)
+            .children(suggestions)
+            .child(input_row)
+            .children(quick_button)
+            .children(pointer_action)
+            .into_any_element()
+    } else {
+        div()
+            .relative()
+            .flex_none()
+            .h(px(TERMINAL_SENDER_CLASSIC_COMPACT_HEIGHT))
+            .px(px(TERMINAL_SENDER_CLASSIC_HORIZONTAL_PADDING))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .border_t_1()
+            .border_color(rgba(
+                (theme.border << 8) | TERMINAL_SENDER_COMPACT_BORDER_ALPHA,
+            ))
+            .bg(background)
+            .children(suggestions)
+            .child(input_row)
+            .children(quick_button)
+            .children(pointer_action)
+            .into_any_element()
+    }
 }

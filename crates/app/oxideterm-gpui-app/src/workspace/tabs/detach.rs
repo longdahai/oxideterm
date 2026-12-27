@@ -764,10 +764,9 @@ impl WorkspaceApp {
                         workspace.sync_ide_surface_mount(tab_id, cx);
                         workspace.sync_knowledge_cache_visibility(cx);
                         workspace.sync_host_tools_lifecycle(false, cx);
-                        workspace.sync_graphics_surface_visibility(cx);
                         workspace.sync_forwarding_sampling_visibility(cx);
                         workspace.bind_remote_desktop_window(tab_id, detached_window_handle, cx);
-                        workspace.resume_remote_desktop_frame_delivery(tab_id, cx);
+                        workspace.sync_window_frame_delivery(cx);
                         if let Some(exiting_visual) = exiting_visual {
                             workspace.begin_tab_visual_exit(exiting_visual, cx);
                         }
@@ -1150,7 +1149,9 @@ impl WorkspaceApp {
             .bg(rgb(theme.bg_panel))
             .border_1()
             .border_color(rgba((accent << 8) | 0xaa))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .child(Self::render_lucide_icon(icon, 16.0, rgb(accent)))
             .child(
                 div()
@@ -1276,7 +1277,9 @@ impl WorkspaceApp {
             .bg(rgb(theme.bg_panel))
             .border_1()
             .border_color(rgba((accent << 8) | 0xaa))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .child(Self::render_lucide_icon(
                 LucideIcon::ExternalLink,
                 16.0,
@@ -1357,7 +1360,9 @@ impl WorkspaceApp {
             .bg(rgb(theme.bg_panel))
             .border_1()
             .border_color(rgba((accent << 8) | 0xaa))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .child(Self::render_lucide_icon(
                 LucideIcon::PanelLeft,
                 16.0,
@@ -1463,6 +1468,7 @@ impl WorkspaceApp {
         let active_tab = self.active_tab_id(cx);
         Some(TabMenuOptions {
             kind: tab.kind.clone(),
+            color: self.tab_host.read(cx).tab_color(id),
             actions,
             terminals,
             active_merge: active_tab.filter(|to| self.can_combine_tabs(id, *to, cx)),
@@ -1502,6 +1508,10 @@ impl WorkspaceApp {
             }
             Rename => {
                 self.begin_tab_rename(id, w, cx);
+            }
+            SetColor(color) => {
+                self.tab_host
+                    .update(cx, |host, _| host.set_tab_color(id, color));
             }
             Edit => {
                 if let Some(target) = self.editable_saved_target_for_tab(id, cx) {
@@ -2274,7 +2284,20 @@ mod tests {
                     cx,
                 ));
                 let recombined_id = workspace.active_tab_id(cx).unwrap();
+                workspace.refresh_tab_affinities(cx);
+                let (_, before) = workspace.tab_scope_counts(cx);
+                assert_eq!(
+                    before.get(&TabAffinity::Ssh(NodeId::new("ciallo-node"))),
+                    Some(&1)
+                );
                 workspace.close_terminal_pane_in_tab(recombined_id, ciallo_pane, window, cx);
+                workspace.refresh_tab_affinities(cx);
+                let (_, after) = workspace.tab_scope_counts(cx);
+                assert!(!after.contains_key(&TabAffinity::Ssh(NodeId::new("ciallo-node"))));
+                assert_eq!(
+                    after.get(&TabAffinity::Ssh(NodeId::new("dero-node"))),
+                    Some(&1)
+                );
                 recombined_id
             })
         });
@@ -2479,6 +2502,7 @@ mod tests {
                         post_connect_command: None,
                         default_project_directory: None,
                         pre_connect_command: None,
+                        disable_remote_env_detection: false,
                         terminal: Default::default(),
                     })
                     .expect("saved SSH connection fixture");
@@ -2495,6 +2519,7 @@ mod tests {
                             shell_id: None,
                             cwd: None,
                             pre_connect_command: None,
+                            terminal: Default::default(),
                         },
                     )
                     .expect("saved local profile fixture");

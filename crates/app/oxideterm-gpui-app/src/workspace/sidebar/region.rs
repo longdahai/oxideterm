@@ -41,6 +41,18 @@ impl WorkspaceApp {
             .into_any_element()
     }
 
+    pub(in crate::workspace) fn context_sidebar_base_color(&self) -> u32 {
+        if oxideterm_gpui_shell::modern_context_panel_in_sheet(
+            &self.tokens,
+            self.settings_store.settings().sidebar_ui.zen_mode,
+            self.rails.right.floating(),
+        ) {
+            self.tokens.ui.bg
+        } else {
+            self.tokens.ui.shell_bg()
+        }
+    }
+
     pub(in crate::workspace) fn render_context_right_sidebar_region(
         &mut self,
         cx: &mut Context<Self>,
@@ -68,7 +80,7 @@ impl WorkspaceApp {
                 "context-sidebar-title",
                 title_role,
                 self.i18n.t(title_key),
-                theme.text,
+                theme.text_secondary,
                 cx,
             ),
         );
@@ -80,15 +92,16 @@ impl WorkspaceApp {
             ContextSidebarPanel::Assistant => self.ai.transcript.clone().into_any_element(),
             ContextSidebarPanel::HostTools => self.host_tools_panel.clone().into_any_element(),
         };
+        let base_color = self.context_sidebar_base_color();
         let region = context_panel::panel(
             &self.tokens,
             self.sidebar_placement_menu_target(cx),
             title,
             toggle,
             content,
-            self.rail_surface_background(RailSide::Right, theme.shell_bg()),
+            self.rail_surface_background(RailSide::Right, base_color),
             self.workspace_chrome_divider(),
-            self.rail_surface_background(RailSide::Right, theme.shell_bg()),
+            self.rail_surface_background(RailSide::Right, base_color),
         );
         if self.window_background_preferences().is_some()
             || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
@@ -213,7 +226,7 @@ impl WorkspaceApp {
             "sidebar-header-title",
             title_key,
             title,
-            theme.text_muted,
+            theme.text_secondary,
             cx,
         );
         let title_element = session_view::header_title(&self.tokens, transition_gen, title);
@@ -428,7 +441,7 @@ impl WorkspaceApp {
             let split_line_color = if self.embedded_sftp_sidebar_resizing {
                 rgb(self.tokens.ui.accent)
             } else {
-                rgb(self.tokens.ui.border)
+                self.workspace_chrome_divider()
             };
             let split_hover_bg =
                 rgba((self.tokens.ui.accent << 8) | EMBEDDED_SFTP_SPLIT_HOVER_ALPHA);

@@ -42,7 +42,7 @@ pub struct DockerExecSession {
     pending_events: Vec<TerminalEvent>,
     resize: TerminalResize,
     lifecycle: TerminalLifecycle,
-    runtime: Option<Runtime>,
+    shutdown: tokio_util::sync::CancellationToken,
     command_tx: tokio::sync::mpsc::Sender<DockerExecCommand>,
     title: Option<String>,
     engine: TerminalEngine,
@@ -53,6 +53,7 @@ pub struct DockerExecSession {
     encoding: TerminalEncoding,
     output_decoder: TerminalOutputDecoder,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
     input_encoder: TerminalInputEncoder,
@@ -64,7 +65,6 @@ pub struct DockerExecSession {
 enum DockerExecCommand {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    Close,
 }
 
 #[derive(Debug)]
@@ -120,15 +120,22 @@ impl DockerExecSession {
             pending
         });
 
-        let runtime = Runtime::new().ok();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let runtime = ssh_worker::standalone_runtime();
         if let Some(runtime) = runtime.as_ref() {
             let worker_config = config.clone();
-            runtime.spawn(run_docker_exec_worker(
+            let ticket = oxideterm_workspace::shutdown::register();
+            let worker = run_docker_exec_worker(
                 worker_config,
                 resize,
                 command_rx,
                 worker_tx,
-            ));
+                shutdown.clone(),
+            );
+            runtime.spawn(async move {
+                let _ticket = ticket;
+                worker.await;
+            });
         } else {
             let _ = worker_tx.send_control(DockerExecWorkerEvent::Failed(
                 "failed to initialize container exec runtime".to_string(),
@@ -148,7 +155,7 @@ impl DockerExecSession {
             pending_events: Vec::new(),
             resize,
             lifecycle: TerminalLifecycle::Running,
-            runtime,
+            shutdown,
             command_tx,
             title: None,
             engine: TerminalEngine::new(graphics_options),
@@ -159,6 +166,7 @@ impl DockerExecSession {
             encoding,
             output_decoder: TerminalOutputDecoder::new(encoding),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(encoding),
@@ -353,7 +361,7 @@ impl DockerExecSession {
         if terminal_bytes.is_empty() {
             return;
         }
-        for kind in self.magic_scan.scan(&terminal_bytes) {
+        for kind in self.magic_scan.subscribed(self.output_capture.magic, &terminal_bytes) {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
         self.advance_display(if remote_output {
@@ -368,6 +376,7 @@ impl DockerExecSession {
             self.advance_display(Input::Flush);
         }
         self.engine.end_stream();
+        self.term.lock().finish_peer();
     }
 
     fn advance_display(&mut self, input: Input<'_>) {
@@ -380,6 +389,7 @@ impl DockerExecSession {
             line_endings: None,
             prompts: None,
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
         .dispatch(
@@ -409,6 +419,7 @@ impl DockerExecSession {
             &mut self.pending_events,
             bytes,
             self.output_capture,
+            &self.manual,
         );
     }
 
@@ -423,6 +434,19 @@ impl DockerExecSession {
                 self.title = Some(self.title_text());
                 self.pending_events
                     .push(TerminalEvent::TitleChanged(self.title_text()));
+                false
+            }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events.push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
                 false
             }
             AlacEvent::Bell => {
@@ -443,6 +467,10 @@ impl DockerExecSession {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -498,7 +526,6 @@ impl DockerExecSession {
 
 impl Drop for DockerExecSession {
     fn drop(&mut self) {
-        // Dropping this backend cancels its private runtime and any pending recording.
         self.shutdown();
     }
 }
@@ -595,6 +622,10 @@ impl TerminalSessionBackend for DockerExecSession {
         self.feed_display_output(bytes, false);
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.engine.set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         if self.palette == palette {
             return;
@@ -603,6 +634,18 @@ impl TerminalSessionBackend for DockerExecSession {
         // Unchanged rows still hold colors resolved from the old palette.
         self.term.lock().mark_fully_damaged();
         self.term.lock().notify_palette_changed();
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.term.lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.term.lock().set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -624,6 +667,14 @@ impl TerminalSessionBackend for DockerExecSession {
         self.output_processor = processor;
         self.output_decoder.reset();
         self.encoding_detector.set_encoding(self.encoding);
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.manual.set(feed, self.resize.cols, self.resize.rows);
+        Ok(())
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -656,6 +707,7 @@ impl TerminalSessionBackend for DockerExecSession {
 
     fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let size = TerminalSize {
             cols: resize.cols,
@@ -665,7 +717,7 @@ impl TerminalSessionBackend for DockerExecSession {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize(size);
+            term.resize_with_area(size,resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -912,8 +964,7 @@ impl TerminalSessionBackend for DockerExecSession {
             }
             self.connected = false;
         }
-        let _ = self.send_command(DockerExecCommand::Close);
-        self.runtime = None;
+        self.shutdown.cancel();
         self.lifecycle = TerminalLifecycle::Closed;
     }
 }
@@ -926,14 +977,16 @@ async fn run_docker_exec_worker(
     initial_resize: TerminalResize,
     mut command_rx: tokio::sync::mpsc::Receiver<DockerExecCommand>,
     worker_tx: crate::backpressure::ByteBoundedSender<DockerExecWorkerEvent>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let mut transport = match oxideterm_docker::open_container_exec(
-        &config.connection,
-        initial_resize.cols as u16,
-        initial_resize.rows as u16,
-    )
-    .await
-    {
+    let opened = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        result = oxideterm_docker::open_container_exec(
+            &config.connection, initial_resize.cols as u16, initial_resize.rows as u16,
+        ) => result,
+    };
+    let mut transport = match opened {
         Ok(transport) => transport,
         Err(error) => {
             let _ = worker_tx.send_control(DockerExecWorkerEvent::Failed(error.to_string()));
@@ -942,57 +995,66 @@ async fn run_docker_exec_worker(
     };
     let _ = worker_tx.send_control(DockerExecWorkerEvent::Connected);
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; 8192]);
-    let mut pending_output: Option<std::pin::Pin<Box<_>>> = None;
-    loop {
-        tokio::select! {
-            sent = async {
-                match &mut pending_output {
-                    Some(send) => send.await,
-                    None => std::future::pending::<std::result::Result<(), DockerExecWorkerEvent>>().await,
+    let pump = async {
+        let mut pending_output: Option<std::pin::Pin<Box<_>>> = None;
+        loop {
+            tokio::select! {
+                sent = async {
+                    match &mut pending_output {
+                        Some(send) => send.await,
+                        None => std::future::pending::<std::result::Result<(), DockerExecWorkerEvent>>().await,
+                    }
+                } => {
+                    pending_output = None;
+                    if sent.is_err() { break; }
                 }
-            } => {
-                pending_output = None;
-                if sent.is_err() { break; }
-            }
-            read_result = transport.read_output(&mut buffer), if pending_output.is_none() => {
-                match read_result {
-                    Ok(0) => {
-                        let _ = worker_tx.send_control(DockerExecWorkerEvent::Eof);
-                        break;
-                    }
-                    Ok(read_count) => {
-                        let data = buffer[..read_count].to_vec();
-                        let data_len = data.len();
-                        pending_output = Some(Box::pin(worker_tx.send_async(
-                            DockerExecWorkerEvent::Output(data), data_len,
-                        )));
-                    }
-                    Err(_) => {
-                        let _ = worker_tx.send_control(DockerExecWorkerEvent::Closed);
-                        break;
-                    }
-                }
-            }
-            command = command_rx.recv() => {
-                match command {
-                    Some(DockerExecCommand::Data(bytes)) => {
-                        if transport.write_input(&bytes).await.is_err() {
+                read_result = transport.read_output(&mut buffer), if pending_output.is_none() => {
+                    match read_result {
+                        Ok(0) => {
+                            let _ = worker_tx.send_control(DockerExecWorkerEvent::Eof);
+                            break;
+                        }
+                        Ok(read_count) => {
+                            let data = buffer[..read_count].to_vec();
+                            let data_len = data.len();
+                            pending_output = Some(Box::pin(worker_tx.send_async(
+                                DockerExecWorkerEvent::Output(data), data_len,
+                            )));
+                        }
+                        Err(_) => {
                             let _ = worker_tx.send_control(DockerExecWorkerEvent::Closed);
                             break;
                         }
                     }
-                    Some(DockerExecCommand::Resize { cols, rows }) => {
-                        // A late resize on a closing session is a no-op; the
-                        // transport tolerates it so shutdown never blocks.
-                        let _ = transport.resize(cols, rows).await;
-                    }
-                    Some(DockerExecCommand::Close) | None => {
-                        transport.close().await;
-                        let _ = worker_tx.send_control(DockerExecWorkerEvent::Closed);
-                        break;
+                }
+                command = command_rx.recv() => {
+                    match command {
+                        Some(DockerExecCommand::Data(bytes)) => {
+                            if !matches!(
+                                tokio::time::timeout(std::time::Duration::from_secs(60), transport.write_input(&bytes)).await,
+                                Ok(Ok(_))
+                            ) {
+                                let _ = worker_tx.send_control(DockerExecWorkerEvent::Closed);
+                                break;
+                            }
+                        }
+                        Some(DockerExecCommand::Resize { cols, rows }) => {
+                            // Dropping a partial transport request makes the stream unsafe to reuse.
+                            if tokio::time::timeout(std::time::Duration::from_secs(15), transport.resize(cols, rows)).await.is_err() {
+                                let _ = worker_tx.send_control(DockerExecWorkerEvent::Closed);
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {},
+        _ = pump => {},
     }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), transport.close()).await;
 }

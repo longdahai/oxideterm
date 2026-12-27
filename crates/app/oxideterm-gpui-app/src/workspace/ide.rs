@@ -18,7 +18,6 @@ use std::time::SystemTime;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum IdeReconnectRestoreStatus {
     Skipped,
-    Restored,
     Pending,
 }
 
@@ -79,105 +78,77 @@ impl WorkspaceApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.node_allows_ide(&node_id) {
-            return;
-        }
         let initial_path = self
             .ssh_node_default_project_directory(&node_id)
             .or_else(|| self.active_ssh_terminal_cwd_path_for_node(&node_id, cx));
-        if self.ide_workspace.read(cx).tab_for_node(&node_id).is_some() {
-            self.open_ide_folder_picker_tab_with_initial_path(
-                node_id,
-                initial_path,
-                IdeOpenIntent::ActivateOrCreate,
-                None,
-                cx,
-            );
-            return;
-        }
-        let labels = self.ide_labels();
-        let prompt = choice_dialog(
-            self.tokens,
-            ChoiceDialog {
-                title: labels.access_title.clone(),
-                description: None,
-                choices: labels.access_modes.to_vec(),
-                cancel: labels.cancel.clone(),
-                confirm: labels.confirm.clone(),
-            },
+        self.choose_ide_access(
+            node_id,
+            initial_path,
+            IdeOpenIntent::ActivateOrCreate,
             window,
             cx,
         );
-        let window_handle = window.window_handle();
-        cx.spawn(async move |weak, cx| {
-            let access = match prompt.await {
-                Some(0) => oxideterm_ide_fs::RemoteAccess::Sftp,
-                Some(1) => {
-                    let Ok(prompt) = window_handle.update(cx, |_, window, cx| {
-                        weak.update(cx, |this, cx| {
-                            choice_dialog(
-                                this.tokens,
-                                ChoiceDialog {
-                                    title: labels.access_modes[1].clone(),
-                                    description: Some(labels.agent_choice_hint.clone()),
-                                    choices: labels.agent_choices.to_vec(),
-                                    cancel: labels.cancel.clone(),
-                                    confirm: labels.confirm.clone(),
-                                },
-                                window,
-                                cx,
-                            )
-                        })
-                    }) else {
-                        return;
-                    };
-                    let Ok(prompt) = prompt else {
-                        return;
-                    };
-                    match prompt.await {
-                        Some(0) => oxideterm_ide_fs::RemoteAccess::Commands,
-                        Some(1) => oxideterm_ide_fs::RemoteAccess::Agent,
-                        _ => return,
-                    }
-                }
-                _ => return,
-            };
-            // The dialog owns no surface or node consumer; allocate only after confirmation.
-            let _ = window_handle.update(cx, |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.ssh_nodes.contains_key(&node_id) {
-                        this.open_ide_folder_picker_tab_with_initial_path(
-                            node_id,
-                            initial_path,
-                            IdeOpenIntent::ActivateOrCreate,
-                            Some(access),
-                            cx,
-                        );
-                    }
-                });
-            });
-        })
-        .detach();
     }
 
     pub(in crate::workspace) fn open_ide_folder_picker_tab_at_path(
         &mut self,
         node_id: NodeId,
         path: String,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_path = if path.trim().is_empty() {
-            None
-        } else {
-            Some(path)
-        };
-        self.open_ide_folder_picker_tab_with_initial_path(
+        let initial_path = (!path.trim().is_empty()).then_some(path);
+        self.choose_ide_access(
             node_id,
             initial_path,
             IdeOpenIntent::ChooseFolder,
-            None,
+            window,
             cx,
         );
+    }
+
+    fn choose_ide_access(
+        &mut self,
+        node_id: NodeId,
+        initial_path: Option<String>,
+        intent: IdeOpenIntent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.node_allows_ide(&node_id) {
+            return;
+        }
+        if self.ide_workspace.read(cx).tab_for_node(&node_id).is_some() {
+            self.open_ide_folder_picker_tab_with_initial_path(
+                node_id,
+                initial_path,
+                intent,
+                None,
+                cx,
+            );
+            return;
+        }
+        let labels = self.ide_labels();
+        let prompt = self.ide_workspace.update(cx, |workspace, cx| {
+            workspace.choose_access(node_id.clone(), self.tokens, labels, window, cx)
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some(access) = prompt.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.ssh_nodes.contains_key(&node_id) {
+                    this.open_ide_folder_picker_tab_with_initial_path(
+                        node_id,
+                        initial_path,
+                        intent,
+                        Some(access),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_ide_folder_picker_tab_with_initial_path(
@@ -268,7 +239,7 @@ impl WorkspaceApp {
         &mut self,
         node_ids: &[NodeId],
         cx: &mut Context<Self>,
-    ) -> Option<ReconnectIdeSnapshot> {
+    ) -> Vec<(u64, ReconnectIdeSnapshot)> {
         self.ide_workspace.update(cx, |workspace, cx| {
             workspace.reconnect_snapshot_for_nodes(node_ids, cx)
         })
@@ -279,6 +250,32 @@ impl WorkspaceApp {
         node_id: &NodeId,
         cx: &mut Context<Self>,
     ) -> IdeReconnectRestoreStatus {
+        if let Some(job) = self.workspace_runtime.read(cx).recovery_job(node_id)
+            && !job.snapshot.ide_projects.is_empty()
+        {
+            if !self.node_allows_ide(node_id) {
+                return IdeReconnectRestoreStatus::Skipped;
+            }
+            let mut pending = false;
+            for (tab, snapshot) in &job.snapshot.ide_projects {
+                if snapshot.connection_id != node_id.0 {
+                    continue;
+                }
+                let token = format!("{}:{tab}", job.job_id);
+                if self.ide_workspace.update(cx, |workspace, cx| {
+                    workspace.restore_captured_project(*tab, token.clone(), snapshot.clone(), cx)
+                }) {
+                    self.workspace_runtime
+                        .update(cx, |runtime, _| runtime.await_project(node_id, *tab, token));
+                    pending = true;
+                }
+            }
+            return if pending {
+                IdeReconnectRestoreStatus::Pending
+            } else {
+                IdeReconnectRestoreStatus::Skipped
+            };
+        }
         let Some((ide_snapshot, snapshot_at)) = self
             .workspace_runtime
             .read(cx)
@@ -327,14 +324,12 @@ impl WorkspaceApp {
                 cx,
             )
         });
-        let (tab_id, same_project_open) = match restore {
+        self.invalidate_tab_affinities(cx);
+        let tab_id = match restore {
             ExistingReconnectRestore::Suppressed | ExistingReconnectRestore::Failed => {
                 return IdeReconnectRestoreStatus::Skipped;
             }
-            ExistingReconnectRestore::Restored {
-                tab_id,
-                same_project_was_open,
-            } => (tab_id, same_project_was_open),
+            ExistingReconnectRestore::Restored { tab_id, .. } => tab_id,
             ExistingReconnectRestore::Missing(ide_snapshot) => {
                 let tab_id = self.alloc_tab_id(cx);
                 let tokens = self.tokens;
@@ -367,7 +362,7 @@ impl WorkspaceApp {
                     },
                     cx,
                 );
-                (tab_id, false)
+                tab_id
             }
         };
 
@@ -385,11 +380,7 @@ impl WorkspaceApp {
         // Re-register only after the real surface has restored its new node owner.
         self.register_ai_runtime_ide_surface_owner(tab_id, &target_node_id, cx);
         cx.notify();
-        if same_project_open {
-            IdeReconnectRestoreStatus::Restored
-        } else {
-            IdeReconnectRestoreStatus::Pending
-        }
+        IdeReconnectRestoreStatus::Pending
     }
 
     pub(super) fn mark_ide_interrupted_for_node(
@@ -578,6 +569,21 @@ impl WorkspaceApp {
                 self.register_ai_runtime_ide_surface_owner(*tab_id, node_id, cx);
             }
             IdeWorkspaceEvent::SurfaceClosed { tab_id } => {
+                if let Some(token) = self
+                    .workspace_runtime
+                    .read(cx)
+                    .closed_project_token(tab_id.0)
+                    && let Some((node, _, true)) = self
+                        .workspace_runtime
+                        .update(cx, |runtime, _| runtime.finish_project(&token, None))
+                {
+                    self.complete_pending_ide_reconnect_restore(
+                        &node,
+                        oxideterm_ssh::PhaseResult::Skipped,
+                        "IDE surface closed".into(),
+                        cx,
+                    );
+                }
                 self.ai
                     .authority
                     .update(cx, |runtime, _cx| runtime.revoke_ide_surface(*tab_id));
@@ -590,12 +596,42 @@ impl WorkspaceApp {
                 result,
                 message,
             } => {
-                self.complete_pending_ide_reconnect_restore(
-                    reconnect_node_id,
-                    *result,
-                    message.clone(),
-                    cx,
-                );
+                let ok = *result == oxideterm_ssh::PhaseResult::Ok;
+                let completed = self.workspace_runtime.update(cx, |runtime, _| {
+                    runtime.finish_project(&reconnect_node_id.0, Some(ok))
+                });
+                if let Some((node, tab, last)) = completed {
+                    if ok
+                        && self.ide_workspace.read(cx).node_for_tab(TabId(tab)) == Some(&node)
+                        && self.node_allows_ide(&node)
+                    {
+                        self.register_ai_runtime_ide_surface_owner(TabId(tab), &node, cx);
+                    }
+                    if !last {
+                        return;
+                    }
+                    self.complete_pending_ide_reconnect_restore(
+                        &node,
+                        *result,
+                        "IDE restore finished".into(),
+                        cx,
+                    );
+                } else if self
+                    .workspace_runtime
+                    .read(cx)
+                    .recovery_job(reconnect_node_id)
+                    .is_some_and(|job| {
+                        job.status == oxideterm_ssh::ReconnectPhase::RestoreIde
+                            && job.snapshot.ide_projects.is_empty()
+                    })
+                {
+                    self.complete_pending_ide_reconnect_restore(
+                        reconnect_node_id,
+                        *result,
+                        message.clone(),
+                        cx,
+                    );
+                }
             }
         }
     }

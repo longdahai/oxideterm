@@ -4,8 +4,9 @@ use gpui::Div;
 use oxideterm_gpui_connections::active_sessions::TerminalGroup;
 use oxideterm_gpui_connections::active_sessions::{
     ActiveSessionSelectionMode, ActiveSessionSelectionTarget, ActiveSessionSidebarRow,
-    ActiveSessions, Disclosure, LocalSession, SessionFocus, SessionFrame, SessionMetadata,
-    SessionNodeRowAction, SessionPanelHost, SessionRequest, SessionTree, append_local_rows,
+    ActiveSessions, Disclosure, LocalSession, OpenNodePage, OpenNodePageKind,
+    SessionContextMenuTarget, SessionFocus, SessionFrame, SessionMetadata, SessionNodeRowAction,
+    SessionPanelHost, SessionRequest, SessionTree, append_local_rows,
     standalone_terminal_readiness, total_active_connections,
 };
 use oxideterm_gpui_ssh_runtime::sessions::{
@@ -156,12 +157,24 @@ impl WorkspaceApp {
     /// dropping it: an idle-looking parent may still own descendants that
     /// hold SFTP sessions, terminals or reconnect jobs, and the removal
     /// would tear those down with the subtree.
-    fn can_remove_inactive_session_subtree(&self, node_id: &NodeId, cx: &App) -> bool {
+    pub(in crate::workspace) fn can_remove_inactive_session_subtree(
+        &self,
+        node_id: &NodeId,
+        cx: &App,
+    ) -> bool {
         let runtime = self.workspace_runtime.read(cx);
         let dedicated_sftp = self.dedicated_sftp_connections.lock();
         session_subtree_is_inactive(&self.node_router, node_id, |id| {
-            runtime.connecting_node_locks().contains(id)
-                || runtime.has_active_reconnect_job(id)
+            runtime.has_session_connection_work(id)
+                || self.ssh_tunnels.has_pending_start(id)
+                || self.connections.flow.read(cx).proxy_chain_needs_node(id)
+                || self
+                    .forwarding_service
+                    .manager_for_node(id)
+                    .is_some_and(|manager| manager.active_forward_count() > 0)
+                || self
+                    .sftp_transfer_manager
+                    .has_unfinished_transfer_for_node(&id.0)
                 || self
                     .ssh_nodes
                     .get(id)
@@ -186,6 +199,8 @@ impl WorkspaceApp {
         // Nodes deleted together with an earlier selected ancestor are already
         // gone from the user's view, so they must not count as skipped.
         let mut covered = HashSet::new();
+        let mut standalone = HashSet::new();
+        self.session_retention.removing_batch = true;
         for target in planned {
             match target {
                 ActiveSessionSelectionTarget::Node(node_id) => {
@@ -206,22 +221,33 @@ impl WorkspaceApp {
                             covered.insert(ActiveSessionSelectionTarget::Node(descendant));
                         }
                     }
-                    self.remove_inactive_session_tree_node(&node_id, window, cx);
+                    self.remove_session_tree_for_replacement(&node_id, window, cx);
                     removed += 1;
                 }
                 ActiveSessionSelectionTarget::Standalone(connection_id) => {
                     if self.standalone_connections.record(&connection_id).is_none() {
                         continue;
                     }
-                    self.remove_standalone_connection(&connection_id, window, cx);
+                    self.close_removed_standalone_surface(&connection_id, window, cx);
+                    standalone.insert(connection_id);
                     removed += 1;
                 }
             }
         }
 
+        self.session_retention.removing_batch = false;
+        let nodes = std::mem::take(&mut self.session_retention.removed_nodes);
+        if !standalone.is_empty() {
+            self.standalone_connections
+                .remove_closed_records(&standalone);
+        }
         self.active_sessions
             .selection
             .finish_removal(selected, removed, &covered);
+        self.finish_removed_session_records(&nodes, &standalone, cx);
+        if !self.sync_session_retention(cx) && !nodes.is_empty() {
+            self.persist_session_tree_snapshot();
+        }
         self.active_sessions.context_menu = None;
         cx.notify();
     }
@@ -240,6 +266,7 @@ impl WorkspaceApp {
             return None;
         }
         self.active_sessions.selection_menu(
+            self,
             &self.tokens,
             &self.i18n,
             self.privacy_mode,
@@ -256,18 +283,22 @@ impl WorkspaceApp {
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.open_active_session_context_menu_for_node(position, None, cx);
+        self.open_active_session_context_menu_for_target(
+            position,
+            SessionContextMenuTarget::Empty,
+            cx,
+        );
     }
 
-    fn open_active_session_context_menu_for_node(
+    fn open_active_session_context_menu_for_target(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
-        deploy_node_id: Option<NodeId>,
+        target: SessionContextMenuTarget,
         cx: &mut Context<Self>,
     ) {
         self.session_sort_menu_open = false;
         self.active_sessions.context_menu =
-            Some((f32::from(position.x), f32::from(position.y), deploy_node_id));
+            Some((f32::from(position.x), f32::from(position.y), target));
         cx.stop_propagation();
         cx.notify();
     }
@@ -305,8 +336,8 @@ impl WorkspaceApp {
                 .map(str::to_owned);
         }
         self.node_router
-            .node_runtime_snapshot(node_id)
-            .and_then(|mut snapshot| snapshot.config.default_project_directory.take())
+            .runtime_store()
+            .default_project_directory(node_id)
     }
 
     /// Ctrl-clicking "New Terminal" forces the same SFTP-alongside-terminal
@@ -351,13 +382,9 @@ impl WorkspaceApp {
             self.reconnect_discovered_node(&node_id, window, cx);
             return Ok(());
         }
-        let config = self
-            .node_router
-            .node_runtime_snapshot(&node_id)
-            .map(|snapshot| snapshot.config)
-            .ok_or_else(|| anyhow::anyhow!("SSH node {} has no runtime config", node_id.0))?;
-        // Keep secret-bearing config out of virtual rows and retained listeners.
-        // A disconnected node copies it only at the explicit connect action.
+        if !self.node_router.contains_node(&node_id) {
+            anyhow::bail!("SSH node {} has no runtime config", node_id.0);
+        }
         let open_sftp_on_connect = self.resolve_open_sftp_on_connect(
             saved_connection_id.as_deref(),
             open_sftp_on_connect_override,
@@ -367,7 +394,6 @@ impl WorkspaceApp {
             node_id,
             crate::workspace::tabs::SshOpenPreflight::SessionTree,
             post_connect_command,
-            config,
             title,
             saved_connection_id,
             None,
@@ -401,7 +427,10 @@ impl WorkspaceApp {
             &sidebar.session_manual_order,
         )
     }
-    fn unfiltered_active_session_sidebar_rows(&self, cx: &App) -> Vec<ActiveSessionSidebarRow> {
+    pub(in crate::workspace) fn unfiltered_active_session_sidebar_rows(
+        &self,
+        cx: &App,
+    ) -> Vec<ActiveSessionSidebarRow> {
         let mut rows = session_rows(&self.node_router, &self.ssh_nodes);
 
         // Standalone records remain visible after their current surface is closed.
@@ -575,7 +604,77 @@ impl SessionMetadata for WorkspaceApp {
                 super::super::session_icons::session_icon_from_id(profile.icon.as_deref())
             })
             .unwrap_or(LucideIcon::Terminal.into());
+        let mut text = text;
+        let host = self.tab_host.read(cx);
+        if !self.privacy_mode
+            && !self.app_lock.locked
+            && let Some(location) = host.terminal_location(session_id)
+            && let Some(pane) = host.panes().get(&location.pane_id)
+        {
+            text.insert_str(
+                0,
+                &oxideterm_gpui_terminal::activity::badge(&pane.read(cx).program_activity),
+            );
+        }
         (text, icon)
+    }
+    fn open_node_pages(&self, id: &NodeId, cx: &App) -> Vec<OpenNodePage> {
+        let active_tab_id = self.active_content_tab_id(cx);
+        let ide_workspace = self.ide_workspace.read(cx);
+        let forwarding = self.forwarding.read(cx);
+        let mut sftp_count = 0usize;
+        let mut ide_count = 0usize;
+        let mut forwards_count = 0usize;
+        let mut pages = Vec::new();
+        for tab in self.tabs(cx) {
+            let kind = match tab.kind {
+                oxideterm_workspace::TabKind::Sftp
+                    if self.sftp_tab_nodes.get(&tab.id) == Some(id) =>
+                {
+                    sftp_count += 1;
+                    Some((
+                        OpenNodePageKind::Sftp,
+                        sftp_count,
+                        self.i18n.t("sessions.tree.actions.sftp"),
+                    ))
+                }
+                oxideterm_workspace::TabKind::Ide
+                    if ide_workspace.node_for_tab(tab.id) == Some(id) =>
+                {
+                    ide_count += 1;
+                    Some((
+                        OpenNodePageKind::Ide,
+                        ide_count,
+                        self.i18n.t("connections.monitor.ide"),
+                    ))
+                }
+                oxideterm_workspace::TabKind::Forwards
+                    if forwarding.node_for_tab(tab.id).as_ref() == Some(id) =>
+                {
+                    forwards_count += 1;
+                    Some((
+                        OpenNodePageKind::Forwards,
+                        forwards_count,
+                        self.i18n.t("sessions.tree.actions.port_forwarding"),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((kind, ordinal, base_label)) = kind {
+                let title = if ordinal > 1 {
+                    format!("{base_label} #{ordinal}")
+                } else {
+                    base_label
+                };
+                pages.push(OpenNodePage {
+                    tab_id: tab.id,
+                    kind,
+                    title,
+                    active: active_tab_id == Some(tab.id),
+                });
+            }
+        }
+        pages
     }
 }
 impl SessionPanelHost for WorkspaceApp {
@@ -691,8 +790,8 @@ impl SessionPanelHost for WorkspaceApp {
                     cx.notify();
                 }
             }
-            Menu(position, node) => {
-                self.open_active_session_context_menu_for_node(position, node, cx)
+            Menu(position, target) => {
+                self.open_active_session_context_menu_for_target(position, target, cx)
             }
             Tooltip(id, label, position) => self.queue_workspace_tooltip(
                 id,
@@ -718,11 +817,16 @@ impl SessionPanelHost for WorkspaceApp {
                 }
             }
             Close(id) => {
-                self.close_terminal_session(id, window, cx);
+                if let Some(location) = self.tab_host.read(cx).terminal_location(id) {
+                    self.request_close_terminal_pane(location.tab_id, location.pane_id, window, cx);
+                }
             }
-            OpenDesktop(id) => {
+            FocusTab(id) | OpenDesktop(id) => {
                 self.set_active_tab(id, window, cx);
                 self.dismiss_sidebar_overlay(cx);
+            }
+            CloseTab(id) => {
+                self.request_close_tab_by_id(id, window, cx);
             }
             Standalone(id, action) => match action {
                 SessionNodeRowAction::Disconnect => {

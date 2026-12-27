@@ -758,8 +758,59 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-pub(crate) type AnyMouseListener =
-    Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
+pub(crate) enum AnyMouseListener {
+    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Element(Box<ElementMouseListener>),
+}
+
+type ElementMouseCallback = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App);
+
+/// Keep the hitbox in the callback's allocation. It becomes available at paint,
+/// when the listener moves from the element into the rendered frame.
+pub(crate) struct ElementMouseListener<F: ?Sized = ElementMouseCallback> {
+    hitbox: Option<Hitbox>,
+    callback: F,
+}
+
+impl ElementMouseListener {
+    pub(crate) fn new<E: MouseEvent>(
+        listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) -> Box<Self> {
+        Box::new(ElementMouseListener {
+            hitbox: None,
+            callback: move |event: &dyn Any,
+                            phase,
+                            hitbox: &Hitbox,
+                            window: &mut Window,
+                            cx: &mut App| {
+                if let Some(event) = event.downcast_ref() {
+                    listener(event, phase, hitbox, window, cx);
+                }
+            },
+        })
+    }
+}
+
+impl AnyMouseListener {
+    fn dispatch(
+        &mut self,
+        event: &dyn Any,
+        phase: DispatchPhase,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Element(listener) => {
+                let hitbox = listener
+                    .hitbox
+                    .as_ref()
+                    .expect("listener registered without a hitbox");
+                (listener.callback)(event, phase, hitbox, window, cx);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
@@ -2235,7 +2286,7 @@ impl Window {
             }
             let initial_tree = accesskit::TreeUpdate {
                 nodes: vec![(ROOT_NODE_ID, initial_root_node)],
-                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+                tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
@@ -2398,11 +2449,10 @@ impl Window {
                 // arrived re-entrantly while a draw is on this thread's stack
                 // (e.g. via a nested message pump in the Windows window
                 // procedure), drawing would nest draws, and even touching the
-                // App would panic on its already-mutable borrow. Skip instead;
-                // the platform leaves the window invalidated (or re-invalidates
-                // it), so a fresh request arrives once the in-progress draw
-                // unwinds. Remember force_render so the deferred frame still
-                // bypasses the view cache.
+                // App would panic on its already-mutable borrow. Request another
+                // frame without borrowing App: the platform may already have
+                // validated the paint region. Preserve force_render so the
+                // deferred frame still bypasses the view cache.
                 //
                 // Returning here skips `complete_frame`, which on Wayland would
                 // stall the window's frame callbacks (no `surface.commit()`) —
@@ -2412,6 +2462,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
@@ -5618,14 +5669,14 @@ impl Window {
     ) -> Entity<S> {
         let current_view = self.current_view();
         self.with_global_id(key.into(), |global_id, window| {
-            window.with_element_state(global_id, |state: Option<Entity<S>>, window| {
-                if let Some(state) = state {
-                    (state.clone(), state)
-                } else {
-                    let new_state = cx.new(|cx| init(window, cx));
-                    Self::observe_keyed_state(&new_state, current_view, cx);
-                    (new_state.clone(), new_state)
-                }
+            window.with_element_state_mut(global_id, |state, window| {
+                state
+                    .get_or_insert_with(|| {
+                        let state = cx.new(|cx| init(window, cx));
+                        Self::observe_keyed_state(&state, current_view, cx);
+                        state
+                    })
+                    .clone()
             })
         })
     }
@@ -5661,64 +5712,69 @@ impl Window {
     where
         S: 'static,
     {
+        self.with_element_state_mut(global_id, |slot, window| {
+            let (result, state) = f(slot.take(), window);
+            *slot = Some(state);
+            result
+        })
+    }
+
+    /// Borrows an element's state during drawing without moving it out of storage.
+    /// The slot is `None` on first use. Initialize it with [`Option::get_or_insert_with`]
+    /// or [`Option::get_or_insert_default`] to reuse the value across frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the callback leaves the slot empty.
+    #[inline(always)]
+    pub fn with_element_state_mut<S: 'static, R>(
+        &mut self,
+        global_id: &GlobalElementId,
+        f: impl FnOnce(&mut Option<S>, &mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
 
         let (key, state) = self.take_element_state(global_id, TypeId::of::<S>());
-
-        if let Some(any) = state {
-            let ElementStateBox {
-                inner,
-                #[cfg(debug_assertions)]
-                type_name,
-            } = any;
-            // Using the extra inner option to avoid needing to reallocate a new box.
-            let mut state_box = inner
-                .downcast::<Option<S>>()
-                .map_err(|_| {
-                    #[cfg(debug_assertions)]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}, actual: {:?}",
-                            std::any::type_name::<S>(),
-                            type_name
-                        )
-                    }
-
-                    #[cfg(not(debug_assertions))]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}",
-                            std::any::type_name::<S>(),
-                        )
-                    }
-                })
-                .unwrap();
-
-            let state = state_box.take().expect(
-                "reentrant call to with_element_state for the same state type and element id",
+        let mut state = state.unwrap_or_else(|| ElementStateBox {
+            inner: Box::new(None::<S>),
+            #[cfg(debug_assertions)]
+            type_name: std::any::type_name::<S>(),
+        });
+        let slot = state.inner.downcast_mut::<Option<S>>().unwrap_or_else(|| {
+            #[cfg(debug_assertions)]
+            panic!(
+                "invalid element state type for id, requested {:?}, actual: {:?}",
+                std::any::type_name::<S>(),
+                state.type_name
             );
-            let (result, state) = f(Some(state), self);
-            state_box.replace(state);
-            self.insert_element_state(
-                key,
-                ElementStateBox {
-                    inner: state_box,
-                    #[cfg(debug_assertions)]
-                    type_name,
-                },
+            #[cfg(not(debug_assertions))]
+            panic!(
+                "invalid element state type for id, requested {:?}",
+                std::any::type_name::<S>()
             );
-            result
-        } else {
-            let (result, state) = f(None, self);
-            self.insert_element_state(
-                key,
-                ElementStateBox {
-                    inner: Box::new(Some(state)),
-                    #[cfg(debug_assertions)]
-                    type_name: std::any::type_name::<S>(),
-                },
-            );
-            result
+        });
+        let result = f(slot, self);
+        assert!(
+            slot.is_some(),
+            "element state must be initialized before returning"
+        );
+        self.insert_element_state(key, state);
+        result
+    }
+
+    /// Borrow default-initialized state for an identified element, or pass `None`
+    /// for an anonymous element. Keep ownership out of the drawing callback.
+    pub(crate) fn with_optional_state_mut<S: Default + 'static, R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        f: impl FnOnce(Option<&mut S>, &mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        match global_id {
+            Some(id) => self.with_element_state_mut(id, |state, window| {
+                f(Some(state.get_or_insert_default()), window)
+            }),
+            None => f(None, self),
         }
     }
 
@@ -6833,6 +6889,26 @@ impl Window {
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) -> Result<()> {
+        self.update_dynamic_texture_inner(data, bounds, bytes, None)
+    }
+
+    /// Keep immutable pixels shared when the backend defers the upload.
+    pub fn update_dynamic_texture_shared(
+        &mut self,
+        data: &DynamicTexture,
+        bounds: Bounds<DevicePixels>,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        self.update_dynamic_texture_inner(data, bounds, bytes, Some(bytes))
+    }
+
+    fn update_dynamic_texture_inner(
+        &mut self,
+        data: &DynamicTexture,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+        shared: Option<&Arc<Vec<u8>>>,
+    ) -> Result<()> {
         validate_dynamic_texture_update(data.size(), bounds, bytes)?;
 
         let key: crate::AtlasKey = DynamicTextureParams {
@@ -6840,13 +6916,38 @@ impl Window {
         }
         .into();
         let size = data.size();
+        let mut initialized = false;
         self.sprite_atlas
             .get_or_insert_with(key.clone(), &mut || {
-                // Updates may arrive before the first paint, so create the stable atlas entry.
+                if bounds.size == size {
+                    initialized = true;
+                    return Ok(Some((size, Cow::Borrowed(bytes))));
+                }
+                // A first partial write still needs a defined background.
                 Ok(Some((size, Cow::Owned(dynamic_texture_blank(size)?))))
             })?
             .expect("dynamic texture creation always returns an atlas entry");
-        self.sprite_atlas.update(&key, bounds, bytes)
+        if initialized {
+            Ok(())
+        } else if let Some(shared) = shared {
+            self.sprite_atlas.update_shared(&key, bounds, shared)
+        } else {
+            self.sprite_atlas.update(&key, bounds, bytes)
+        }
+    }
+
+    /// Edit existing pixels in submission order. The caller must restore a base on failure.
+    pub fn draw_dynamic_texture(
+        &mut self,
+        data: &DynamicTexture,
+        bounds: Bounds<DevicePixels>,
+        draw: crate::TextureDraw,
+    ) -> Result<()> {
+        let key = DynamicTextureParams {
+            texture_id: data.id,
+        }
+        .into();
+        self.sprite_atlas.draw_texture(&key, bounds, draw)
     }
 
     /// Upload a full streaming frame and track the actual renderer submission.
@@ -7082,8 +7183,9 @@ impl Window {
         self.image_atlas_cache.max_inactive_bytes = max_bytes;
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_atlas_key(&self, key: &AtlasKey) -> bool {
+    /// Checks whether this window's renderer still owns an atlas entry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_atlas_key(&self, key: &AtlasKey) -> bool {
         self.sprite_atlas.contains(key)
     }
 
@@ -7452,13 +7554,27 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        self.next_frame.mouse_listeners.push(Some(Box::new(
-            move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                if let Some(event) = event.downcast_ref() {
-                    listener(event, phase, window, cx)
-                }
-            },
-        )));
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Window(Box::new(
+                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+                    if let Some(event) = event.downcast_ref() {
+                        listener(event, phase, window, cx)
+                    }
+                },
+            ))));
+    }
+
+    pub(crate) fn on_element_mouse_event(
+        &mut self,
+        hitbox: &Hitbox,
+        mut listener: Box<ElementMouseListener>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        listener.hitbox = Some(hitbox.clone());
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Element(listener)));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -8025,7 +8141,7 @@ impl Window {
         // special purposes, such as detecting events outside of a given Bounds.
         for listener in &mut mouse_listeners {
             let listener = listener.as_mut().unwrap();
-            listener(event, DispatchPhase::Capture, self, cx);
+            listener.dispatch(event, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 break;
             }
@@ -8035,7 +8151,7 @@ impl Window {
         if cx.propagate_event {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
-                listener(event, DispatchPhase::Bubble, self, cx);
+                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
                 }
@@ -10095,6 +10211,55 @@ mod tests {
             assert_eq!(handles.handles.len(), 0);
             assert!(handles.dropped_handles.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
+        struct Counter(usize);
+
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                canvas(
+                    |_, window, _| {
+                        window.with_global_id("counter".into(), |id, window| {
+                            window.with_element_state_mut(id, |slot, _| {
+                                assert!(slot.is_none());
+                                *slot = Some(Counter(1));
+                            });
+                        });
+                    },
+                    |_, _, window, _| {
+                        window.with_global_id("counter".into(), |id, window| {
+                            window.with_element_state::<Counter, _>(id, |state, _| {
+                                ((), Counter(state.unwrap().0 + 1))
+                            });
+                            let count =
+                                window.with_element_state_mut::<Counter, _>(id, |slot, _| {
+                                    let state = slot.as_mut().unwrap();
+                                    state.0 += 1;
+                                    state.0
+                                });
+                            assert_eq!(count, 3);
+                        });
+                    },
+                )
+            });
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "element state must be initialized")]
+    fn borrowed_element_state_cannot_be_left_empty(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                canvas(
+                    |_, window, _| {
+                        window.with_global_id("empty".into(), |id, window| {
+                            window.with_element_state_mut::<usize, _>(id, |_, _| {});
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+            });
     }
 
     #[gpui::test]

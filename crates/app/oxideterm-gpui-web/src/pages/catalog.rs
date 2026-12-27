@@ -168,12 +168,13 @@ impl Workspace {
                 move |_, cx| dismiss.update(cx, Self::close_sort),
             )
         });
+        let has_background = self.window_wallpaper().is_some();
         let content = self.plugin_page().render(
             self.pages
                 .plugin_list
-                .get_or_init(|| PluginPage::list_state(false))
+                .get_or_init(|| PluginPage::list_state(has_background))
                 .clone(),
-            false,
+            has_background,
             cx.listener(|h, _, _, cx| h.close_sort(cx)),
             move |slot, cx| owner.update(cx, |h, cx| h.catalog_section(slot, cx)),
         );
@@ -243,7 +244,7 @@ impl Workspace {
                     self.pages.plugin_previous_tab,
                     0,
                     0,
-                    false,
+                    self.window_wallpaper().is_some(),
                     moving,
                     market.then_some("plugin.browser_catalog_description"),
                     move |tab, _, cx| {
@@ -306,11 +307,15 @@ impl Workspace {
             PluginSection::Content if market => {
                 self.catalog_list(catalog.entries.as_deref().unwrap_or_default(), cx)
             }
-            PluginSection::Content => ui.empty_installed(
-                ui.installed(div().into_any_element()),
-                false,
-                "plugin.browser_catalog_description",
-            ),
+            PluginSection::Content => {
+                let has_background = self.window_wallpaper().is_some();
+                ui.empty_installed(
+                    ui.installed(div().into_any_element(), has_background),
+                    false,
+                    "plugin.browser_catalog_description",
+                    has_background,
+                )
+            }
             _ => div().into_any_element(),
         }
     }
@@ -436,7 +441,14 @@ impl Workspace {
                 .child(search.clone())
                 .into_any_element()
         });
-        let card = ui.marketplace(search.min_w(px(200.)).flex_1(), sort, tags, None);
+        let has_background = self.window_wallpaper().is_some();
+        let card = ui.marketplace(
+            search.min_w(px(200.)).flex_1(),
+            sort,
+            tags,
+            None,
+            has_background,
+        );
         if visible.is_empty() {
             let (icon, key, color) = if c.failed && entries.is_empty() {
                 (
@@ -463,7 +475,7 @@ impl Workspace {
                     t.ui.text_muted,
                 )
             };
-            return ui.empty_marketplace(card, icon, self.i18n.t(key), color);
+            return ui.empty_marketplace(card, icon, self.i18n.t(key), color, has_background);
         }
         let jump_field = self.plugin_page_field(true);
         let size_field = self.plugin_page_field(false);
@@ -545,20 +557,23 @@ impl Workspace {
                     cx.notify();
                 }),
             );
-            ui.listing(
+            let element = ui.listing(
                 Listing {
                     entry,
                     expanded,
                     installed_version: None,
+                    update_available: false,
                     homepage: None,
                     license_url: None,
                     failed: false,
                     notice: None,
-                    actions: vec![toggle.into_any_element()],
+                    header_action: Some(toggle.into_any_element()),
+                    actions: Vec::new(),
                 },
-                false,
-            )
+                has_background,
+            );
+            (expanded, element)
         });
-        ui.results(card, pagination(false), rows, pagination(true))
+        ui.results(card, rows, pagination(true))
     }
 }

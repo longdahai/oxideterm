@@ -292,6 +292,11 @@
       "ftp_tls": "使用 FTPS（明確式 TLS）",
       "ftp_initial_path": "初始目錄",
       "ftp_timeout": "連線逾時（秒）",
+      "ftp_passive_mode": "被動模式",
+      "ftp_mode_auto": "自動",
+      "ftp_mode_epsv": "EPSV",
+      "ftp_mode_pasv": "PASV",
+      "ftp_profile_changed": "FTP 連線已變更，請重新開啟後再連線。",
       "ftp_invalid": "請檢查 FTP 主機、連接埠、使用者名稱及逾時設定。",
       "ftp_password_unavailable": "無法讀取已儲存的 FTP 密碼。請解鎖憑證庫或重新輸入密碼。",
       "ftp_profile_missing": "找不到此 FTP 連線，請重新開啟連線清單。",
@@ -870,6 +875,13 @@
       "windows_admin_caveat": "Windows OpenSSH 提示：系統管理員帳戶預設使用 C:\\ProgramData\\ssh\\administrators_authorized_keys（並需受限 ACL 權限），而非使用者目錄下的 .ssh\\authorized_keys。",
       "switch_auth": "將此已儲存連線切換為託管金鑰驗證",
       "switched_auth": "已將此連線切換為託管金鑰驗證。"
+    },
+    "modern_ui_prompt": {
+      "title": "全新現代介面",
+      "subtitle_classic": "目前為經典外觀，點擊下方縮圖可即時預覽",
+      "subtitle_modern": "已即時預覽現代外觀，隨時可在「設定 → 外觀」切換",
+      "keep_classic": "保持經典",
+      "use_modern": "使用現代風格"
     }
   },
   "export": {

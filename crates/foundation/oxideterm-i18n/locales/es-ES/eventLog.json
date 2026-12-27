@@ -18,7 +18,8 @@
     "severity": {
       "info": "Info",
       "warn": "Advertencia",
-      "error": "Error"
+      "error": "Error",
+      "critical": "Crítico"
     },
     "category": {
       "connection": "Conexión",
@@ -56,8 +57,8 @@
       "authorization": "Autorización",
       "progress": "Progreso"
     },
-    "timeline": "Event timeline",
-    "timeline_hint": "Click to locate event",
+    "timeline": "Línea de tiempo de eventos",
+    "timeline_hint": "Haz clic para localizar el evento",
     "audit": {
       "days_unit": "días",
       "save_limits": "Guardar",
@@ -80,6 +81,7 @@
       "identity_note": "La cuenta local identifica la sesión del sistema operativo, no a la persona que inició este evento.",
       "category": "Categoría",
       "severity": "Gravedad",
+      "page_summary_one": "Página {{page}} · {{count}} registro",
       "page_summary": "Página {{page}} · {{count}} registros",
       "outcome": "Resultado",
       "evidence": "Evidencia",
@@ -416,6 +418,21 @@
       "done": "Completado",
       "failed": "Error",
       "cancelled": "Cancelado"
+    },
+    "filter_status": "Filtrar por estado",
+    "mark_all_read": "Marcar todo como leído",
+    "notification_status": {
+      "unread": "No leídas",
+      "read": "Leídas"
+    },
+    "notification_scope": {
+      "global": "Global"
+    },
+    "notification_kind": {
+      "update": "Actualización",
+      "health": "Estado",
+      "plugin": "Complemento",
+      "agent": "Agente"
     }
   }
 }

@@ -13,8 +13,7 @@ impl HostToolsEntity {
         show_context_columns: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connections = self.monitor_connections();
-        if connections.is_empty() {
+        if !self.has_monitor_connections() {
             return host_tools_center_state(
                 "lucide/wifi-off.svg",
                 tokens.ui.text_muted,
@@ -33,14 +32,14 @@ impl HostToolsEntity {
         let rows = snapshot
             .as_ref()
             .map(|snapshot| {
-                visible_log_rows(&snapshot.entries, &self.ui.host_log_search_query, preset)
+                visible_log_indices(&snapshot.entries, &self.ui.host_log_search_query, preset)
             })
             .unwrap_or_default();
         let status = snapshot
             .as_ref()
             .map(|snapshot| snapshot.status.clone())
             .unwrap_or_default();
-        self.sync_host_log_list_state(&rows, selected_id);
+        self.sync_host_log_list_state(&rows, snapshot.as_deref(), selected_id);
 
         div()
             .id("host-logs-panel")
@@ -76,9 +75,11 @@ impl HostToolsEntity {
                     )),
             )
             .child(self.render_host_log_list(
+                snapshot,
                 rows,
                 self.log_snapshot_in_flight(),
                 status,
+                selected_id,
                 tokens,
                 i18n,
                 mono_font_family,
@@ -112,7 +113,7 @@ impl HostToolsEntity {
                     marked_text: ime.marked_text(),
                 },
             )
-            .h(px(34.0))
+            .h(px(tokens.metrics.ui_control_height))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
@@ -299,11 +300,6 @@ impl HostToolsEntity {
                 return;
             }
         };
-        if command.capability == LogCommandCapability::Partial {
-            cx.emit(HostToolsEvent::ShowNotice(
-                HostToolsNotice::LogPartialSupport { os_type: os_type },
-            ));
-        }
         let preset_label = i18n.t(log_preset_label_key(preset));
         let title = i18n
             .t("sidebar.host_logs.follow_title")
@@ -311,7 +307,7 @@ impl HostToolsEntity {
         let opened_notice = i18n
             .t("sidebar.host_logs.toast.follow_opened")
             .replace("{{preset}}", &preset_label);
-        let missing_notice = i18n.t("sidebar.host_logs.toast.exec_terminal_missing");
+        let missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
         // Only a fixed platform template reaches the terminal action; no user input is captured.
         window.dispatch_action(
             Box::new(HostToolsWindowRequest::new(
@@ -329,9 +325,11 @@ impl HostToolsEntity {
 
     fn render_host_log_list(
         &self,
-        rows: Vec<ResourceLogEntry>,
+        snapshot: Option<Arc<ResourceLogSnapshot>>,
+        rows: Vec<usize>,
         loading: bool,
         status: ResourceLogStatus,
+        selected_id: &str,
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font_family: SharedString,
@@ -339,7 +337,7 @@ impl HostToolsEntity {
         show_context_columns: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if loading && rows.is_empty() {
+        if loading && rows.is_empty() && !matches!(&status, ResourceLogStatus::Error { .. }) {
             return host_tools_center_state(
                 "lucide/file-text.svg",
                 tokens.ui.text_muted,
@@ -359,11 +357,11 @@ impl HostToolsEntity {
                 );
             }
             ResourceLogStatus::Error { message } => {
-                return host_tools_center_state(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    i18n.t("sidebar.host_logs.error")
-                        .replace("{{error}}", &message),
+                return self.render_inventory_failure(
+                    selected_id,
+                    message,
+                    tokens,
+                    i18n,
                     selectable_text,
                     cx,
                 );
@@ -380,7 +378,6 @@ impl HostToolsEntity {
             );
         }
 
-        let rows = Arc::new(rows);
         let state = self.log_list_state();
         let spec = TauriVirtualListSpec::new(px(HOST_LOG_LIST_ESTIMATED_ROW_HEIGHT), 8);
         let host_tools = cx.entity();
@@ -404,12 +401,12 @@ impl HostToolsEntity {
                         state,
                         spec,
                         move |index, _window, cx| {
-                            let rows = rows.clone();
                             let mono_font_family = mono_font_family.clone();
                             host_tools.update(cx, |this, cx| {
                                 this.render_host_log_row(
                                     index,
-                                    rows.get(index).cloned(),
+                                    rows.get(index)
+                                        .and_then(|&i| snapshot.as_ref()?.entries.get(i)),
                                     show_context_columns,
                                     &tokens,
                                     &i18n,
@@ -486,7 +483,7 @@ impl HostToolsEntity {
     fn render_host_log_row(
         &self,
         index: usize,
-        entry: Option<ResourceLogEntry>,
+        entry: Option<&ResourceLogEntry>,
         show_context_columns: bool,
         tokens: &ThemeTokens,
         i18n: &I18n,
@@ -534,7 +531,7 @@ impl HostToolsEntity {
                             .w(px(HOST_LOG_LEVEL_COLUMN_WIDTH))
                             .truncate()
                             .text_size(px(tokens.metrics.ui_text_2xs))
-                            .text_color(rgb(log_level_color(&entry.level, theme.text_muted)))
+                            .text_color(rgb(log_level_color(&entry.level, &theme)))
                             .font_family(mono_font_family.clone())
                             .child(level_label),
                     )
@@ -660,13 +657,22 @@ impl HostToolsEntity {
             .into_any_element()
     }
 
-    fn sync_host_log_list_state(&self, rows: &[ResourceLogEntry], selected_id: &str) {
+    fn sync_host_log_list_state(
+        &self,
+        rows: &[usize],
+        snapshot: Option<&ResourceLogSnapshot>,
+        selected_id: &str,
+    ) {
         let expanded = self.log_expanded_index();
         let signatures = rows
             .iter()
             .enumerate()
-            .map(|(index, row)| {
-                expandable_row_signature(log_row_signature(row), expanded == Some(index))
+            .filter_map(|(index, &i)| {
+                let row = snapshot?.entries.get(i)?;
+                Some(expandable_row_signature(
+                    log_row_signature(row),
+                    expanded == Some(index),
+                ))
             })
             .collect::<Vec<_>>();
         let identity = format!(
@@ -681,7 +687,7 @@ impl HostToolsEntity {
 }
 
 impl HostToolsEntity {
-    pub(crate) fn log_snapshot_for(&self, connection_id: &str) -> Option<ResourceLogSnapshot> {
+    pub(crate) fn log_snapshot_for(&self, connection_id: &str) -> Option<Arc<ResourceLogSnapshot>> {
         self.host_logs
             .snapshot
             .as_ref()
@@ -750,18 +756,10 @@ impl HostToolsEntity {
             return Vec::new();
         }
         if self.host_logs.snapshot_in_flight {
-            return feedback
-                .should_toast()
-                .then_some(HostToolsNotice::LogSnapshotAlreadyRunning)
-                .into_iter()
-                .collect();
+            return feedback.rejected(HostToolsNotice::SnapshotAlreadyRunning);
         }
         let Some(os_type) = self.connection_os_type(&connection_id) else {
-            return feedback
-                .should_toast()
-                .then_some(HostToolsNotice::LogConnectionMissing)
-                .into_iter()
-                .collect();
+            return feedback.rejected(HostToolsNotice::LogConnectionMissing);
         };
         let command = match build_log_snapshot_command(
             &os_type,
@@ -769,24 +767,16 @@ impl HostToolsEntity {
             HOST_LOG_SNAPSHOT_LIMIT,
         ) {
             Ok(command) => command,
-            Err(error) => {
+            Err(_) => {
                 self.host_logs.snapshot_connection_id = Some(connection_id);
-                self.host_logs.snapshot = Some(ResourceLogSnapshot {
-                    status: ResourceLogStatus::Error { message: error },
+                self.host_logs.snapshot = Some(Arc::new(ResourceLogSnapshot {
+                    status: ResourceLogStatus::Unavailable,
                     entries: Vec::new(),
-                });
+                }));
                 cx.notify();
-                return feedback
-                    .should_toast()
-                    .then_some(HostToolsNotice::LogSnapshotFailed)
-                    .into_iter()
-                    .collect();
+                return Vec::new();
             }
         };
-        let mut notices = Vec::new();
-        if feedback.should_toast() && command.capability == LogCommandCapability::Partial {
-            notices.push(HostToolsNotice::LogPartialSupport { os_type });
-        }
 
         let request = HostLogSnapshotRequest {
             connection_id: connection_id.clone(),
@@ -807,14 +797,10 @@ impl HostToolsEntity {
         if !spawned {
             self.host_logs.snapshot_in_flight = false;
             self.host_logs.running = None;
-            return feedback
-                .should_toast()
-                .then_some(HostToolsNotice::LogConnectionMissing)
-                .into_iter()
-                .collect();
+            return feedback.rejected(HostToolsNotice::LogConnectionMissing);
         }
         cx.notify();
-        notices
+        Vec::new()
     }
 
     pub(crate) fn finish_host_logs_snapshot(
@@ -828,75 +814,44 @@ impl HostToolsEntity {
             }
             return;
         }
-        let feedback = delivery.request.feedback;
-        let failure_fallback = delivery.request.failure_fallback.clone();
+        let request = delivery.request;
         self.host_logs.snapshot_in_flight = false;
         self.host_logs.running = None;
-        match delivery.result {
-            Ok(mut output) if output.exit_code.unwrap_or(0) == 0 => {
-                // The error-marker payload quotes raw host output, which can
-                // carry credentials; only the request's fallback copy may
-                // reach renderable state.
-                let mut snapshot = parse_log_snapshot(&output.stdout);
-                if matches!(&snapshot.status, ResourceLogStatus::Error { .. }) {
-                    snapshot.status = ResourceLogStatus::Error {
-                        message: failure_fallback,
-                    };
-                }
+        let snapshot = delivery
+            .result
+            .ok()
+            .and_then(|mut output| {
+                let mut parsed = (output.exit_code.unwrap_or(0) == 0)
+                    .then(|| parse_log_snapshot(&output.stdout));
                 zeroize_host_snapshot_output(&mut output);
-                if feedback.should_toast() {
-                    match &snapshot.status {
-                        ResourceLogStatus::Available { .. } => {
-                            cx.emit(HostToolsEvent::ShowNotice(
-                                HostToolsNotice::LogSnapshotLoaded {
-                                    count: snapshot.entries.len(),
-                                },
-                            ));
-                        }
-                        ResourceLogStatus::Unavailable => {
-                            cx.emit(HostToolsEvent::ShowNotice(HostToolsNotice::LogUnavailable));
-                        }
-                        ResourceLogStatus::Error { .. } => {
-                            cx.emit(HostToolsEvent::ShowNotice(
-                                HostToolsNotice::LogSnapshotFailed,
-                            ));
-                        }
-                        ResourceLogStatus::Unknown => {}
-                    }
+                // A parser error can quote raw host output. Only the localized fallback may reach the panel.
+                if let Some(ResourceLogSnapshot {
+                    status: ResourceLogStatus::Error { message },
+                    ..
+                }) = &mut parsed
+                {
+                    zeroize::Zeroize::zeroize(message);
+                    return None;
                 }
-                self.host_logs.snapshot_connection_id = Some(delivery.request.connection_id);
-                self.host_logs.snapshot = Some(snapshot);
-            }
-            Ok(mut output) => {
-                zeroize_host_snapshot_output(&mut output);
-                self.host_logs.snapshot_connection_id = Some(delivery.request.connection_id);
-                self.host_logs.snapshot = Some(ResourceLogSnapshot {
-                    status: ResourceLogStatus::Error {
-                        message: failure_fallback,
-                    },
-                    entries: Vec::new(),
-                });
-                if feedback.should_toast() {
-                    cx.emit(HostToolsEvent::ShowNotice(
-                        HostToolsNotice::LogSnapshotFailed,
-                    ));
-                }
-            }
-            Err(()) => {
-                self.host_logs.snapshot_connection_id = Some(delivery.request.connection_id);
-                self.host_logs.snapshot = Some(ResourceLogSnapshot {
-                    status: ResourceLogStatus::Error {
-                        message: failure_fallback,
-                    },
-                    entries: Vec::new(),
-                });
-                if feedback.should_toast() {
-                    cx.emit(HostToolsEvent::ShowNotice(
-                        HostToolsNotice::LogSnapshotFailed,
-                    ));
-                }
-            }
+                parsed
+            })
+            .unwrap_or_else(|| ResourceLogSnapshot {
+                status: ResourceLogStatus::Error {
+                    message: request.failure_fallback,
+                },
+                ..Default::default()
+            });
+        if request.feedback.should_toast()
+            && matches!(snapshot.status, ResourceLogStatus::Available { .. })
+        {
+            cx.emit(HostToolsEvent::ShowNotice(
+                HostToolsNotice::LogSnapshotLoaded {
+                    count: snapshot.entries.len(),
+                },
+            ));
         }
+        self.host_logs.snapshot_connection_id = Some(request.connection_id);
+        self.host_logs.snapshot = Some(Arc::new(snapshot));
         cx.notify();
     }
 }
@@ -930,13 +885,13 @@ fn host_log_timestamp_label(timestamp: &str) -> String {
     trimmed.chars().take(12).collect()
 }
 
-fn log_level_color(level: &str, muted_color: u32) -> u32 {
+fn log_level_color(level: &str, theme: &AppUiColors) -> u32 {
     match level.trim().to_lowercase().as_str() {
-        "error" | "critical" | "crit" | "err" | "failed" => MONITOR_RED,
-        "warning" | "warn" => MONITOR_AMBER,
-        "debug" => muted_color,
-        "info" | "notice" => MONITOR_EMERALD,
-        _ => muted_color,
+        "error" | "critical" | "crit" | "err" | "failed" => theme.error,
+        "warning" | "warn" => theme.warning,
+        "debug" => theme.text_muted,
+        "info" | "notice" => theme.success,
+        _ => theme.text_muted,
     }
 }
 

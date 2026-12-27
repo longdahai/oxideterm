@@ -95,7 +95,11 @@ impl HostToolsDialogs {
                         cx.stop_propagation();
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(dialog))
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "host-mux-input-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(dialog),
+                ))
                 .into_any_element(),
         )
     }
@@ -150,7 +154,7 @@ impl HostToolsDialogs {
                         body.child(
                             div()
                                 .text_size(px(self.tokens.metrics.ui_text_2xs))
-                                .text_color(rgb(MONITOR_RED))
+                                .text_color(rgb(theme.error))
                                 .child(self.i18n.t(key)),
                         )
                     }),

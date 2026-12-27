@@ -13,8 +13,7 @@ use crate::{
     RemoteDesktopFrameDeliverySlot, RemoteDesktopFrameFormat, RemoteDesktopHelperEvent,
     RemoteDesktopHelperRequest, RemoteDesktopMonitorLayout, RemoteDesktopProtocol,
     RemoteDesktopProviderManifest, RemoteDesktopSecret, RemoteDesktopSessionId,
-    RemoteDesktopSessionOptions, RemoteDesktopSize, codec::read_event_line_with_frame_buffer,
-    is_remote_desktop_frame_event,
+    RemoteDesktopSessionOptions, RemoteDesktopSize, is_remote_desktop_frame_event,
 };
 use crate::{helper_process, request_writer};
 
@@ -163,7 +162,8 @@ fn run_remote_desktop_worker_with_close_grace(
                     })
                     .ok()
             });
-            let connect = initial_connect_request(
+            #[allow(unused_mut)]
+            let mut connect = initial_connect_request(
                 &config.profile,
                 &config.provider,
                 config.password_available,
@@ -171,6 +171,8 @@ fn run_remote_desktop_worker_with_close_grace(
                 config.scale_factor,
                 config.monitor_layout,
             );
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            helper.frames.attach(&mut connect);
             if let Err(error) = helper_process::write_initial_remote_desktop_connect(
                 &mut helper.child,
                 &mut helper.stdin,
@@ -211,6 +213,8 @@ fn run_remote_desktop_worker_with_close_grace(
                             stdout,
                             reader_tx,
                             reader_frame_slot,
+                            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                            helper.frames,
                         )
                     })
                     .ok()
@@ -381,6 +385,7 @@ pub fn initial_connect_request(
         monitor_layout,
         // Only macOS requires parent GUI-process `AVAudioRoutingArbiter` coordination.
         host_audio_routing: cfg!(target_os = "macos"),
+        frame_channel: None,
     }
 }
 
@@ -402,6 +407,8 @@ pub fn effective_session_options(
         display: crate::RemoteDesktopDisplayOptions {
             use_all_monitors: requested.display.use_all_monitors && capabilities.multi_monitor,
         },
+        // Keyboard mapping is a local client policy, not a negotiated provider capability.
+        keyboard: requested.keyboard,
         // RDP compatibility is a connection policy, not a negotiated provider capability.
         rdp: requested.rdp,
         // VNC connection preferences are policy inputs, not negotiated provider capabilities.
@@ -476,19 +483,43 @@ fn forward_remote_desktop_helper_stderr(
     }
 }
 
+pub(crate) fn read_inline_event(
+    reader: &mut impl std::io::BufRead,
+    slot: &RemoteDesktopFrameDeliverySlot,
+) -> Result<Option<RemoteDesktopHelperEvent>, crate::RemoteDesktopJsonLineError> {
+    let mut event = crate::codec::read_event_line_with_frame_buffer(reader, &mut |len| {
+        slot.take_reusable_frame_buffer(len)
+    })?;
+    if let Some(event) = &mut event {
+        normalize_frame_event_to_opaque_bgra(event);
+    }
+    Ok(event)
+}
+
 fn read_remote_desktop_events(
     worker_id: RemoteDesktopWorkerId,
     stdout: impl std::io::Read,
     delivery_tx: mpsc::Sender<RemoteDesktopWorkerDelivery>,
     frame_slot: RemoteDesktopFrameDeliverySlot,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    mut frames: crate::graphics::HostFrames,
 ) -> RemoteDesktopReaderOutcome {
     let mut reader = BufReader::with_capacity(HELPER_STDOUT_READ_BUFFER_BYTES, stdout);
     let mut outcome = RemoteDesktopReaderOutcome::default();
     loop {
-        match read_event_line_with_frame_buffer(&mut reader, &mut |len| {
-            frame_slot.take_reusable_frame_buffer(len)
-        }) {
-            Ok(Some(mut event)) => {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let next = frames.read(&mut reader, &frame_slot, || {
+            send_delivery(
+                &delivery_tx,
+                RemoteDesktopWorkerDelivery::FrameRecoveryRequired {
+                    worker_id: worker_id.clone(),
+                },
+            );
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let next = read_inline_event(&mut reader, &frame_slot);
+        match next {
+            Ok(Some(event)) => {
                 match &event {
                     RemoteDesktopHelperEvent::Connected { size } => {
                         tracing::info!(
@@ -523,7 +554,6 @@ fn read_remote_desktop_events(
                 if is_terminal_helper_event(&event) {
                     outcome.terminal_delivery_sent = true;
                 }
-                normalize_frame_event_to_opaque_bgra(&mut event);
                 deliver_worker_event(&worker_id, event, &delivery_tx, &frame_slot);
             }
             Ok(None) => break,
@@ -688,18 +718,20 @@ fn run_fake_worker(
     delivery_tx: mpsc::Sender<RemoteDesktopWorkerDelivery>,
 ) {
     let mut backend = RemoteDesktopFakeBackend::new(config.profile.protocol);
-    for event in backend.handle_request(connect_request(
+    for mut event in backend.handle_request(connect_request(
         &config.profile,
         None,
         config.initial_size,
         config.scale_factor,
     )) {
+        normalize_frame_event_to_opaque_bgra(&mut event);
         deliver_worker_event(&config.worker_id, event, &delivery_tx, &frame_slot);
     }
 
     for request in request_rx {
         let should_close = matches!(request, RemoteDesktopHelperRequest::Close);
-        for event in backend.handle_request(request) {
+        for mut event in backend.handle_request(request) {
+            normalize_frame_event_to_opaque_bgra(&mut event);
             deliver_worker_event(&config.worker_id, event, &delivery_tx, &frame_slot);
         }
         if should_close {
@@ -791,6 +823,7 @@ mod tests {
 
         let encoded = serde_json::to_string(&request).unwrap();
         assert!(encoded.contains("\"passwordAvailable\":true"));
+        assert!(!encoded.contains("\"frameChannel\""));
         assert!(encoded.contains("\"usernameAvailable\":true"));
         assert!(!encoded.contains("\"password\":"));
         assert!(!encoded.contains("\"username\":"));
@@ -816,6 +849,7 @@ mod tests {
             display: crate::RemoteDesktopDisplayOptions {
                 use_all_monitors: true,
             },
+            keyboard: crate::RemoteDesktopKeyboardOptions::default(),
             rdp: crate::RemoteDesktopRdpOptions {
                 network_profile: crate::RemoteDesktopRdpNetworkProfile::LowBandwidth,
                 disable_graphics_pipeline: true,
@@ -858,6 +892,8 @@ mod tests {
             input.as_bytes(),
             delivery_tx,
             RemoteDesktopFrameDeliverySlot::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Default::default(),
         );
 
         assert!(outcome.terminal_delivery_sent);

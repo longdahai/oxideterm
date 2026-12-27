@@ -32,11 +32,10 @@ use oxideterm_terminal::{
 };
 
 use super::{
-    BACKGROUND_IMAGE_COMPLETION_POLL_INTERVAL, DropFallbackPrompt, ImageRenderCache,
-    ModemProgressState, SmoothScrollSnapshotCache, TerminalBleStatus,
-    TerminalCommandNavigationDirection, TerminalContextAction, TerminalContextMenu,
-    TerminalContextSubmenu, TerminalPane, TerminalPaneEvent, TmuxPromptKind, TmuxPromptState,
-    command_mark_ui_available, reconcile_snapshot_line_ids_from_sources,
+    DropFallbackPrompt, ImageRenderCache, ModemProgressState, SmoothScrollSnapshotCache,
+    TerminalBleStatus, TerminalCommandNavigationDirection, TerminalContextAction,
+    TerminalContextMenu, TerminalContextSubmenu, TerminalPane, TerminalPaneEvent, TmuxPromptKind,
+    TmuxPromptState, command_mark_ui_available, reconcile_snapshot_line_ids_from_sources,
 };
 use crate::background_cache::background_display_target;
 use crate::terminal_ui::*;
@@ -90,7 +89,7 @@ use oxideterm_gpui_terminal_view::context_menu::{
 const TERMINAL_CONTROL_ROW_HEIGHT: f32 = 34.0;
 const SERIAL_CONTROL_BUTTON_RADIUS: f32 = 999.0;
 // Keep diagnostic chrome away from the prompt and command text at the left edge.
-const TERMINAL_PERFORMANCE_OVERLAY_INSET: f32 = 8.0;
+const TERMINAL_HUD_TOP_RIGHT_INSET: f32 = 12.0;
 const TERMINAL_AUTOSUGGEST_MAX_WIDTH: f32 = 440.0;
 
 fn terminal_autosuggest_hints(labels: &TerminalAutosuggestLabels, macos: bool) -> (String, String) {
@@ -308,8 +307,13 @@ impl TerminalSurfaceHost for TerminalPane {
             TerminalPointer::Scroll(event) => self.handle_scroll(event, cx),
         }
     }
-    fn terminal_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        self.handle_key(event, cx)
+    fn terminal_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_surface_key(event, Some(window), cx)
     }
     fn terminal_key_up(
         &mut self,
@@ -321,31 +325,49 @@ impl TerminalSurfaceHost for TerminalPane {
     }
 }
 
+// Display data only. Commands, input and permission checks still use the live session.
+#[derive(Default)]
+pub(super) struct RenderTransport {
+    tmux: Option<std::sync::Arc<TmuxUiState>>,
+    serial: Option<Box<super::TerminalSerialStatus>>,
+    ble: Option<Box<super::TerminalBleStatus>>,
+    et_reconnecting: bool,
+}
+
+impl TerminalPane {
+    pub(super) fn try_render_session(
+        &self,
+    ) -> Option<parking_lot::MutexGuard<'_, super::TerminalSession>> {
+        let session = self.terminal.try_lock();
+        if session.is_none() {
+            self.render_retry.set(true);
+        }
+        session
+    }
+}
+
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_host_window(window, cx);
         let current_scale_bits = window.scale_factor().to_bits();
-        let current_font_generation = window.text_system().font_generation();
-        if self.metrics_dirty
-            || self.metrics_scale_factor_bits != current_scale_bits
-            || self.metrics_font_generation != current_font_generation
-        {
+        if self.metrics_dirty || self.metrics_scale_factor_bits != current_scale_bits {
             self.metrics = TerminalMetrics::measure_with_preferences(window, &self.preferences);
             self.metrics_scale_factor_bits = current_scale_bits;
-            self.metrics_font_generation = current_font_generation;
             self.metrics_dirty = false;
-            // Re-measured cell metrics change the grid, so the cached row layouts
-            // and the acknowledged PTY geometry no longer describe this pane.
-            self.layout_cache.borrow_mut().clear();
-            self.last_pty_resize = None;
-            self.pending_pty_resize = None;
-            self.pty_resize_task = None;
-            self.viewport_scale_factor_bits = None;
-            if let Some(bounds) = self.bounds {
-                // The canvas only reports viewport changes, so a face that arrived
-                // later must re-derive the grid from the current bounds here.
-                self.apply_viewport_bounds(bounds, window.scale_factor(), cx);
-            }
+        }
+        let owner = self.terminal.clone();
+        let session = owner.try_lock();
+        self.render_retry.set(session.is_none());
+        if let Some(session) = session.as_deref() {
+            self.render_transport = RenderTransport {
+                tmux: session.tmux_state(),
+                serial: self.serial_status_for(session).map(Box::new),
+                ble: self.ble_status_for(session).map(Box::new),
+                et_reconnecting: self.session_kind() == TerminalSessionKind::Et
+                    && session.et_status().is_some_and(|status| {
+                        status.connection == oxideterm_terminal::EtConnectionStatus::Reconnecting
+                    }),
+            };
         }
         if self.snapshot_dirty && self.is_presented() {
             // Hidden panes keep their emulator state current without copying the full grid. The
@@ -358,10 +380,9 @@ impl Render for TerminalPane {
                 .map_or(std::time::Duration::ZERO, |since| {
                     snapshot_started.duration_since(since)
                 });
-            let next = {
-                let terminal = self.terminal.lock();
+            let next = session.and_then(|terminal| {
                 terminal
-                    .try_render_snapshot(&self.snapshot, true)
+                    .try_replace_render_snapshot(&mut self.snapshot, true)
                     .or_else(|| {
                         // Never spend the shared retry on an uncontended lock. The focused
                         // pane keeps its deadline; a late sibling cannot starve indefinitely.
@@ -371,12 +392,12 @@ impl Render for TerminalPane {
                                 || wait >= MAX_SNAPSHOT_DEFER_DURATION * 2
                                 || claim_secondary_snapshot_retry(window, cx))
                         {
-                            terminal.try_render_snapshot(&self.snapshot, false)
+                            terminal.try_replace_render_snapshot(&mut self.snapshot, false)
                         } else {
                             None
                         }
                     })
-            };
+            });
             #[cfg(feature = "bench")]
             {
                 self.benchmark_backend_snapshot_micros = backend_snapshot_started
@@ -392,6 +413,9 @@ impl Render for TerminalPane {
                 }
                 #[cfg(feature = "bench")]
                 let snapshot_state_started = Instant::now();
+                if !snapshot.shares_content_with(&self.snapshot) {
+                    self.mark_terminal_content_changed(cx);
+                }
                 self.snapshot = self.stamp_snapshot_with_selection(snapshot, selection);
                 self.recover_terminal_autosuggest_input();
                 #[cfg(feature = "bench")]
@@ -413,6 +437,8 @@ impl Render for TerminalPane {
                 // retry next frame even if the producer stops before releasing the lock.
                 self.snapshot_deferred_since.get_or_insert(snapshot_started);
             }
+        } else {
+            drop(session);
         }
         if self.preferences.show_performance_overlay {
             // Arbitrary background output is not an echo. Measure only the frame
@@ -517,7 +543,7 @@ impl Render for TerminalPane {
             terminal_cursor_shape_for_render(snapshot.cursor_shape, self.preferences.cursor_shape);
         // Mode belongs to the displayed grid; re-reading it would wait for the parser again.
         let terminal_mode = self.render_mode;
-        let tmux_state = self.terminal.lock().tmux_state();
+        let tmux_state = self.render_transport.tmux.clone();
         let tmux_message = tmux_state.as_ref().and_then(|state| {
             (state.message_generation > self.dismissed_tmux_message_generation)
                 .then(|| {
@@ -573,9 +599,17 @@ impl Render for TerminalPane {
             // Sample after folded/smooth-scroll snapshots and image cache retirements settle.
             self.refresh_terminal_memory_stats_if_due(now, self.render_stats.memory_bytes == 0);
         }
-        let row_timestamps = self
-            .terminal_timestamps_enabled
-            .then(|| Arc::new(self.row_timestamps.for_rows(&snapshot.lines)));
+        let row_timestamps = self.terminal_timestamps_enabled.then(|| {
+            let signature = snapshot.lines.layout_signature(0..snapshot.lines.len());
+            if let Some((previous, store)) = &self.visible_timestamps
+                && *previous == signature
+            {
+                return Arc::clone(store);
+            }
+            let store = Arc::new(self.row_timestamps.for_rows(&snapshot.lines));
+            self.visible_timestamps = Some((signature, store.clone()));
+            store
+        });
         let search_matches = self.displayed_search_matches(self.current_search_matches());
         let display_hits = if self.long_line_view_active() {
             self.long_line_view
@@ -611,7 +645,17 @@ impl Render for TerminalPane {
                 cx,
             )
         });
-        self.ensure_background_image_completion_poll(cx);
+        if let Some(ready) = self.background_image_cache.take_completion() {
+            self.background_image_completion = Some(cx.spawn(async move |weak, cx| {
+                ready.await;
+                let _ = weak.update(cx, |pane, cx| {
+                    pane.background_image_completion = None;
+                    if pane.background_image_cache.drain_completed() && pane.is_presented() {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         let transparent_pane_base =
             terminal_pane_base_is_transparent(self.preferences.transparent_background);
         let background_scrim = (transparent_pane_base || background_layer.is_some()).then(|| {
@@ -703,6 +747,11 @@ impl Render for TerminalPane {
             }
             _ => None,
         });
+        let autosuggest_overlay = {
+            let candidates = self.popup_candidates(cx);
+            (!candidates.is_empty())
+                .then(|| self.render_terminal_autosuggest_overlay(candidates, terminal_top, cx))
+        };
         let cursor_cell = std::cell::LazyCell::new(|| {
             snapshot
                 .lines
@@ -800,11 +849,6 @@ impl Render for TerminalPane {
         #[cfg(feature = "bench")]
         let performance_metrics_enabled =
             performance_metrics_enabled || self.benchmark_performance_metrics_enabled;
-        let autosuggest_overlay = {
-            let candidates = self.terminal_autosuggest_candidates();
-            (!candidates.is_empty())
-                .then(|| self.render_terminal_autosuggest_overlay(candidates, terminal_top, cx))
-        };
         let scrollbar_active = self.scrollbar_hovered || self.scrollbar_drag.is_some();
         let scrollbar_animated = self.theme.tokens.motion.enabled && !cx.reduce_motion();
         let (scrollbar_opacity, scrollbar_emphasis, scrollbar_animating) =
@@ -904,6 +948,7 @@ impl Render for TerminalPane {
             command_mark_ui_visible,
             self.command_fold_marker_rotations(now),
         )
+        .layout_cache(self.layout_cache.clone())
         .highlight_rules(self.preferences.highlight_rules.clone())
         .transient_command_highlight(
             self.command_context_highlighting_enabled
@@ -950,8 +995,7 @@ impl Render for TerminalPane {
             view.selection_spans_for_display(view.selection.filter(|_| self.has_selection()))
         }))
         .performance_metrics_enabled(performance_metrics_enabled)
-        .command_mark_gutter_width(self.command_mark_gutter_width())
-        .layout_cache(self.layout_cache.clone());
+        .command_mark_gutter_width(self.command_mark_gutter_width());
         let terminal_element = match display_hits {
             Some((hits, selected)) => terminal_element.display_search_matches(hits, selected),
             None => terminal_element,
@@ -990,6 +1034,7 @@ impl Render for TerminalPane {
             crt_collapse,
         );
         let pane = TerminalSurface {
+            mouse_cursor: self.displayed_snapshot().mouse_cursor,
             theme: &self.theme,
             metrics: &self.metrics,
             font_family: SharedString::from(self.preferences.font_family.clone()),
@@ -1039,14 +1084,14 @@ impl Render for TerminalPane {
             self.scrollbar_drag.is_some() || self.horizontal_scrollbar_drag.is_some(),
             |pane| pane.child(self.render_scrollbar_drag_capture(cx)),
         );
-        pane.when_some(background_layer, |pane, background| pane.child(background))
+        let pane = pane
+            .when_some(background_layer, |pane, background| pane.child(background))
             .when_some(background_scrim, |pane, scrim| pane.child(scrim))
             .child(
-                TerminalSurface::content(
+                TerminalSurface::content_with_insets(
                     terminal_element,
                     terminal_top,
-                    self.preferences.padding_horizontal,
-                    self.preferences.padding_vertical,
+                    self.effective_padding_insets(),
                 )
                 .when_some(cursor_bell_layer, |inner, pulse| inner.child(pulse))
                 .children(self.render_command_gutter_controls(cx))
@@ -1088,19 +1133,13 @@ impl Render for TerminalPane {
                         }),
                 )
             })
-            .when(
-                self.session_kind() == TerminalSessionKind::Et
-                    && self.et_status().is_some_and(|status| {
-                        status.connection == oxideterm_terminal::EtConnectionStatus::Reconnecting
-                    }),
-                |pane| {
-                    pane.child(div().absolute().bottom_3().right_3().child(
-                        self.render_terminal_toolbar_status(
-                            self.preferences.reconnecting_label.clone(),
-                        ),
-                    ))
-                },
-            )
+            .when(self.render_transport.et_reconnecting, |pane| {
+                pane.child(div().absolute().bottom_3().right_3().child(
+                    self.render_terminal_toolbar_status(
+                        self.preferences.reconnecting_label.clone(),
+                    ),
+                ))
+            })
             .when(
                 self.can_reconnect_ssh() || self.ssh_reconnect_pending(),
                 |pane| {
@@ -1152,15 +1191,6 @@ impl Render for TerminalPane {
             .when_some(tmux_message.clone(), |pane, message| {
                 pane.child(self.render_tmux_message(message, cx))
             })
-            .when_some(
-                self.encoding_hint.clone().filter(|_| {
-                    tmux_message.is_none()
-                        && self.paste_editor.is_none()
-                        && self.kitty_file_transmission_prompt.is_none()
-                        && self.drop_fallback_prompt.is_none()
-                }),
-                |pane, hint| pane.child(self.render_encoding_hint_banner(hint, cx)),
-            )
             .when_some(self.tmux_prompt.clone(), |pane, prompt| {
                 pane.child(self.render_tmux_prompt_overlay(&prompt, cx))
             })
@@ -1179,9 +1209,6 @@ impl Render for TerminalPane {
                 }),
                 |pane, prompt| pane.child(self.render_drop_fallback_confirm(prompt, cx)),
             )
-            .when_some(self.login_notice.as_deref(), |pane, notice| {
-                pane.child(self.render_login_progress(notice, cx))
-            })
             .when_some(self.modem_progress.clone(), |pane, transfer| {
                 pane.child(self.render_modem_progress_overlay(transfer, cx))
             })
@@ -1189,8 +1216,44 @@ impl Render for TerminalPane {
                 pane.child(self.render_terminal_context_menu(menu, window, cx))
             })
             .when_some(autosuggest_overlay, |pane, overlay| pane.child(overlay))
-            .when(self.preferences.show_performance_overlay, |pane| {
-                pane.child(self.render_terminal_performance_overlay(cx))
+            .child({
+                // Stack all pane-level top-right HUDs in one vertical column so
+                // concurrent notices never collide at the same corner offset.
+                let mut huds: Vec<AnyElement> = Vec::new();
+                if self.preferences.show_performance_overlay {
+                    huds.push(self.render_terminal_performance_overlay(cx));
+                }
+                if let Some(pill) = self.render_paste_stop_pill(cx) {
+                    huds.push(pill);
+                }
+                if let Some(notice) = self.login_notice.as_deref() {
+                    huds.push(self.render_login_progress(notice, cx));
+                }
+                if let Some(hint) = self.encoding_hint.clone().filter(|_| {
+                    tmux_message.is_none()
+                        && self.paste_editor.is_none()
+                        && self.kitty_file_transmission_prompt.is_none()
+                        && self.drop_fallback_prompt.is_none()
+                }) {
+                    huds.push(self.render_encoding_hint_banner(hint, cx));
+                }
+                if huds.is_empty() {
+                    div().into_any_element()
+                } else {
+                    div()
+                        .absolute()
+                        .top(px(
+                            self.terminal_chrome_height() + TERMINAL_HUD_TOP_RIGHT_INSET
+                        ))
+                        .right(px(TERMINAL_HUD_TOP_RIGHT_INSET))
+                        .max_w(relative(0.95))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(6.0))
+                        .children(huds)
+                        .into_any_element()
+                }
             })
             .when(
                 self.command_actions_available(terminal_mode)
@@ -1200,7 +1263,12 @@ impl Render for TerminalPane {
                         pane.child(self.render_command_mark_actions(mark, cx))
                     })
                 },
-            )
+            );
+        // A menu or toolbar can miss the lock even when the grid is clean.
+        if self.render_retry.get() && self.is_presented() && !self.snapshot_dirty {
+            window.request_animation_frame();
+        }
+        pane
     }
 }
 
@@ -1286,7 +1354,7 @@ impl TerminalPane {
         let labels = &self.preferences.autosuggest_labels;
         let (navigation_hint, dismiss_hint) =
             terminal_autosuggest_hints(labels, cfg!(target_os = "macos"));
-        let query = zeroize::Zeroizing::new(self.input_tracker.state().value);
+        let query = self.input_tracker.value.as_str();
         let row_height = tokens.metrics.ui_text_sm + tokens.metrics.ui_menu_item_padding_y * 2.0;
         let header_height = 28.0;
         let footer_height = 44.0;
@@ -1333,7 +1401,7 @@ impl TerminalPane {
             let active = selected == Some(index);
             let fill_command = zeroize::Zeroizing::new(candidate.command.clone());
             let remove_command = zeroize::Zeroizing::new(candidate.command.clone());
-            let highlights = terminal_autosuggest_highlight_ranges(&candidate.command, &query)
+            let highlights = terminal_autosuggest_highlight_ranges(&candidate.command, query)
                 .into_iter()
                 .map(|range| {
                     (
@@ -1450,20 +1518,24 @@ impl TerminalPane {
                     .text_color(rgb(tokens.ui.text_muted))
                     .child(labels.history_source.clone())
                     .child(
-                        labels
-                            .matches
-                            .replace("{{count}}", &candidates.len().to_string()),
+                        self.preferences
+                            .i18n
+                            .t_count("terminal.autosuggest.matches", candidates.len() as u64),
                     ),
             )
-            .child(rows)
+            .child(
+                div().relative().w_full().flex_none().child(rows).child(
+                    oxideterm_gpui_ui::scroll::Scrollbar::new(&self.autosuggest_scroll)
+                        .id("terminal-autosuggest-scrollbar"),
+                ),
+            )
             .when_some(preview, |menu, command| {
+                use oxideterm_gpui_ui::scroll::ScrollableElement;
                 menu.child(
                     div()
-                        .id(("terminal-autosuggest-preview", selected.unwrap_or(0)))
                         .h(px(preview_height))
                         .flex_none()
                         .w_full()
-                        .overflow_y_scroll()
                         .border_t_1()
                         .border_color(rgb(tokens.ui.border))
                         .px(px(12.0))
@@ -1471,6 +1543,8 @@ impl TerminalPane {
                         .font_family(mono_font.clone())
                         .text_size(px(tokens.metrics.ui_text_xs))
                         .whitespace_normal()
+                        .overflow_y_scrollbar()
+                        .id(("terminal-autosuggest-preview", selected.unwrap_or(0)))
                         .child(div().w_full().child(command)),
                 )
             })
@@ -1569,7 +1643,7 @@ impl TerminalPane {
         } else {
             format!("{} · {}", labels.tmux, labels.initializing)
         }));
-        for session in &state.sessions {
+        for session in state.sessions.iter() {
             let session_id = session.id;
             information.push(
                 self.render_terminal_toolbar_action(
@@ -1612,7 +1686,7 @@ impl TerminalPane {
                 .into_any_element(),
             );
         }
-        for tmux_window in &state.windows {
+        for tmux_window in state.windows.iter() {
             let window_id = tmux_window.id;
             information.push(
                 self.render_terminal_toolbar_action(
@@ -1802,6 +1876,13 @@ impl TerminalPane {
             _ => !prompt.value.is_empty(),
         };
 
+        let tokens = &self.theme.tokens;
+        let modern = tokens.is_modern_shell();
+        let dialog_radius = if modern {
+            tokens.radii.modern_modal()
+        } else {
+            tokens.radii.lg
+        };
         div()
             .absolute()
             .top_0()
@@ -1818,11 +1899,14 @@ impl TerminalPane {
             .child(
                 div()
                     .w(px(480.0))
-                    .rounded(px(8.0))
+                    .rounded(px(dialog_radius))
+                    .when(modern, |dialog| dialog.clip_rounded())
                     .border_1()
                     .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
                     .bg(rgba(serial_color_alpha(self.theme.background, 0xfa)))
-                    .shadow_lg()
+                    .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                        &self.theme.tokens,
+                    ))
                     .p(px(16.0))
                     .child(
                         div()
@@ -1837,7 +1921,7 @@ impl TerminalPane {
                             .px(px(10.0))
                             .flex()
                             .items_center()
-                            .rounded(px(4.0))
+                            .rounded(px(tokens.radii.sm))
                             .border_1()
                             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x55)))
                             .bg(rgba(serial_color_alpha(self.theme.background, 0xff)))
@@ -1889,16 +1973,25 @@ impl TerminalPane {
         (generation, message): (u64, String),
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let modern = self.theme.tokens.is_modern_shell();
+        let message_radius = if modern {
+            self.theme.tokens.radii.modern_toast()
+        } else {
+            self.theme.tokens.radii.md
+        };
         div()
             .absolute()
             .top(px(self.terminal_control_bar_height() + 8.0))
             .right(px(8.0))
             .max_w(px(520.0))
-            .rounded(px(6.0))
+            .rounded(px(message_radius))
+            .when(modern, |banner| banner.clip_rounded())
             .border_1()
             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
             .bg(rgba(serial_color_alpha(self.theme.background, 0xf5)))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.theme.tokens,
+            ))
             .px(px(12.0))
             .py(px(8.0))
             .flex()
@@ -1936,17 +2029,23 @@ impl TerminalPane {
             .take(2)
             .collect();
 
+        let modern = tokens.is_modern_shell();
+        let banner_radius = if modern {
+            tokens.radii.modern_toast()
+        } else {
+            tokens.radii.md
+        };
         div()
             .id("terminal-encoding-hint-banner")
-            .absolute()
-            .top(px(self.terminal_chrome_height() + 8.0))
-            .right(px(8.0))
             .max_w(px(520.0))
-            .rounded(px(6.0))
+            .rounded(px(banner_radius))
+            .when(modern, |banner| banner.clip_rounded())
             .border_1()
             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
             .bg(rgba(serial_color_alpha(self.theme.background, 0xf5)))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.theme.tokens,
+            ))
             .px(px(10.0))
             .py(px(6.0))
             .flex()
@@ -2147,11 +2246,11 @@ impl TerminalPane {
     }
 
     fn render_ble_control_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(status) = self.ble_status() else {
+        let Some(status) = self.render_transport.ble.as_deref() else {
             return div().into_any_element();
         };
         let labels = &self.preferences.serial_control_labels;
-        let state_label = ble_connection_label(&status, labels);
+        let state_label = ble_connection_label(status, labels);
         let information_row = div()
             .size_full()
             .flex()
@@ -2254,7 +2353,7 @@ impl TerminalPane {
     }
 
     fn render_serial_control_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(status) = self.serial_status() else {
+        let Some(status) = self.render_transport.serial.as_deref() else {
             return div().into_any_element();
         };
         let labels = &self.preferences.serial_control_labels;
@@ -2424,7 +2523,7 @@ impl TerminalPane {
     pub(super) fn terminal_chrome_height(&self) -> f32 {
         if self.is_serial_transport()
             || self.is_ble_transport()
-            || self.terminal.lock().tmux_state().is_some()
+            || self.render_transport.tmux.is_some()
         {
             self.terminal_control_bar_height()
         } else {
@@ -2725,37 +2824,6 @@ fn serial_color_alpha(rgb_color: u32, alpha: u8) -> u32 {
 }
 
 impl TerminalPane {
-    fn ensure_background_image_completion_poll(&mut self, cx: &mut Context<Self>) {
-        if self.background_image_poll_active || !self.background_image_cache.has_pending() {
-            return;
-        }
-        self.background_image_poll_active = true;
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(BACKGROUND_IMAGE_COMPLETION_POLL_INTERVAL)
-                    .await;
-                let Ok(pending) = weak.update(cx, |this, cx| {
-                    let changed = this.background_image_cache.drain_completed();
-                    let pending = this.background_image_cache.has_pending();
-                    if changed {
-                        cx.notify();
-                    }
-                    if !pending {
-                        this.background_image_poll_active = false;
-                    }
-                    pending
-                }) else {
-                    break;
-                };
-                if !pending {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     pub(super) fn render_snapshot_for_smooth_scroll(
         &mut self,
     ) -> (TerminalSnapshot, gpui::Pixels, usize) {
@@ -2807,8 +2875,11 @@ impl TerminalPane {
                 (snapshot, px(0.0), viewport_rows)
             };
         }
-        let animated_snapshot =
-            self.smooth_scroll_overscan_snapshot(base_display_offset, requested_rows);
+        let Some(animated_snapshot) =
+            self.smooth_scroll_overscan_snapshot(base_display_offset, requested_rows)
+        else {
+            return (snapshot, px(0.0), viewport_rows);
+        };
         (animated_snapshot, y_offset, viewport_rows)
     }
 
@@ -2816,16 +2887,17 @@ impl TerminalPane {
         &mut self,
         display_offset: usize,
         rows: usize,
-    ) -> TerminalSnapshot {
+    ) -> Option<TerminalSnapshot> {
         if let Some(cached) = &self.smooth_scroll_snapshot_cache
             && cached.source_generation == self.snapshot.generation
             && cached.display_offset == display_offset
             && cached.rows == rows
         {
-            return cached.snapshot.clone();
+            return Some(cached.snapshot.clone());
         }
         let snapshot_started = self.preferences.show_performance_overlay.then(Instant::now);
-        let mut snapshot = self.terminal.lock().snapshot_with_display_offset(
+        let terminal = self.try_render_session()?;
+        let mut snapshot = terminal.snapshot_with_display_offset(
             display_offset,
             rows,
             Some(
@@ -2834,6 +2906,7 @@ impl TerminalPane {
                     .map_or(&self.snapshot, |cached| &cached.snapshot),
             ),
         );
+        drop(terminal);
         // Preserve `line_id` across smooth-scroll overscan frames and `self.snapshot` so
         // `TerminalLayoutCache` and `TerminalTextRunCache` stay warm while scrolling.
         if let Some(cached) = &self.smooth_scroll_snapshot_cache {
@@ -2867,7 +2940,7 @@ impl TerminalPane {
             rows,
             snapshot: snapshot.clone(),
         });
-        snapshot
+        Some(snapshot)
     }
 
     fn set_terminal_context_submenu(
@@ -2998,19 +3071,14 @@ impl TerminalPane {
         } else {
             let (free_type_insert_selection_available, free_type_replace_command_available) =
                 self.free_type_context_command_edit_availability(&menu);
-            let telnet_line_endings = self.terminal.lock().telnet_line_endings();
+            let (telnet_line_endings, can_open_shell_ide) = self.try_render_session()
+                .map(|session| (session.telnet_line_endings(), self.can_open_shell_ide_for(&session)))
+                .unwrap_or_default();
             let labels = &self.preferences.command_selection_labels;
             let long_line_label = labels.long_line_view.clone();
             let copy_edit_label = labels.copy_edit_submenu.clone();
             let commands_label = labels.commands_submenu.clone();
             let session_view_label = labels.session_view_submenu.clone();
-            let supports_encoding = self.supports_encoding_switch();
-            let encoding_submenu_label = format!(
-                "{} ({})",
-                labels.encoding_submenu,
-                self.preferences.terminal_encoding.display_name()
-            );
-            let can_open_shell_ide = self.can_open_shell_ide();
             let has_link = menu.link.is_some();
 
             let mut label_rows: Vec<(&str, Option<&str>)> = vec![
@@ -3027,9 +3095,6 @@ impl TerminalPane {
                     clear_screen_shortcut.as_deref(),
                 ),
             ];
-            if supports_encoding {
-                label_rows.push((encoding_submenu_label.as_str(), None));
-            }
             if has_link {
                 label_rows.push((open_link_label.as_str(), None));
             }
@@ -3047,8 +3112,7 @@ impl TerminalPane {
             let margin = 8.0;
             let rh = context_menu_item_height_estimate(tokens);
             let sep = context_menu_separator_height_estimate(tokens);
-            let main_row_count =
-                (if has_link { 10 } else { 9 }) + usize::from(supports_encoding);
+            let main_row_count = if has_link { 10 } else { 9 };
             let main_sep_count = if has_link { 3 } else { 2 };
             let main_height = (main_row_count as f32 * rh
                 + main_sep_count as f32 * sep
@@ -3066,9 +3130,7 @@ impl TerminalPane {
             clamped_main_position = Some(point(px(main_placement.x), px(main_placement.y)));
 
             let link_offset = if has_link { rh + sep } else { 0.0 };
-            let active_submenu = menu.active_submenu.filter(|kind| {
-                supports_encoding || *kind != TerminalContextSubmenu::Encoding
-            });
+            let active_submenu = menu.active_submenu;
 
             if menu_visible && let Some(kind) = active_submenu {
                 let trigger_offset_y = tokens.metrics.ui_menu_padding
@@ -3077,7 +3139,6 @@ impl TerminalPane {
                         TerminalContextSubmenu::CopyEdit => 3.0 * rh,
                         TerminalContextSubmenu::Commands => 4.0 * rh + sep + 2.0 * rh,
                         TerminalContextSubmenu::SessionView => 4.0 * rh + sep + 3.0 * rh,
-                        TerminalContextSubmenu::Encoding => 4.0 * rh + sep + 4.0 * rh,
                     };
 
                 let (sub_width, sub_row_count, sub_sep_count, sub_content) = match kind {
@@ -3422,23 +3483,6 @@ impl TerminalPane {
                             });
                         (w, row_count, sep_count, el)
                     }
-                    TerminalContextSubmenu::Encoding => {
-                        let w = oxideterm_gpui_ui::estimate_menu_width(
-                            tokens,
-                            180.0,
-                            260.0,
-                            true,
-                            TERMINAL_ENCODINGS.iter().map(|e| e.display_name()),
-                        )
-                        .min((vw - 2.0 * margin).max(1.0));
-                        let el = context_menu_sub_content(tokens).w(px(w)).children(
-                            TERMINAL_ENCODINGS
-                                .iter()
-                                .copied()
-                                .map(|encoding| self.render_terminal_encoding_menu_item(encoding, cx)),
-                        );
-                        (w, TERMINAL_ENCODINGS.len(), 0usize, el)
-                    }
                 };
 
                 let sub_height = (sub_row_count as f32 * rh
@@ -3585,16 +3629,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
                         TerminalContextSubmenu::SessionView,
                         active_submenu == Some(TerminalContextSubmenu::SessionView),
                         cx,
-                    ).into_any_element()),encoding:supports_encoding.then(|| {
-                        self.render_terminal_context_submenu_trigger(
-                            "terminal-menu-sub-encoding",
-                            "lucide/file-code.svg",
-                            encoding_submenu_label,
-                            TerminalContextSubmenu::Encoding,
-                            active_submenu == Some(TerminalContextSubmenu::Encoding),
-                            cx,
-                        )
-                    }),clear:wrap_clear_submenu(
+                    ).into_any_element()),clear:wrap_clear_submenu(
                         "terminal-menu-clear",
                         self.render_terminal_context_menu_item_with_shortcut(
                             "lucide/rotate-ccw.svg",
@@ -3782,10 +3817,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
         let tokens = &self.theme.tokens;
         let id = notice.id;
         let mut bar = div()
-            .absolute()
-            .right(px(tokens.spacing.three))
-            .top(px(tokens.spacing.three))
-            .max_w(relative(0.95))
+            .max_w(relative(1.0))
             .flex()
             .flex_wrap()
             .items_center()
@@ -3794,7 +3826,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
             .border_1()
             .border_color(rgb(tokens.ui.border))
             .bg(rgb(tokens.ui.bg_elevated))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
             .p_2()
             .text_size(px(tokens.metrics.ui_text_sm))
             .text_color(rgb(tokens.ui.text))
@@ -3861,7 +3893,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
             .border_color(rgb(tokens.ui.border))
             .bg(rgba((tokens.ui.bg_elevated << 8) | 0xf2))
             .p(px(tokens.spacing.three))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
             .child(
                 div()
                     .flex()
@@ -4107,7 +4139,6 @@ edit:Some(self.render_terminal_context_submenu_trigger(
         let tier_color = stats.tier.semantic_color(&tokens);
         let tier_label = stats.tier.localized_label(labels).to_string();
         let backend_label = performance_backend_label(self.session_kind(), labels).to_string();
-        let top_offset = TERMINAL_PERFORMANCE_OVERLAY_INSET + self.terminal_chrome_height();
         let frame_color = performance_frame_color(frame_micros, &tokens);
         let cache_color = performance_cache_color(
             stats.layout_cache_hit_percent,
@@ -4126,9 +4157,6 @@ edit:Some(self.render_terminal_context_submenu_trigger(
             let expand_label = labels.expand.clone();
             return div()
                 .id("terminal-perf-overlay-pill")
-                .absolute()
-                .top(px(top_offset))
-                .right(px(TERMINAL_PERFORMANCE_OVERLAY_INSET))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -4139,7 +4167,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
                 .border_color(rgb(tokens.ui.border))
                 .bg(rgba((tokens.ui.bg_elevated << 8) | 0xeb))
                 .hover(|pill| pill.bg(rgba((tokens.ui.bg_hover << 8) | 0xf2)))
-                .shadow_md()
+                .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(&tokens))
                 .cursor_pointer()
                 .text_size(px(11.0))
                 .line_height(px(15.0))
@@ -4325,9 +4353,6 @@ edit:Some(self.render_terminal_context_submenu_trigger(
 
         div()
             .id("terminal-perf-overlay-card")
-            .absolute()
-            .top(px(top_offset))
-            .right(px(TERMINAL_PERFORMANCE_OVERLAY_INSET))
             .w(px(284.0))
             .flex()
             .flex_col()
@@ -4337,7 +4362,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
             .border_1()
             .border_color(rgb(tokens.ui.border))
             .bg(rgba((tokens.ui.bg_elevated << 8) | 0xf2))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(&tokens))
             .text_size(px(11.0))
             .line_height(px(15.0))
             .font_features(oxideterm_gpui_ui::tabular_nums_features())
@@ -4888,7 +4913,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
         } else {
             overlay_bottom + gap
         };
-        self.preferences.padding_vertical
+        self.effective_padding_insets().top
             + self.terminal_chrome_height()
             + top.clamp(0.0, (viewport_height - actions_height).max(0.0))
     }
@@ -5302,12 +5327,12 @@ mod tests {
                 terminal.snapshot()
             };
             pane.snapshot = pane.stamp_snapshot(snapshot);
-            let before = pane.smooth_scroll_overscan_snapshot(0, 5);
+            let before = pane.smooth_scroll_overscan_snapshot(0, 5).unwrap();
             assert_eq!(
                 before.logical_context_for_row(0).unwrap().text.trim_end(),
                 "'abcdefghijklmnopqrstuvwx'"
             );
-            let changed_overscan = pane.smooth_scroll_overscan_snapshot(0, 4);
+            let changed_overscan = pane.smooth_scroll_overscan_snapshot(0, 4).unwrap();
             assert!(std::sync::Arc::ptr_eq(
                 &before.logical_context[0].text,
                 &changed_overscan.logical_context[0].text,
@@ -5318,7 +5343,7 @@ mod tests {
                 terminal.snapshot()
             };
             pane.snapshot = pane.stamp_snapshot(snapshot);
-            let after = pane.smooth_scroll_overscan_snapshot(0, 4);
+            let after = pane.smooth_scroll_overscan_snapshot(0, 4).unwrap();
             assert_eq!(after.lines[0].text(), before.lines[0].text());
             assert_eq!(
                 after.logical_context_for_row(0).unwrap().text.trim_end(),
@@ -5351,7 +5376,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(bottom_ids.iter().all(|id| *id != 0));
 
-            let overscan = pane.smooth_scroll_overscan_snapshot(1, 5);
+            let overscan = pane.smooth_scroll_overscan_snapshot(1, 5).unwrap();
             assert!(overscan.lines.iter().all(|row| row.line_id != 0));
             assert_eq!(
                 overscan

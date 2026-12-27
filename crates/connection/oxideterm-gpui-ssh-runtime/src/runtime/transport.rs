@@ -10,7 +10,7 @@ impl WorkspaceRuntimeEntity {
         managed_key_resolver: ManagedKeyResolver,
         i18n: oxideterm_i18n::I18n,
     ) -> Result<(), NodeTransportStartError> {
-        self.start_node_transport_attempt(node_id, managed_key_resolver, i18n, None)
+        self.start_node_transport_attempt(node_id, managed_key_resolver, i18n, None, None)
     }
 
     pub fn start_node_transport_attempt(
@@ -19,6 +19,7 @@ impl WorkspaceRuntimeEntity {
         managed_key_resolver: ManagedKeyResolver,
         i18n: oxideterm_i18n::I18n,
         replacement: Option<(SshConfig, ReconnectSnapshot)>,
+        store: Option<&oxideterm_connections::ConnectionStore>,
     ) -> Result<(), NodeTransportStartError> {
         // Release the old attempt before reacquiring the same logical consumer.
         self.cancel_node_transport_attempt(node_id);
@@ -83,9 +84,12 @@ impl WorkspaceRuntimeEntity {
             self.node_router.clear_pre_connect_completed(node_id);
         }
         let mut config = runtime_snapshot.config;
-        config
-            .refresh_shared_login_revisions()
-            .map_err(|error| NodeTransportStartError::Route(error.to_string()))?;
+        if let Some(store) = store {
+            config.refresh_shared_login_from(store)
+        } else {
+            config.refresh_shared_login_revisions()
+        }
+        .map_err(|error| NodeTransportStartError::Route(error.to_string()))?;
         self.node_router
             .runtime_store()
             .update_shared_login_revision(node_id, &config.auth);
@@ -151,6 +155,17 @@ impl WorkspaceRuntimeEntity {
         });
         let task = self.task_runtime.spawn(async move {
             let connect = async move {
+                if let Err(error) = config.validate_shared_admission().await {
+                    let _ = reconnect_tx.send(ReconnectWorkerResult::NodeConnectFailed {
+                        diagnostic: None,
+                        node_id: worker_node_id,
+                        connection_id: worker_connection_id,
+                        error: error.to_string(),
+                        attempt_id,
+                        job_id: worker_job_id,
+                    });
+                    return;
+                }
                 // This task owns the node transport independently from terminal panes and pages.
                 if !pre_connect_completed
                     && let Some(command) = pre_connect_command
@@ -245,12 +260,20 @@ impl WorkspaceRuntimeEntity {
                 progress: None,
                 observer_cleanup: None,
                 discovery_restore,
+                interactive_proxy_step: false,
                 id: attempt_id,
                 connection_id,
                 abort_handle: task.abort_handle(),
             },
         );
         Ok(())
+    }
+
+    /// The interactive chain queues its terminal only after the final hop is bound.
+    pub fn mark_interactive_proxy_step(&mut self, node_id: &NodeId) {
+        if let Some(attempt) = self.node_transport_attempts.get_mut(node_id) {
+            attempt.interactive_proxy_step = true;
+        }
     }
 
     /// Once a workspace action joins a pending MCP login, the runtime owns it
@@ -339,9 +362,7 @@ impl WorkspaceRuntimeEntity {
     }
 
     fn has_other_connection_work(&self, id: &NodeId) -> bool {
-        self.pending_ssh_terminal_opens
-            .iter()
-            .any(|open| &open.node_id == id)
+        self.pending_ssh_terminal_opens.contains_key(id)
             || self.has_active_reconnect_job(id)
             || self
                 .node_transport_attempts
@@ -556,12 +577,7 @@ impl WorkspaceRuntimeEntity {
     }
 
     fn cancel_node_runtime_work(&mut self, node_ids: &[NodeId], cx: &mut Context<Self>) {
-        let cancelled_step = self
-            .reconnect_cascade_in_flight
-            .as_ref()
-            .filter(|id| node_ids.contains(id))
-            .cloned();
-        self.cancel_queued_reconnects(node_ids);
+        self.cancel_queued_reconnects(node_ids, cx);
         // A ready open can already be queued for window delivery when the user disconnects.
         self.runtime_effects.retain_mut(|effect| {
             if let WorkspaceRuntimeEffect::OpenReadySshTerminals { requests, .. } = effect {
@@ -594,12 +610,21 @@ impl WorkspaceRuntimeEntity {
             self.unlock_connecting_node(node_id);
             self.reconnect_orchestrator.cancel(&node_id.0);
         }
-        if let Some(id) = cancelled_step {
-            self.schedule_next_reconnect_cascade(&id, Duration::ZERO, cx);
-        }
     }
 
     pub(super) fn retire_node_connection(&self, node_id: &NodeId, connection_id: &str) {
+        if let Some(handle) = self.detach_node_connection(node_id, connection_id) {
+            self.task_runtime.spawn(async move {
+                handle.clear_physical().await;
+            });
+        }
+    }
+
+    pub(super) fn detach_node_connection(
+        &self,
+        node_id: &NodeId,
+        connection_id: &str,
+    ) -> Option<oxideterm_ssh::SshConnectionHandle> {
         let consumer = ConnectionConsumer::NodeRouter(node_id.0.clone());
         let shared = self
             .node_router
@@ -612,16 +637,13 @@ impl WorkspaceRuntimeEntity {
                 .iter()
                 .any(|(id, attempt)| id != node_id && attempt.connection_id == connection_id)
         {
-            return;
+            return None;
         }
-        if let Some(handle) = self.ssh_registry.get(connection_id) {
-            self.task_runtime.spawn(async move {
-                handle.clear_physical().await;
-            });
-        }
+        let handle = self.ssh_registry.get(connection_id);
         let _ = self
             .ssh_registry
             .mark_state_without_event(connection_id, ConnectionState::Disconnected);
         let _ = self.ssh_registry.retire_connection(connection_id);
+        handle
     }
 }

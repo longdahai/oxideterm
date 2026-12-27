@@ -11,7 +11,6 @@ members = [
 
   "crates/app/oxideterm-cli",
   "crates/app/oxideterm-desktop-presence",
-  "crates/app/oxideterm-font-assets",
   "crates/app/oxideterm-gpui-app",
   "crates/app/oxideterm-gpui-web",
   "crates/app/oxideterm-portable-runtime",
@@ -40,6 +39,7 @@ members = [
 
   "crates/desktop/oxideterm-gpui-remote-desktop",
   "crates/desktop/oxideterm-remote-desktop",
+  "crates/desktop/oxideterm-remote-surface",
 
   "crates/editor/oxideterm-editor-core",
   "crates/editor/oxideterm-editor-syntax",
@@ -160,8 +160,8 @@ gpui_platform_linux = { path = "crates/gpui/gpui_linux" }
 gpui_platform_web = { path = "crates/gpui/gpui_web" }
 gpui_renderer_wgpu = { path = "crates/gpui/gpui_wgpu" }
 # Keep the SSH protocol fork independent from application lint and test targets.
-russh = { git = "https://github.com/AnalyseDeCircuit/russh", rev = "d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61" }
-ssh-key = { git = "https://github.com/AnalyseDeCircuit/SSH", rev = "b75c7a5de65e6a974af7cf06980266fce9d494b9" }
+russh = { git = "https://github.com/AnalyseDeCircuit/russh", rev = "68669581a10da08221fb4790c7b55ae2a0ae52b4" }
+ssh-key = { git = "https://github.com/AnalyseDeCircuit/SSH", rev = "269739ab40786ec2333a337ecc59b5ad4c215128" }
 # `serialport` pins nix 0.26, which predates loongarch64 ioctl constants.
 nix = { git = "https://github.com/AnalyseDeCircuit/nix", rev = "429ae9ae96ddecfca671848dc73207835801b067" }
 russh-sftp = { path = "crates/vendor/russh-sftp" }
@@ -171,7 +171,7 @@ suppaftp = { path = "crates/vendor/suppaftp" }
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-version = "2.5.7"
+version = "2.6.0"
 
 [workspace.dependencies]
 # Local packages. Opt into defaults at the call site for dependencies shared
@@ -196,7 +196,6 @@ oxideterm-docker = { path = "crates/connection/oxideterm-docker" }
 oxideterm-editor-core = { path = "crates/editor/oxideterm-editor-core" }
 oxideterm-editor-syntax = { path = "crates/editor/oxideterm-editor-syntax" }
 oxideterm-environment = { path = "crates/foundation/oxideterm-environment" }
-oxideterm-font-assets = { path = "crates/app/oxideterm-font-assets" }
 oxideterm-et = { path = "crates/connection/oxideterm-et", default-features = false }
 oxideterm-forwarding = { path = "crates/connection/oxideterm-forwarding", default-features = false }
 oxideterm-ftp = { path = "crates/transfer/oxideterm-ftp" }
@@ -249,6 +248,7 @@ oxideterm-public-mcp = { path = "crates/ai/oxideterm-public-mcp" }
 oxideterm-public-mcp-host = { path = "crates/ai/oxideterm-public-mcp-host" }
 oxideterm-quick-commands = { path = "crates/terminal/oxideterm-quick-commands" }
 oxideterm-remote-desktop = { path = "crates/desktop/oxideterm-remote-desktop" }
+oxideterm-remote-surface = { path = "crates/desktop/oxideterm-remote-surface" }
 oxideterm-render-policy = { path = "crates/ui/oxideterm-render-policy" }
 oxideterm-secret-store = { path = "crates/security/oxideterm-secret-store" }
 oxideterm-security-key = { path = "crates/security/oxideterm-security-key" }
@@ -283,10 +283,10 @@ oxideterm-x11-forwarding = { path = "crates/connection/oxideterm-x11-forwarding"
 russh-sftp = { path = "crates/vendor/russh-sftp" }
 
 # External dependencies
-accesskit = { version = "0.24.0", features = ["enumn"] }
-accesskit_macos = "0.26.0"
-accesskit_unix = "0.22.0"
-accesskit_windows = "0.34"
+accesskit = { version = "0.25.2", features = ["enumn"] }
+accesskit_macos = "0.27.3"
+accesskit_unix = "0.24"
+accesskit_windows = "0.35"
 oxideterm-pty = { path = "crates/terminal/oxideterm-pty" }
 oxideterm-terminal-attributes = { path = "crates/terminal/oxideterm-terminal-engine/attributes", default-features = false }
 agent-client-protocol = { version = "=2.0.0", features = ["unstable"] }
@@ -390,7 +390,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rmcp = { version = "3.1.2", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rmp-serde = "1"
-russh = { version = "=0.66.1", features = ["des", "dsa", "kex-sntrup", "guomi"] }
+russh = { version = "=0.67.1", features = ["des", "dsa", "kex-sntrup", "guomi"] }
 scap = { version = "0.0.8-zed", package = "zed-scap", default-features = false }
 schemars = { version = "1.0", features = ["indexmap2"] }
 semver = { version = "1.0", features = ["serde"] }
@@ -404,7 +404,7 @@ slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
 smol = "2.0"
 swash = "0.2.6"
-ssh-encoding = "=0.4.0-rc.2"
+ssh-encoding = "0.4.1"
 stacksafe = "1.0"
 strum = { version = "0.27.2", features = ["derive"] }
 subtle = "2.5"
@@ -559,6 +559,7 @@ oxideterm-terminal-model = { opt-level = 3 }
 oxideterm-terminal-unicode = { opt-level = 3 }
 oxideterm-terminal-encoding = { opt-level = 3 }
 oxideterm-terminal-graphics = { opt-level = 3 }
+oxideterm-terminal-semantic = { opt-level = 3 }
 oxideterm-terminal-triggers = { opt-level = 3 }
 oxideterm-gpui-terminal-view = { opt-level = 3 }
 oxideterm-gpui-terminal = { opt-level = 3 }
@@ -569,6 +570,7 @@ aho-corasick = { opt-level = 3 }
 unicode-width = { opt-level = 3 }
 unicode-segmentation = { opt-level = 3 }
 simdutf8 = { opt-level = 3 }
+encoding_rs = { opt-level = 3 }
 icy_sixel = { opt-level = 3 }
 
 # GPUI rendering, layout solver, text shaping, and vector rasterization
@@ -585,6 +587,9 @@ harfrust = { opt-level = 3 }
 cosmic-text = { opt-level = 3 }
 etagere = { opt-level = 3 }
 pathfinder_geometry = { opt-level = 3 }
+pathfinder_simd = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+usvg = { opt-level = 3 }
 resvg = { opt-level = 3 }
 tiny-skia = { opt-level = 3 }
 
@@ -608,6 +613,8 @@ russh-sftp = { opt-level = 3 }
 russh-cryptovec = { opt-level = 3 }
 oxideterm-sftp = { opt-level = 3 }
 oxideterm-trzsz = { opt-level = 3 }
+oxideterm-et-engine = { opt-level = 3 }
+oxideterm-modem-transfer = { opt-level = 3 }
 fernomade-crypto = { opt-level = 3 }
 fernomade-state = { opt-level = 3 }
 fernomade-predict = { opt-level = 3 }
@@ -618,6 +625,8 @@ zlib-rs = { opt-level = 3 }
 crc32fast = { opt-level = 3 }
 simd-adler32 = { opt-level = 3 }
 zstd = { opt-level = 3 }
+zstd-safe = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
 aes = { opt-level = 3 }
 aes-gcm = { opt-level = 3 }
 chacha20 = { opt-level = 3 }

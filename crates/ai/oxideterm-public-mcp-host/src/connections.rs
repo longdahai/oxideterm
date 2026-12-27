@@ -47,6 +47,12 @@ impl PublicMcpHost {
         let PublicToolCall::SaveConnection(args) = &request.call else {
             return;
         };
+        if args.connection_ref.is_some()
+            && let Err(error) = store.refresh_if_changed()
+        {
+            request.finish(ToolEnvelope::failed(public_store_error(error)));
+            return;
+        }
         let existing_key = match &args.connection_ref {
             Some(connection_ref) => {
                 match self.connection_key(&request.client_ref, connection_ref, store) {
@@ -243,7 +249,7 @@ impl PublicMcpHost {
 }
 
 impl PublicMcpHost {
-    fn remove_connection_ref(
+    pub(super) fn remove_connection_ref(
         &mut self,
         client_ref: &ClientRef,
         connection_ref: &ConnectionRef,
@@ -390,6 +396,7 @@ fn save_profile(
                     .unwrap_or_default(),
                 dedicated_new_terminal_connection: profile.dedicated_new_terminal_connection,
                 open_sftp_on_connect: oxideterm_connections::SshToolPreferences {
+                    ssh_config_auth: None,
                     sftp_on_connect: existing
                         .is_some_and(|connection| connection.options.open_sftp_on_connect),
                     ssh_tools: profile
@@ -428,12 +435,24 @@ fn save_profile(
                 default_project_directory: profile.default_project_directory.clone().or_else(
                     || existing.and_then(|saved| saved.options.default_project_directory.clone()),
                 ),
+                disable_remote_env_detection: existing
+                    .is_some_and(|connection| connection.options.disable_remote_env_detection),
                 // ConnectionManage does not authorize writing a host-local command.
                 pre_connect_command: existing
                     .and_then(|connection| connection.options.pre_connect_command.clone()),
                 terminal: terminal_options(&profile.terminal),
             };
-            let saved = store.upsert(request).map_err(public_store_error)?;
+            let saved = match existing {
+                Some(connection) => {
+                    let revision = connection.profile_revision();
+                    store.update_ssh_at_revision(request, revision)
+                }
+                None if existing_id.is_some() => {
+                    return Err("The connection handle is unavailable".into());
+                }
+                None => store.upsert(request),
+            }
+            .map_err(public_store_error)?;
             Ok(format!("{CONNECTION_KEY_SSH_PREFIX}{}", saved.id))
         }
         PublicSavedConnectionProfile::Serial(profile) => {
@@ -918,6 +937,8 @@ fn saved_upstream_proxy(
 
 fn terminal_options(options: &PublicTerminalOptions) -> ConnectionTerminalOptions {
     ConnectionTerminalOptions {
+        term_type: None,
+        emulation_mode: None,
         encoding: options.encoding.map(|encoding| match encoding {
             PublicTerminalEncoding::Utf8 => ConnectionTerminalEncoding::Utf8,
             PublicTerminalEncoding::Gbk => ConnectionTerminalEncoding::Gbk,
@@ -969,6 +990,7 @@ fn remote_desktop_options(options: &PublicRemoteDesktopOptions) -> RemoteDesktop
         display: RemoteDesktopDisplayOptions {
             use_all_monitors: options.use_all_monitors,
         },
+        keyboard: Default::default(),
         rdp: RemoteDesktopRdpOptions {
             network_profile: match options.rdp_network_profile {
                 PublicRdpNetworkProfile::Automatic => RemoteDesktopRdpNetworkProfile::Automatic,
@@ -1251,9 +1273,16 @@ pub fn connection_revision(
     store: &oxideterm_connections::ConnectionStore,
     key: &str,
 ) -> Option<String> {
+    connection_timestamp(store, key).map(|time| time.to_rfc3339_opts(SecondsFormat::Nanos, true))
+}
+
+pub(super) fn connection_timestamp(
+    store: &ConnectionStore,
+    key: &str,
+) -> Option<chrono::DateTime<chrono::Utc>> {
     let timestamp = if let Some(id) = key.strip_prefix(CONNECTION_KEY_SSH_PREFIX) {
         let connection = store.get(id)?;
-        connection.updated_at.unwrap_or(connection.created_at)
+        connection.profile_revision()
     } else if let Some(id) = key.strip_prefix(CONNECTION_KEY_SERIAL_PREFIX) {
         store
             .serial_profiles()
@@ -1275,7 +1304,7 @@ pub fn connection_revision(
     } else {
         return None;
     };
-    Some(timestamp.to_rfc3339_opts(SecondsFormat::Nanos, true))
+    Some(timestamp)
 }
 
 pub(super) fn ssh_connection_projection(

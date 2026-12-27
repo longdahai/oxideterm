@@ -1,6 +1,7 @@
 //! Mount a [`TerminalView`], feed it output, and subscribe to [`TerminalViewEvent`]
 //! to route input and terminal replies back to the same peer.
 
+pub mod activity;
 mod annotations;
 pub mod context_menu;
 pub mod element;
@@ -28,6 +29,7 @@ pub use element::{
 pub use host::{TerminalCanvasHost, TerminalElementInput};
 pub use metrics::TerminalMetrics;
 pub use search_bar::{TerminalSearchAction, TerminalSearchBar};
+pub use surface::{TerminalEdgeInsets, TerminalSheetCorners};
 pub use theme::TerminalUiTheme;
 pub use timestamps::TerminalRowTimestampStore;
 pub use view::{TerminalView, TerminalViewEvent, TerminalViewPreferences};

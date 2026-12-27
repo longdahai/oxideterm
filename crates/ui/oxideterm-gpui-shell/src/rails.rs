@@ -4,7 +4,11 @@ use oxideterm_gpui_ui::{
     button::{ButtonRadius, IconButtonOptions, icon_button},
     icons::LucideIcon,
     motion::{DrawerEdge, SidebarMotion},
-    separator::{SIDEBAR_RESIZE_HOTZONE_WIDTH, sidebar_resize_hotzone_chrome},
+    separator::{
+        MODERN_SIDEBAR_RESIZE_HOTZONE_INSET, SIDEBAR_RESIZE_HOTZONE_WIDTH,
+        modern_sidebar_resize_pill_hotzone, modern_workbench_split_hotzone,
+        sidebar_resize_hotzone_chrome_with_idle,
+    },
 };
 use oxideterm_theme::ThemeTokens;
 
@@ -163,6 +167,17 @@ impl RailSide {
     }
 }
 
+/// Outer gutter around the Modern workbench sheet. Kept at 0px so the sheet
+/// runs flush to the window's right and bottom edges as well as the docked
+/// navigation seam, leaving only the top corner beside navigation rounded.
+pub const MODERN_SHEET_GUTTER: f32 = 0.0;
+
+/// Whether the logical right context panel (AI / Host Tools) lives inside the
+/// Modern rounded workbench sheet alongside the main canvas.
+pub fn modern_context_panel_in_sheet(tokens: &ThemeTokens, zen_mode: bool, floating: bool) -> bool {
+    !floating && !zen_mode && tokens.is_modern_shell()
+}
+
 pub fn clamp_responsive_sidebar_width(width: f32, viewport: f32, min: f32, max: f32) -> f32 {
     let viewport = viewport.max(0.0);
     let min = min.max(0.0);
@@ -231,7 +246,11 @@ impl RailState {
         }
     }
     pub fn collapsed(&self) -> bool {
-        self.hidden || self.collapsed
+        if self.floating {
+            self.hidden
+        } else {
+            self.hidden || self.collapsed
+        }
     }
 
     pub fn hidden(&self) -> bool {
@@ -273,7 +292,6 @@ impl RailState {
         self.hidden = !self.hidden;
         self.end_resize();
         if self.floating {
-            self.collapsed = false;
             self.generation = self.generation.wrapping_add(1);
             if !self.hidden {
                 let target = self.overlay_width(tokens);
@@ -293,6 +311,21 @@ impl RailState {
         }
         self.reset_visibility(!self.collapsed(), tokens);
         self.generation
+    }
+
+    pub fn set_floating(&mut self, floating: bool, tokens: &ThemeTokens) {
+        if self.floating == floating {
+            return;
+        }
+        self.floating = floating;
+        self.end_resize();
+        if floating {
+            self.hidden = true;
+            self.reset_visibility(false, tokens);
+        } else {
+            self.hidden = false;
+            self.reset_visibility(!self.collapsed, tokens);
+        }
     }
 
     pub fn toggle_pin(&mut self, tokens: &ThemeTokens) {
@@ -335,7 +368,6 @@ impl RailState {
     pub fn set_collapsed(&mut self, collapsed: bool, tokens: &ThemeTokens) -> u64 {
         if self.floating {
             self.hidden = collapsed;
-            self.collapsed = false;
             self.end_resize();
             self.generation = self.generation.wrapping_add(1);
             if !collapsed {
@@ -479,25 +511,51 @@ impl RailState {
             } else {
                 "context-right-sidebar-resize-hotzone"
             };
-            let line = if self.resizing {
-                rgb(env.tokens.ui.accent)
-            } else if left {
-                env.left_divider
+            let modern_docked = !self.floating && !env.zen_mode && env.tokens.is_modern_shell();
+            let context_in_sheet = side == RailSide::Right
+                && modern_context_panel_in_sheet(&env.tokens, env.zen_mode, self.floating);
+            let sheet_top_inset = if env.titlebar_visible {
+                0.0
             } else {
-                env.divider
+                MODERN_SHEET_GUTTER
             };
-            let hotzone = sidebar_resize_hotzone_chrome(id, line, left)
-                .top(px(top))
-                .bottom_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |host, _: &gpui::MouseDownEvent, window, cx| {
-                        host.request(ShellRequest::BeginResize(side), window, cx);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(workspace_sidebar_resize_cursor());
+            let hotzone = if context_in_sheet {
+                let theme = env.tokens.ui;
+                let hover_line =
+                    rgba((theme.border_strong << 8) | if theme.is_light() { 0xb3 } else { 0x99 });
+                let active_line = rgb(theme.accent);
+                modern_workbench_split_hotzone(id, hover_line, active_line, self.resizing)
+                    .top(px(top + sheet_top_inset))
+                    .bottom(px(MODERN_SHEET_GUTTER))
+            } else if modern_docked {
+                let theme = env.tokens.ui;
+                let hover_pill =
+                    rgba((theme.text_muted << 8) | if theme.is_light() { 0x66 } else { 0x5c });
+                let active_pill = rgb(theme.accent);
+                modern_sidebar_resize_pill_hotzone(id, hover_pill, active_pill, self.resizing, left)
+                    .top(px(top))
+                    .bottom_0()
+            } else {
+                let (idle_line, hover_line) = if self.resizing {
+                    let accent = rgb(env.tokens.ui.accent);
+                    (accent, accent)
+                } else {
+                    let line = if left { env.left_divider } else { env.divider };
+                    (line, line.alpha(1.0))
+                };
+                sidebar_resize_hotzone_chrome_with_idle(id, idle_line, hover_line, left)
+                    .top(px(top))
+                    .bottom_0()
+            }
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |host, _: &gpui::MouseDownEvent, window, cx| {
+                    host.request(ShellRequest::BeginResize(side), window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(workspace_sidebar_resize_cursor());
             let base = if self.floating {
                 0.0
             } else {
@@ -512,7 +570,18 @@ impl RailState {
                 },
                 hotzone,
                 move |edge, animated_width| {
-                    let offset = px(sidebar_resize_hotzone_origin(base + animated_width));
+                    let seam = base + animated_width;
+                    let offset = px(if context_in_sheet {
+                        // The docked context drawer and rail live inside the sheet,
+                        // inset by `MODERN_SHEET_GUTTER` from the window edge (plus
+                        // the 1px internal hairline beside the rail); center the 9px
+                        // hotzone directly over the drawer split hairline.
+                        seam + MODERN_SHEET_GUTTER + 1.0 - SIDEBAR_RESIZE_HOTZONE_WIDTH * 0.5
+                    } else if modern_docked {
+                        modern_sidebar_resize_hotzone_origin(seam)
+                    } else {
+                        sidebar_resize_hotzone_origin(seam)
+                    });
                     if left {
                         edge.left(offset)
                     } else {
@@ -557,6 +626,7 @@ pub struct RailElements {
 }
 
 pub struct WorkspaceRails {
+    pub toolbar_menu: Option<crate::toolbar_menu::ToolbarMenu>,
     pub left: RailState,
     pub right: RailState,
     pub section: SidebarSection,
@@ -576,6 +646,7 @@ impl WorkspaceRails {
         Self {
             left,
             right,
+            toolbar_menu: None,
             section,
             context_panel,
             return_focus: None,
@@ -699,48 +770,102 @@ impl WorkspaceRails {
         .into();
     }
 
-    pub fn titlebar_controls<H: ShellHost>(
+    pub fn floating(&self) -> bool {
+        self.left.floating() || self.right.floating()
+    }
+
+    pub fn toggle_floating(&mut self, tokens: &ThemeTokens) -> bool {
+        let next = !self.floating();
+        self.left.set_floating(next, tokens);
+        self.right.set_floating(next, tokens);
+        next
+    }
+
+    pub fn titlebar_floating_button<H: ShellHost>(
         &self,
         style: crate::titlebar::TitlebarStyle,
         env: &ShellEnvironment,
         cx: &Context<H>,
-    ) -> Option<(f32, AnyElement)> {
+    ) -> (f32, AnyElement) {
+        let floating = self.floating();
+        let t = env.tokens;
+        let label = env.i18n.t(if floating {
+            "sidebar.actions.pin"
+        } else {
+            "sidebar.actions.float"
+        });
+        let glyph = svg()
+            .path(LucideIcon::Layers.path())
+            .size(px(t.metrics.sidebar_action_icon_size))
+            .text_color(rgb(if floating { t.ui.accent } else { style.text }));
+        let owner = cx.weak_entity();
+        let locked = env.chrome_locked;
+        let mut options = IconButtonOptions::opaque_toolbar(style.button_size, ButtonRadius::Md);
+        options.disabled = locked;
+        if floating {
+            options.has_background = true;
+            options.background = Some(rgba((t.ui.accent << 8) | 0x1a));
+            options.hover_background = Some(rgba((t.ui.accent << 8) | 0x26));
+        }
+        let width = style.button_size + style.button_padding * 2.0;
+        let button = div()
+            .flex_none()
+            .px(px(style.button_padding))
+            .child(
+                icon_button(&t, glyph.into_any_element(), options)
+                    .id("sidebar-floating-toggle")
+                    .debug_selector(|| "sidebar-floating-toggle".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .tooltip(move |_, cx| {
+                        oxideterm_gpui_ui::tooltip::tooltip_view(t, label.clone(), None, cx)
+                    })
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                        if !locked {
+                            let _ = owner.update(cx, |host, cx| {
+                                host.request(ShellRequest::ToggleFloating, w, cx)
+                            });
+                        }
+                    })
+                    .when(!locked, |b| {
+                        b.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|host, _, w, cx| {
+                                host.request(ShellRequest::ToggleFloating, w, cx);
+                                w.prevent_default();
+                                cx.stop_propagation();
+                            }),
+                        )
+                    }),
+            )
+            .into_any_element();
+        (width, button)
+    }
+
+    pub fn titlebar_toggles<H: ShellHost>(
+        &self,
+        style: crate::titlebar::TitlebarStyle,
+        env: &ShellEnvironment,
+        cx: &Context<H>,
+    ) -> [Option<(f32, AnyElement)>; 2] {
         let left = if env.swap_sidebars {
             RailSide::Right
         } else {
             RailSide::Left
         };
-        let right = left.opposite();
-        let left_rail = self.rail(left);
-        let right_rail = self.rail(right);
-        let left_pin = (!env.zen_mode && !left_rail.collapsed())
-            .then(|| titlebar_pin(left, left_rail.floating(), style, env, cx));
-        // Only surface a sidebar toggle in the top titlebar when that side is
-        // floating or hidden; pinned visible rails keep their classic top-of-rail control.
-        let left_toggle = (left_rail.hidden() || left_rail.floating())
-            .then(|| titlebar_toggle(left, !left_rail.hidden(), style, env, cx));
-        let right_toggle = (right_rail.hidden() || right_rail.floating())
-            .then(|| titlebar_toggle(right, !right_rail.hidden(), style, env, cx));
-        let right_pin = (!env.zen_mode && !right_rail.collapsed())
-            .then(|| titlebar_pin(right, right_rail.floating(), style, env, cx));
-        let button_count = usize::from(left_pin.is_some())
-            + usize::from(left_toggle.is_some())
-            + usize::from(right_toggle.is_some())
-            + usize::from(right_pin.is_some());
-        if button_count == 0 {
-            return None;
-        }
-        let width = (style.button_size + style.button_padding * 2.0) * button_count as f32;
-        let controls = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .children(left_pin)
-            .children(left_toggle)
-            .children(right_toggle)
-            .children(right_pin)
-            .into_any_element();
-        Some((width, controls))
+        let button_width = style.button_size + style.button_padding * 2.0;
+        let slot = |side| {
+            let rail = self.rail(side);
+            // Pinned visible sidebars keep their classic rail toggle; only floating
+            // or hidden sidebars place a toggle on the matching edge of the title bar.
+            (rail.hidden() || rail.floating()).then(|| {
+                (
+                    button_width,
+                    titlebar_toggle(side, !rail.hidden(), style, env, cx),
+                )
+            })
+        };
+        [slot(left), slot(left.opposite())]
     }
 
     pub fn tab_row<H: ShellHost>(
@@ -756,14 +881,16 @@ impl WorkspaceRails {
         } else {
             RailSide::Left
         };
-        // Normal mode places sidebar toggles in the top title bar; keep tabbar
-        // toggles only in Zen mode where the title bar is hidden.
+        // Server decorations and hidden client chrome leave no title bar
+        // for these controls. Zen keeps only the temporary side switches.
+        let fallback = !env.titlebar_visible && !env.zen_mode && !env.chrome_locked;
         let switch = |side| {
-            if !env.zen_mode {
+            if !env.zen_mode && !fallback {
                 return None;
             }
             let rail = self.rail(side);
-            (rail.hidden || rail.floating).then(|| toggle(side, !rail.hidden, env, cx))
+            (rail.hidden || rail.floating)
+                .then(|| tab_row_control(toggle_button(side, !rail.hidden, false, env, cx), env))
         };
         div()
             .flex_none()
@@ -799,6 +926,11 @@ impl WorkspaceRails {
                     }))
                     .child(strip),
             )
+            .when(last && fallback, |row| {
+                let style = crate::titlebar::TitlebarStyle::new(&env.tokens);
+                let (_, button) = self.titlebar_floating_button(style, env, cx);
+                row.child(tab_row_control(button, env))
+            })
             .when(last, |row| row.children(switch(left.opposite())))
             .into_any_element()
     }
@@ -829,10 +961,15 @@ impl WorkspaceRails {
         }
     }
 
-    pub fn dismiss_overlay(&mut self, tokens: &ThemeTokens) -> Option<(RailSide, u64)> {
-        let side = self.overlay()?;
-        let generation = self.rail_mut(side).toggle_whole(tokens);
-        Some((side, generation))
+    pub fn dismiss_overlays(&mut self, tokens: &ThemeTokens) -> [Option<(RailSide, u64)>; 2] {
+        let mut dismissed = [None, None];
+        for (slot, side) in dismissed.iter_mut().zip([RailSide::Left, RailSide::Right]) {
+            if self.rail(side).overlay_open() {
+                let generation = self.rail_mut(side).toggle_whole(tokens);
+                *slot = Some((side, generation));
+            }
+        }
+        dismissed
     }
 
     pub fn rail(&self, side: RailSide) -> &RailState {
@@ -856,7 +993,11 @@ impl WorkspaceRails {
             RailSide::Right => &self.left,
         };
         let reserved = if self.rail(side).floating {
-            0.
+            if other.overlay_open() {
+                other.overlay_width(tokens)
+            } else {
+                0.
+            }
         } else {
             m.min_main_width + other.occupied_width(tokens)
         };
@@ -891,6 +1032,28 @@ impl WorkspaceRails {
         } else {
             1.
         };
+        let both_floating_open = self.left.overlay_open() && self.right.overlay_open();
+        let floating_scale = if both_floating_open {
+            let floating_remaining = (viewport - 2. * m.activity_bar_width).max(0.);
+            let floating_total: f32 = [&self.left, &self.right]
+                .into_iter()
+                .map(|rail| {
+                    let bar = if rail.side == RailSide::Left {
+                        m.activity_bar_width
+                    } else {
+                        0.
+                    };
+                    (responsive(rail.side, rail.preferred_width, viewport, tokens) - bar).max(0.)
+                })
+                .sum();
+            if floating_total > 0. {
+                (floating_remaining / floating_total).clamp(0., 1.)
+            } else {
+                1.
+            }
+        } else {
+            1.
+        };
         for rail in [&mut self.left, &mut self.right] {
             let mut width = responsive(rail.side, rail.preferred_width, viewport, tokens);
             let bar = if rail.side == RailSide::Left {
@@ -899,7 +1062,11 @@ impl WorkspaceRails {
                 0.
             };
             if rail.floating {
-                width = width.min((viewport - m.activity_bar_width + bar).max(0.));
+                if both_floating_open {
+                    width = bar + (width - bar) * floating_scale;
+                } else {
+                    width = width.min((viewport - m.activity_bar_width + bar).max(0.));
+                }
             } else if !rail.collapsed() {
                 width = bar + (width - bar) * scale;
             }
@@ -924,6 +1091,12 @@ fn responsive(side: RailSide, width: f32, viewport: f32, tokens: &ThemeTokens) -
 
 pub fn sidebar_resize_hotzone_origin(seam: f32) -> f32 {
     seam - SIDEBAR_RESIZE_HOTZONE_WIDTH
+}
+
+/// Centers docked Modern sidebar resize hotzones directly over the 1px seam
+/// between the navigation sidebar and the flush workbench sheet.
+pub fn modern_sidebar_resize_hotzone_origin(seam: f32) -> f32 {
+    seam - MODERN_SIDEBAR_RESIZE_HOTZONE_INSET
 }
 
 pub fn workspace_sidebar_resize_cursor() -> impl IntoElement {
@@ -1013,7 +1186,11 @@ pub(crate) fn toggle_button<H: ShellHost>(
     };
     let glyph = svg()
         .path(icon.path())
-        .size(px(t.metrics.sidebar_collapse_icon_size))
+        .size(px(if t.is_modern_shell() {
+            16.0
+        } else {
+            t.metrics.sidebar_collapse_icon_size
+        }))
         .text_color(rgb(t.ui.text_muted));
     let dot_ring = if compact {
         rgb(t.ui.bg_elevated)
@@ -1084,12 +1261,7 @@ pub(crate) fn toggle_button<H: ShellHost>(
     .into_any_element()
 }
 
-pub(crate) fn toggle<H: ShellHost>(
-    side: RailSide,
-    visible: bool,
-    env: &ShellEnvironment,
-    cx: &Context<H>,
-) -> AnyElement {
+fn tab_row_control(button: AnyElement, env: &ShellEnvironment) -> AnyElement {
     let t = env.tokens;
     div()
         .flex_none()
@@ -1100,10 +1272,11 @@ pub(crate) fn toggle<H: ShellHost>(
         .justify_center()
         .when(env.tabbar_visible, |cell| {
             cell.bg(env.chrome_background)
-                .border_b_1()
-                .border_color(env.divider)
+                .when(env.zen_mode || !t.is_modern_shell(), |cell| {
+                    cell.border_b_1().border_color(env.divider)
+                })
         })
-        .child(toggle_button(side, visible, false, env, cx))
+        .child(button)
         .into_any_element()
 }
 
@@ -1139,7 +1312,6 @@ fn titlebar_toggle<H: ShellHost>(
         .text_color(rgb(style.text));
     let owner = cx.weak_entity();
     let locked = env.chrome_locked;
-    let zen_mode = env.zen_mode;
     div()
         .flex_none()
         .px(px(style.button_padding))
@@ -1205,84 +1377,7 @@ fn titlebar_toggle<H: ShellHost>(
                         cx.stop_propagation();
                     }),
                 )
-                .when(!zen_mode, |b| {
-                    b.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |host, _, w, cx| {
-                            host.request(ShellRequest::Pin(side), w, cx);
-                            w.prevent_default();
-                            cx.stop_propagation();
-                        }),
-                    )
-                })
             }),
-        )
-        .into_any_element()
-}
-
-fn titlebar_pin<H: ShellHost>(
-    side: RailSide,
-    floating: bool,
-    style: crate::titlebar::TitlebarStyle,
-    env: &ShellEnvironment,
-    cx: &Context<H>,
-) -> AnyElement {
-    let t = env.tokens;
-    let label = env.i18n.t(if floating {
-        "sidebar.actions.pin"
-    } else {
-        "sidebar.actions.float"
-    });
-    let glyph = svg()
-        .path(if floating {
-            LucideIcon::Layers.path()
-        } else {
-            LucideIcon::Pin.path()
-        })
-        .size(px(t.metrics.sidebar_action_icon_size))
-        .text_color(rgb(if floating { t.ui.accent } else { style.text }));
-    let owner = cx.weak_entity();
-    let id = if side == RailSide::Left {
-        "navigation-pin"
-    } else {
-        "tools-pin"
-    };
-    let locked = env.chrome_locked;
-    let mut options = IconButtonOptions::opaque_toolbar(style.button_size, ButtonRadius::Md);
-    options.disabled = locked;
-    if floating {
-        options.has_background = true;
-        options.background = Some(rgba((t.ui.accent << 8) | 0x1a));
-        options.hover_background = Some(rgba((t.ui.accent << 8) | 0x26));
-    }
-    div()
-        .flex_none()
-        .px(px(style.button_padding))
-        .child(
-            icon_button(&t, glyph.into_any_element(), options)
-                .id(id)
-                .debug_selector(move || id.into())
-                .role(gpui::Role::Button)
-                .aria_label(label.clone())
-                .tooltip(move |_, cx| {
-                    oxideterm_gpui_ui::tooltip::tooltip_view(t, label.clone(), None, cx)
-                })
-                .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
-                    if !locked {
-                        let _ = owner
-                            .update(cx, |host, cx| host.request(ShellRequest::Pin(side), w, cx));
-                    }
-                })
-                .when(!locked, |b| {
-                    b.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |host, _, w, cx| {
-                            host.request(ShellRequest::Pin(side), w, cx);
-                            w.prevent_default();
-                            cx.stop_propagation();
-                        }),
-                    )
-                }),
         )
         .into_any_element()
 }
@@ -1308,13 +1403,28 @@ fn rail_panel_toggle<H: ShellHost>(
     });
     let glyph = svg()
         .path(icon.path())
-        .size(px(t.metrics.sidebar_collapse_icon_size))
+        .size(px(if t.is_modern_shell() {
+            16.0
+        } else {
+            t.metrics.sidebar_collapse_icon_size
+        }))
         .text_color(rgb(t.ui.text_muted));
     let owner = cx.weak_entity();
-    let zen_mode = env.zen_mode;
     let id = match side {
         RailSide::Left => "activity-rail-panel-toggle",
         RailSide::Right => "context-rail-panel-toggle",
+    };
+    let in_sheet =
+        side == RailSide::Right && modern_context_panel_in_sheet(&t, env.zen_mode, false);
+    let cell_bg = if in_sheet {
+        if env.chrome_background.a >= 0.99 {
+            rgb(t.ui.bg)
+        } else {
+            let alpha = (env.chrome_background.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+            rgba((t.ui.bg << 8) | alpha)
+        }
+    } else {
+        env.chrome_background
     };
     div()
         .flex_none()
@@ -1324,9 +1434,9 @@ fn rail_panel_toggle<H: ShellHost>(
         .items_center()
         .justify_center()
         .when(env.tabbar_visible, |cell| {
-            cell.bg(env.chrome_background)
-                .border_b_1()
-                .border_color(env.divider)
+            cell.bg(cell_bg).when(!t.is_modern_shell(), |cell| {
+                cell.border_b_1().border_color(env.divider)
+            })
         })
         .child(
             icon_button(
@@ -1340,6 +1450,7 @@ fn rail_panel_toggle<H: ShellHost>(
                 },
             )
             .id(id)
+            .active(|style| style.opacity(0.76))
             .debug_selector(move || id.into())
             .role(gpui::Role::Button)
             .aria_label(label.clone())
@@ -1367,17 +1478,7 @@ fn rail_panel_toggle<H: ShellHost>(
                     w.prevent_default();
                     cx.stop_propagation();
                 }),
-            )
-            .when(!zen_mode, |b| {
-                b.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |host, _, w, cx| {
-                        host.request(ShellRequest::Pin(side), w, cx);
-                        w.prevent_default();
-                        cx.stop_propagation();
-                    }),
-                )
-            }),
+            ),
         )
         .into_any_element()
 }
@@ -1407,6 +1508,18 @@ pub fn activity_rail<H: ShellHost>(
             )
             .child(rail_panel_toggle(side, panel_open, env, cx))
         })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |host, event: &gpui::MouseDownEvent, w, cx| {
+                use crate::toolbar_menu::Area;
+                let area = match side {
+                    RailSide::Left => Area::Navigation,
+                    RailSide::Right => Area::Tools,
+                };
+                host.request(ShellRequest::CustomizeToolbar(area, event.position), w, cx);
+                cx.stop_propagation();
+            }),
+        )
         .child(body)
         .into_any_element()
 }
@@ -1447,7 +1560,9 @@ mod tests {
         restored.left.end_resize();
         assert_eq!(restored.left.overlay_generation(), Some(first));
         assert_eq!(restored.left.occupied_width(&tokens), 0.);
-        let (dismissed, dismiss_gen) = restored.dismiss_overlay(&tokens).unwrap();
+        let [Some((dismissed, dismiss_gen)), None] = restored.dismiss_overlays(&tokens) else {
+            panic!("expected left overlay to dismiss");
+        };
         assert_eq!(dismissed, RailSide::Left);
         assert_eq!(restored.overlay(), None);
         assert!(restored.left.overlay_mounted() && restored.left.rail_mounted());
@@ -1455,7 +1570,9 @@ mod tests {
         // Reopening mid-exit invalidates the pending unmount timer.
         assert!(!restored.left.finish_collapse(dismiss_gen));
         assert_ne!(restored.left.overlay_generation().unwrap(), first);
-        let (_, close_gen) = restored.dismiss_overlay(&tokens).unwrap();
+        let [Some((_, close_gen)), None] = restored.dismiss_overlays(&tokens) else {
+            panic!("expected left overlay to dismiss");
+        };
         assert!(restored.left.finish_collapse(close_gen));
         assert!(!restored.left.overlay_mounted() && !restored.left.rail_mounted());
         restored.left.toggle_whole(&tokens);
@@ -1467,6 +1584,29 @@ mod tests {
         assert_eq!(restored.overlay(), Some(RailSide::Left));
         restored.left.toggle_pin(&tokens);
         assert_eq!(restored.left.occupied_width(&tokens), 360.);
+        // Global floating toggle preserves per-side pinned collapse preferences,
+        // and both floating overlays can stay open concurrently without overlapping.
+        assert!(restored.toggle_floating(&tokens));
+        assert!(restored.floating());
+        assert_eq!(
+            restored.left.occupied_width(&tokens) + restored.right.occupied_width(&tokens),
+            0.
+        );
+        restored.left.toggle_whole(&tokens);
+        restored.right.toggle_whole(&tokens);
+        assert!(restored.left.overlay_open() && restored.right.overlay_open());
+        restored.fit(500., &tokens);
+        assert!(
+            restored.left.overlay_width(&tokens) + restored.right.overlay_width(&tokens) <= 500.01
+        );
+        let dismissed = restored.dismiss_overlays(&tokens);
+        assert!(dismissed[0].is_some() && dismissed[1].is_some());
+        assert_eq!(restored.overlay(), None);
+        restored.fit(1400., &tokens);
+        assert!(!restored.toggle_floating(&tokens));
+        assert!(!restored.floating());
+        assert_eq!(restored.left.occupied_width(&tokens), 360.);
+        assert_eq!(restored.right.occupied_width(&tokens), 42.);
     }
 
     #[test]

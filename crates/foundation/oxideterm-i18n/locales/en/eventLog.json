@@ -18,7 +18,8 @@
     "severity": {
       "info": "Info",
       "warn": "Warning",
-      "error": "Error"
+      "error": "Error",
+      "critical": "Critical"
     },
     "category": {
       "connection": "Connection",
@@ -80,6 +81,7 @@
       "identity_note": "The local account identifies the OS session; it does not identify the person who initiated this event.",
       "category": "Category",
       "severity": "Severity",
+      "page_summary_one": "Page {{page}} · {{count}} record",
       "page_summary": "Page {{page}} · {{count}} records",
       "outcome": "Outcome",
       "evidence": "Evidence",
@@ -416,6 +418,21 @@
       "done": "Completed",
       "failed": "Failed",
       "cancelled": "Cancelled"
+    },
+    "filter_status": "Filter by Status",
+    "mark_all_read": "Mark All Read",
+    "notification_status": {
+      "unread": "Unread",
+      "read": "Read"
+    },
+    "notification_scope": {
+      "global": "Global"
+    },
+    "notification_kind": {
+      "update": "Update",
+      "health": "Health",
+      "plugin": "Plugin",
+      "agent": "Agent"
     }
   }
 }

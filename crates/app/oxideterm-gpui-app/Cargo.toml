@@ -67,7 +67,6 @@ oxideterm-gpui-ssh-runtime.workspace = true
 oxideterm-gpui-ui.workspace = true
 oxideterm-editor-syntax.workspace = true
 oxideterm-environment.workspace = true
-oxideterm-font-assets.workspace = true
 oxideterm-i18n.workspace = true
 oxideterm-ide-core.workspace = true
 oxideterm-ide-fs.workspace = true
@@ -123,7 +122,6 @@ zstd = "0.13"
 
 [build-dependencies]
 embed-resource.workspace = true
-zstd = "0.13"
 
 [dev-dependencies]
 rand10.workspace = true

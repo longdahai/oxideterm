@@ -697,6 +697,14 @@ pub struct TerminalSettings {
     // Clipboard reads expose local data to remote programs, so legacy settings default to denied.
     #[serde(default)]
     pub osc52_clipboard_read: bool,
+    #[serde(default)]
+    pub osc_notifications: bool,
+    #[serde(default)]
+    pub osc_png_read: bool,
+    #[serde(default)]
+    pub osc_png_write: bool,
+    #[serde(default)]
+    pub local_resume: bool,
     pub copy_on_select: bool,
     pub middle_click_paste: bool,
     // Right-click paste stays opt-in because right click normally opens the
@@ -930,6 +938,10 @@ impl Default for TerminalSettings {
             smart_copy: true,
             osc52_clipboard: true,
             osc52_clipboard_read: false,
+            osc_notifications: false,
+            osc_png_read: false,
+            osc_png_write: false,
+            local_resume: false,
             copy_on_select: false,
             middle_click_paste: false,
             right_click_paste: false,
@@ -1015,7 +1027,7 @@ mod tests {
 
     #[test]
     fn missing_terminal_fields_preserve_legacy_and_safe_defaults() {
-        let defaults: [(&str, bool, fn(&TerminalSettings) -> bool); 12] = [
+        let defaults: [(&str, bool, fn(&TerminalSettings) -> bool); 16] = [
             ("applicationMouseFirst", true, |settings| {
                 settings.application_mouse_first
             }),
@@ -1023,6 +1035,10 @@ mod tests {
             ("osc52ClipboardRead", false, |settings| {
                 settings.osc52_clipboard_read
             }),
+            ("oscNotifications", false, |settings| settings.osc_notifications),
+            ("oscPngRead", false, |settings| settings.osc_png_read),
+            ("oscPngWrite", false, |settings| settings.osc_png_write),
+            ("localResume", false, |settings| settings.local_resume),
             ("confirmBeforeClosingSsh", true, |settings| {
                 settings.confirm_before_closing_ssh
             }),

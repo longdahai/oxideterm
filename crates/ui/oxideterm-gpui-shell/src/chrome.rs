@@ -1,15 +1,23 @@
 use gpui::{div, prelude::*, px, rgb, svg};
 use oxideterm_gpui_ui::{
     button::{ButtonRadius, IconButtonOptions, icon_button},
+    control_border_color,
     icons::LucideIcon,
-    theme_card_surface_shadow,
 };
 use oxideterm_theme::ThemeTokens;
 use oxideterm_workspace::TabKind;
 
-// Recess non-active context-rail buttons when AI is off or the workspace is not
-// focused on a terminal/host surface, while keeping full brightness on hover.
-const CONTEXT_RAIL_MUTED_IDLE_OPACITY: f32 = 0.55;
+// Quiet idle rail chrome keeps peripheral icons secondary to foreground
+// terminal/editor content, lifting cleanly to full brightness on hover.
+const CONTEXT_RAIL_IDLE_OPACITY: f32 = 0.78;
+// Modern mode lowers peripheral rail noise further so the right tools rail
+// stays quiet until hovered or active.
+const CONTEXT_RAIL_MODERN_IDLE_OPACITY: f32 = 0.48;
+// Recess unavailable context-rail buttons further when AI is off or the
+// workspace is not focused on a terminal/host surface.
+const CONTEXT_RAIL_MUTED_IDLE_OPACITY: f32 = 0.45;
+const CONTEXT_RAIL_MODERN_MUTED_IDLE_OPACITY: f32 = 0.28;
+const CONTEXT_RAIL_MUTED_HOVER_OPACITY: f32 = 0.85;
 
 pub fn context_rail_icon_color_hex(tokens: &ThemeTokens, active: bool, dimmed: bool) -> u32 {
     if active {
@@ -17,7 +25,7 @@ pub fn context_rail_icon_color_hex(tokens: &ThemeTokens, active: bool, dimmed: b
     } else if dimmed {
         tokens.ui.text_muted
     } else {
-        tokens.ui.text
+        tokens.ui.text_secondary
     }
 }
 
@@ -28,17 +36,46 @@ pub fn context_rail_icon_button_options(
     dimmed: bool,
 ) -> IconButtonOptions {
     let muted = !active && dimmed;
+    let modern = tokens.is_modern_shell();
+    let active_bg = if modern {
+        if tokens.ui.is_light() {
+            rgb(tokens.ui.bg_card)
+        } else {
+            rgb(tokens.ui.bg_elevated)
+        }
+    } else {
+        active_background
+    };
+    let active_border = if modern {
+        gpui::rgba((tokens.ui.border_strong << 8) | if tokens.ui.is_light() { 0x88 } else { 0x78 })
+    } else {
+        control_border_color(tokens)
+    };
     IconButtonOptions {
         radius: ButtonRadius::Md,
         has_background: active,
-        background: active.then_some(active_background),
-        border: active.then(|| rgb(tokens.ui.border)),
+        background: active.then_some(active_bg),
+        border: active.then_some(active_border),
         hover_background: Some(rgb(tokens.ui.bg_hover)),
-        hover_opacity: muted.then_some(1.0),
-        idle_opacity: if muted {
-            CONTEXT_RAIL_MUTED_IDLE_OPACITY
+        hover_opacity: if active {
+            None
+        } else if muted {
+            Some(CONTEXT_RAIL_MUTED_HOVER_OPACITY)
         } else {
+            Some(1.0)
+        },
+        idle_opacity: if active {
             1.0
+        } else if muted {
+            if modern {
+                CONTEXT_RAIL_MODERN_MUTED_IDLE_OPACITY
+            } else {
+                CONTEXT_RAIL_MUTED_IDLE_OPACITY
+            }
+        } else if modern {
+            CONTEXT_RAIL_MODERN_IDLE_OPACITY
+        } else {
+            CONTEXT_RAIL_IDLE_OPACITY
         },
         ..IconButtonOptions::compact(tokens.metrics.activity_icon_size)
     }
@@ -53,28 +90,67 @@ pub fn activity_button(
     badge_count: u32,
     badge_color: u32,
 ) -> gpui::Div {
+    activity_button_with_pill(
+        tokens,
+        icon,
+        active,
+        dimmed,
+        active_background,
+        badge_count,
+        badge_color,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn activity_button_with_pill(
+    tokens: &ThemeTokens,
+    icon: LucideIcon,
+    active: bool,
+    dimmed: bool,
+    active_background: gpui::Rgba,
+    badge_count: u32,
+    badge_color: u32,
+    paint_active_pill: bool,
+) -> gpui::Div {
     let badge_text_color = if badge_color == tokens.ui.accent {
         tokens.ui.accent_text
     } else {
         tokens.ui.bg
     };
+    let glyph_size = if tokens.is_modern_shell() {
+        16.0
+    } else {
+        (tokens.metrics.activity_icon_glyph_size - 2.0).max(15.0)
+    };
+    let mut options = context_rail_icon_button_options(tokens, active_background, active, dimmed);
+    if !paint_active_pill && tokens.is_modern_shell() && active {
+        // The parent rail paints a shared spring-gliding capsule behind primary icons.
+        options.has_background = false;
+        options.background = None;
+        options.border = None;
+        options.hover_background = Some(gpui::rgba(0x00000000));
+    }
     let button = icon_button(
         tokens,
         svg()
             .path(icon.path())
-            .size(px(tokens.metrics.activity_icon_glyph_size))
+            .size(px(glyph_size))
             .text_color(rgb(context_rail_icon_color_hex(tokens, active, dimmed)))
             .into_any_element(),
-        context_rail_icon_button_options(tokens, active_background, active, dimmed),
+        options,
     );
-    let button = if active {
-        theme_card_surface_shadow(button, tokens)
-    } else {
-        button
-    };
     button
         .relative()
         .mb(px(tokens.metrics.activity_icon_gap))
+        .when(
+            tokens.is_modern_shell() && active && paint_active_pill,
+            |icon_el| {
+                icon_el
+                    .rounded(px(tokens.radii.modern_row()))
+                    .shadow(oxideterm_gpui_ui::surface::modern_pill_shadow(tokens))
+            },
+        )
         .when(badge_count > 0, |icon_el| {
             icon_el.child(
                 div()

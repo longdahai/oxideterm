@@ -4,6 +4,13 @@ use oxideterm_workspace::session_retention::SessionRetention;
 
 #[derive(Default)]
 pub(super) struct RetentionRuntime {
+    pub(super) shutting_down: bool,
+    pub(super) removing_batch: bool,
+    pub(super) removed_nodes: HashSet<NodeId>,
+    pub(super) ftp_routes: HashMap<String, oxideterm_connections::SavedSshIdentity>,
+    pub(super) usage_writer: Arc<oxideterm_connections::UsageWriter>,
+    pub(super) recent_profiles: HashSet<(oxideterm_connections::UsageKind, String)>,
+    pub(super) tree_writer: Arc<SessionTreeWriter>,
     duration: Option<Duration>,
     // Freshly materialized SSH nodes also start disconnected. Only a close or restore admits one.
     closed_nodes: HashSet<NodeId>,
@@ -12,6 +19,11 @@ pub(super) struct RetentionRuntime {
 }
 
 impl WorkspaceApp {
+    pub(super) fn stop_session_retention(&mut self) {
+        self.session_retention.shutting_down = true;
+        self.session_retention.wake = None;
+    }
+
     pub(super) fn configure_session_retention(&mut self, cx: &mut Context<Self>) {
         let seconds = self
             .settings_store
@@ -51,6 +63,12 @@ impl WorkspaceApp {
 
     /// Returns whether removing SSH nodes already requested a tree snapshot write.
     pub(super) fn sync_session_retention(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.session_retention.shutting_down {
+            return false;
+        }
+        if self.session_retention.removing_batch {
+            return false;
+        }
         let duration = self.session_retention.duration;
         if duration.is_none() && self.session_retention.closed_nodes.is_empty() {
             return false;
@@ -73,7 +91,7 @@ impl WorkspaceApp {
                 .read(cx)
                 .tabs()
                 .iter()
-                .flat_map(|tab| self.tab_affinities(tab.id, cx))
+                .flat_map(|tab| self.tab_affinities(tab, cx))
                 .collect::<HashSet<_>>();
             let runtime = self.workspace_runtime.read(cx);
             let leases = self.dedicated_sftp_connections.lock();
@@ -187,7 +205,7 @@ impl WorkspaceApp {
                 .runtime_store()
                 .remove_disconnected_leaf(&id)
             {
-                self.remove_ssh_node_record(&id);
+                self.remove_ssh_node_record(&id, cx);
                 removed_nodes.insert(id);
             }
         }
@@ -196,13 +214,6 @@ impl WorkspaceApp {
             return false;
         }
         if ssh_tree_changed {
-            if self
-                .active_ssh_node_id
-                .as_ref()
-                .is_some_and(|id| removed_nodes.contains(id))
-            {
-                self.active_ssh_node_id = None;
-            }
             self.saved_ssh_nodes
                 .retain(|_, id| !removed_nodes.contains(id));
             self.persist_session_tree_snapshot();
@@ -218,6 +229,30 @@ impl WorkspaceApp {
                     .forget(&TabAffinity::Standalone(id.clone()));
             }
         }
+        self.finish_removed_session_records(&removed_nodes, &standalone, cx);
+        ssh_tree_changed
+    }
+
+    pub(super) fn finish_removed_session_records(
+        &mut self,
+        removed_nodes: &HashSet<NodeId>,
+        standalone: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_retention.removing_batch {
+            self.session_retention
+                .removed_nodes
+                .extend(removed_nodes.iter().cloned());
+            return;
+        }
+        if self
+            .active_ssh_node_id
+            .as_ref()
+            .is_some_and(|id| removed_nodes.contains(id))
+        {
+            self.active_ssh_node_id = None;
+        }
+        self.invalidate_tab_affinities(cx);
         // Retired records must not linger as sidebar selection targets; the
         // prune reads the live row list, which no longer contains them.
         self.prune_active_session_selection(cx);
@@ -234,7 +269,6 @@ impl WorkspaceApp {
             self.sync_active_tab_surface(cx);
         }
         cx.notify();
-        ssh_tree_changed
     }
 }
 
@@ -582,7 +616,7 @@ mod tests {
         let read_tree = || -> NodeTreePersistenceSnapshot {
             serde_json::from_slice(&std::fs::read(default_session_tree_path()).unwrap()).unwrap()
         };
-        let (closed, failed) = cx.update(|window, cx| {
+        let (closed, failed, owner) = cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.edit_settings(
                     |s| {
@@ -594,21 +628,36 @@ mod tests {
                 );
                 let closed =
                     ws.materialize_ssh_root_node(config("closed.invalid"), "Closed".into(), None);
+                // Only creation is asynchronous. The disconnect below must be
+                // durable on return without another flush from the test.
+                ws.session_retention.tree_writer.flush();
                 let previous_generation = read_tree().nodes[0].generation;
                 ws.disconnect_ssh_node(&closed, window, cx);
                 let saved = read_tree();
                 assert_eq!(saved.root_ids, vec![closed.clone()]);
                 assert!(saved.nodes[0].generation > previous_generation);
+                // Only a saved reference can survive restart with a runtime-only ProxyCommand.
+                let mut profile =
+                    crate::workspace::session_manager::tests::saved_connection_fixture(
+                        oxideterm_connections::SavedAuth::Agent,
+                    );
+                profile.host = "failed.invalid".into();
+                profile.username = "test".into();
+                let owner = ws
+                    .connection_store
+                    .import_ssh_connection(profile)
+                    .unwrap()
+                    .id;
                 let failed = ws.materialize_ssh_root_node(
                     SshConfig {
                         proxy_command: Some(oxideterm_ssh::ProxyCommandConfig::Unavailable),
                         ..config("failed.invalid")
                     },
                     "Failed".into(),
-                    None,
+                    Some(owner.clone()),
                 );
                 assert!(ws.ensure_node_connection_started_without_ancestors(&failed, cx));
-                (closed, failed)
+                (closed, failed, owner)
             })
         });
         cx.condition(&ws, |ws, _| {
@@ -649,7 +698,15 @@ mod tests {
                 assert!(!ws.node_router.contains_node(&closed));
                 assert!(ws.node_router.contains_node(&fresh));
                 ws.disconnect_ssh_node(&fresh, window, cx);
-                assert_eq!(read_tree().root_ids, vec![failed.clone()]);
+                let persisted = read_tree();
+                assert_eq!(persisted.root_ids, vec![failed.clone()]);
+                let retained = persisted
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == failed)
+                    .unwrap();
+                assert!(retained.config.is_none());
+                assert_eq!(retained.origin.saved_connection_id(), Some(owner.as_str()));
             })
         });
     }
@@ -684,6 +741,7 @@ mod tests {
                             port: 0,
                             pre_connect_command: None,
                             line_endings: Default::default(),
+                            term_type: None,
                         },
                         Default::default(),
                         Default::default(),

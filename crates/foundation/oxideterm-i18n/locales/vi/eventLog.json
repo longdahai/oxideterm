@@ -18,7 +18,8 @@
     "severity": {
       "info": "Thông tin",
       "warn": "Cảnh báo",
-      "error": "Lỗi"
+      "error": "Lỗi",
+      "critical": "Nghiêm trọng"
     },
     "category": {
       "connection": "Kết nối",
@@ -56,8 +57,8 @@
       "authorization": "Cấp quyền",
       "progress": "Tiến độ"
     },
-    "timeline": "Event timeline",
-    "timeline_hint": "Click to locate event",
+    "timeline": "Dòng thời gian sự kiện",
+    "timeline_hint": "Nhấp để định vị sự kiện",
     "audit": {
       "days_unit": "ngày",
       "save_limits": "Lưu",
@@ -416,6 +417,21 @@
       "done": "Hoàn tất",
       "failed": "Thất bại",
       "cancelled": "Đã hủy"
+    },
+    "filter_status": "Lọc theo trạng thái",
+    "mark_all_read": "Đánh dấu tất cả đã đọc",
+    "notification_status": {
+      "unread": "Chưa đọc",
+      "read": "Đã đọc"
+    },
+    "notification_scope": {
+      "global": "Toàn cục"
+    },
+    "notification_kind": {
+      "update": "Cập nhật",
+      "health": "Sức khỏe",
+      "plugin": "Plugin",
+      "agent": "Tác nhân"
     }
   }
 }

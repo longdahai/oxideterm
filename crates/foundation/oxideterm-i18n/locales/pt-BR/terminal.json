@@ -1,5 +1,18 @@
 {
   "terminal": {
+    "transport_input_full": "Entrada não enviada. Aguarde a fila esvaziar ou envie blocos menores.",
+    "toolbar_customize": {
+      "restore_defaults": "Restaurar padrões",
+      "sender_toggle": "Barra de comandos",
+      "sender_expand": "Painel de envio de comandos",
+      "directory": "Diretório de trabalho",
+      "git": "Status do Git",
+      "project": "Tarefas do projeto",
+      "latency": "Latência SSH",
+      "search": "Pesquisar"
+    },
+    "function_key_confirm": "Enviar a sequência definida pelo programa para esta tecla de função? Ela pode executar comandos imediatamente.",
+    "function_key_send": "Enviar uma vez",
     "demo_shell_welcome": "Terminal de demonstração no navegador. Digite help para listar os comandos.",
     "ssh_latency": {
       "measured": "Tempo de ida e volta SSH: {{millis}} ms, incluindo rede e resposta do servidor. Atualizado há {{seconds}} s.",
@@ -55,6 +68,7 @@
       "hide_controls": "Ocultar controles"
     },
     "autosuggest": {
+      "matches_one": "{{count}} resultado",
       "matches": "{{count}} resultados",
       "navigation_hint": "{{select}} selecionar · {{run}} executar · Clique preencher",
       "dismiss_hint": "{{dismiss}} fechar · {{remove}} remover"
@@ -139,6 +153,7 @@
       "select_command": "Selecionar comando",
       "collapse_output": "Recolher saída",
       "expand_output": "Expandir saída",
+      "folded_output_one": "{{count}} linha de saída recolhida",
       "folded_output": "{{count}} linhas de saída recolhidas",
       "folded_exit_code": "Código de saída {{code}}",
       "previous_command": "Comando anterior",
@@ -198,15 +213,20 @@
       "line_ending_none": "Bruto"
     },
     "recording": {
-      "started": "Terminal recording started",
-      "discarded": "Terminal recording discarded",
-      "saved": "Terminal recording saved",
-      "save_failed": "Failed to save terminal recording",
+      "interrupted": "Gravação interrompida ou indisponível",
+      "pending": "A gravação será mantida até você sair. Salve-a no menu de gravação.",
+      "retry_save": "Salvar gravação pendente",
+      "discard_pending": "Descartar gravação pendente",
+      "read_failed": "Não foi possível ler a gravação",
+      "started": "Gravação do terminal iniciada",
+      "discarded": "Gravação do terminal descartada",
+      "saved": "Gravação do terminal salva",
+      "save_failed": "Falha ao salvar a gravação do terminal",
       "title": "Gravação do terminal",
       "open_cast": "Abrir gravação do terminal",
-      "open_failed": "Could not open terminal recording",
-      "recording": "REC",
-      "paused": "Paused",
+      "open_failed": "Não foi possível abrir a gravação do terminal",
+      "recording": "GRAV",
+      "paused": "Pausada",
       "start": "Gravar sessão",
       "stop": "Parar gravação",
       "pause": "Pausar gravação",
@@ -214,10 +234,10 @@
       "discard": "Descartar gravação",
       "show_timestamps": "Mostrar carimbos de data/hora",
       "hide_timestamps": "Ocultar carimbos de data/hora",
-      "search_placeholder": "Search recording...",
-      "matches": "matches",
-      "search_no_results": "No results",
-      "player_empty": "No playback output yet"
+      "search_placeholder": "Pesquisar gravação...",
+      "matches": "correspondências",
+      "search_no_results": "Nenhum resultado",
+      "player_empty": "Nenhuma saída de reprodução ainda"
     },
     "session_log": {
       "select_directory": "Selecionar pasta do registro de sessão",
@@ -239,7 +259,31 @@
       "open_failed": "Não foi possível abrir o registro de sessão",
       "save_output_to_file": "Salvar saída da sessão em arquivo...",
       "output_saved": "Saída do terminal salva",
-      "output_save_failed": "Falha ao salvar a saída do terminal"
+      "output_save_failed": "Falha ao salvar a saída do terminal",
+      "browse_logs": "Explorar registros...",
+      "manager_title": "Registros do terminal",
+      "manager_count_one": "{{count}} arquivo",
+      "manager_count": "{{count}} arquivos",
+      "empty_title": "Ainda não há registros do terminal",
+      "empty_desc": "Inicie o registro da sessão no menu de captura do terminal para visualizá-lo aqui.",
+      "select_prompt": "Selecione um arquivo de registro para inspecionar",
+      "loading": "Carregando...",
+      "read_failed": "Não foi possível ler o arquivo de registro selecionado",
+      "list_failed": "Não foi possível listar a pasta de registros",
+      "mode_ansi": "Terminal",
+      "mode_plain": "Texto simples",
+      "copy": "Copiar",
+      "copy_selection": "Copiar seleção",
+      "copied": "Copiado para a área de transferência",
+      "open_external": "Abrir externamente",
+      "refresh": "Atualizar",
+      "close": "Fechar",
+      "chunk_range": "Bloco {{current}} / {{total}}",
+      "chunk_first": "Início",
+      "chunk_prev": "Anterior",
+      "chunk_next": "Próximo",
+      "chunk_tail": "Fim",
+      "empty_file": "Este arquivo de registro está vazio."
     },
     "highlight_override": {
       "title": "Destaque",
@@ -303,7 +347,7 @@
       "local_shell": "Shell local",
       "remote_shell": "Shell remoto",
       "all_targets": "Todos",
-      "recording": "REC",
+      "recording": "GRAV",
       "source_runtime": "histórico",
       "source_local_history": "local",
       "source_ai_ledger": "AI",
@@ -374,6 +418,7 @@
       "manage": "Gerenciar",
       "import": "Importar comandos rápidos",
       "export": "Exportar comandos rápidos",
+      "import_success_one": "{{count}} comando rápido importado",
       "import_success": "{{count}} comandos rápidos importados",
       "import_failed": "Não foi possível importar os comandos rápidos.",
       "export_success": "Comandos rápidos exportados",
@@ -537,6 +582,8 @@
       "group_staged": "Preparados",
       "group_modified": "Não preparados",
       "group_untracked": "Não rastreados",
+      "loading_status": "Verificando o estado do Git…",
+      "status_failed": "Não foi possível ler o estado completo do Git.",
       "clean_title": "Árvore de trabalho limpa",
       "clean_description": "Este repositório não tem alterações locais.",
       "path_action_stage": "Preparar",
@@ -672,7 +719,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Shell puro não instala agentes. O agente é instalado ou reutilizado em ~/.oxideterm/oxideterm-agent no ambiente selecionado.",
       "sftp_unavailable": "SFTP indisponível. Escolha SSH.",
-      "ssh_unavailable": "Falha no acesso a arquivos SSH. Verifique o ambiente. Se for necessário login interativo, conclua-o no terminal e depois clique nele com o botão direito e escolha Converter para IDE.",
+      "ssh_unavailable": "Falha no acesso a arquivos por SSH",
+      "ssh_probe_failed": "O canal de comandos SSH não está disponível. Reconecte-se ao servidor.",
+      "ssh_login_hint": "Se for necessário login interativo, entre pelo terminal, clique nele com o botão direito e escolha Converter para IDE.",
       "ssh_shell": "SSH (canal Shell)",
       "agent_installing": "Instalando agente: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Iniciando agente…"
@@ -749,7 +798,11 @@
       "section_rules": "Regras",
       "timestamps": "Carimbo de hora por linha",
       "long_line": "Modo linha longa",
-      "back": "Voltar"
+      "back": "Voltar",
+      "emulation_submenu": "Modo do terminal",
+      "emulation_live_section": "Emulação local (imediata)",
+      "term_reconnect_section": "TERM (na próxima reconexão)",
+      "term_reconnect_apply": "Reconectar para aplicar TERM"
     },
     "encoding_hint": {
       "detected": "Saída não UTF-8 detectada"

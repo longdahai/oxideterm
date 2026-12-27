@@ -447,6 +447,11 @@ impl Default for ExperimentalSettings {
     }
 }
 
+pub use oxideterm_remote_desktop::{
+    RemoteDesktopKeyMappingRule, RemoteDesktopKeyboardSettings, RemoteDesktopLocalShortcut,
+    RemoteDesktopModifierPreset, remote_desktop_code_keycap,
+};
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeybindingSettings {
@@ -455,6 +460,8 @@ pub struct KeybindingSettings {
     pub priority: ShortcutPriority,
     #[serde(default)]
     pub terminal_actions: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub remote_desktop: RemoteDesktopKeyboardSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -475,6 +482,8 @@ pub struct NewConnectionSettings {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigSettings {
+    #[serde(default)]
+    pub use_ssh_agent: bool,
     pub auto_load_hosts: bool,
     #[serde(default)]
     pub auto_sync_hosts: bool,
@@ -486,6 +495,7 @@ impl Default for SshConfigSettings {
     fn default() -> Self {
         Self {
             auto_load_hosts: true,
+            use_ssh_agent: false,
             auto_sync_hosts: false,
             allow_proxy_command: false,
         }
@@ -929,6 +939,10 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub onboarding_disclaimer_accepted: bool,
     pub onboarding_completed: bool,
+    // One-time notice for completed legacy profiles that predate the Modern UI style.
+    // Fresh installs default to `true`; legacy files missing `uiStyle` flip this to `false` during normalization.
+    #[serde(default)]
+    pub modern_ui_prompt_dismissed: bool,
     #[serde(default)]
     pub command_palette_mru: Vec<String>,
     #[serde(default)]
@@ -979,6 +993,7 @@ impl Default for PersistedSettings {
             experimental: ExperimentalSettings::default(),
             onboarding_disclaimer_accepted: false,
             onboarding_completed: false,
+            modern_ui_prompt_dismissed: true,
             command_palette_mru: Vec::new(),
             plugin_marketplace_sort: PluginMarketplaceSort::Name,
             keybindings: KeybindingSettings::default(),
@@ -999,9 +1014,20 @@ impl PersistedSettings {
     pub fn record_command_palette_use(&mut self, command_id: &str) {
         const MAX_COMMAND_PALETTE_MRU_ENTRIES: usize = 20;
 
+        if self
+            .command_palette_mru
+            .first()
+            .is_some_and(|id| id == command_id)
+            && self.command_palette_mru.len() <= MAX_COMMAND_PALETTE_MRU_ENTRIES
+            && !self.command_palette_mru[1..]
+                .iter()
+                .any(|id| id == command_id)
+        {
+            return;
+        }
         self.command_palette_mru
             .retain(|candidate| candidate != command_id);
-        self.command_palette_mru.insert(0, command_id.to_string());
+        self.command_palette_mru.insert(0, command_id.to_owned());
         self.command_palette_mru
             .truncate(MAX_COMMAND_PALETTE_MRU_ENTRIES);
     }

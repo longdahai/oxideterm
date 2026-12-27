@@ -64,7 +64,21 @@ impl Drop for WgpuAtlas {
 
 struct PendingUpload {
     bounds: Bounds<DevicePixels>,
-    data: Vec<u8>,
+    data: UploadPixels,
+}
+
+enum UploadPixels {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl AsRef<[u8]> for UploadPixels {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
 }
 
 struct WgpuAtlasTextures {
@@ -73,6 +87,7 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
+    scratch: Option<wgpu::Texture>,
     pending_uploads: FxHashMap<(AtlasTextureId, u32), smallvec::SmallVec<[PendingUpload; 1]>>,
     resource_generation: u64,
     next_texture_generation: u64,
@@ -103,6 +118,7 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
+            scratch: None,
             pending_uploads: FxHashMap::default(),
             next_texture_generation: 0,
             resource_generation: 0,
@@ -269,6 +285,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
+            textures.scratch = None;
             textures.pending_uploads.clear();
             textures.resource_generation = textures.resource_generation.wrapping_add(1);
         });
@@ -283,6 +300,7 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
+            textures.scratch = None;
             textures.pending_uploads.clear();
             textures.max_texture_size = context.device.limits().max_texture_dimension_2d;
             textures.resource_generation = textures.resource_generation.wrapping_add(1);
@@ -297,6 +315,90 @@ impl WgpuAtlas {
 }
 
 impl PlatformAtlas for WgpuAtlas {
+    fn draw_texture(
+        &self,
+        key: &AtlasKey,
+        bounds: Bounds<DevicePixels>,
+        draw: gpui::TextureDraw,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        let tile = state.tile(key).context("missing dynamic texture")?;
+        draw.validate(key, &tile, bounds)?;
+        let gpu = &mut state.backend;
+        // queue.write_texture is deferred until submit; flush earlier pixels before a source read.
+        gpu.flush_uploads();
+        let id = tile.texture_id;
+        let dst = gpu.storage[id.kind]
+            .textures
+            .get_mut(id.index as usize)
+            .and_then(Option::as_mut)
+            .context("retired texture")?;
+        let size = wgpu::Extent3d {
+            width: bounds.size.width.0 as u32,
+            height: bounds.size.height.0 as u32,
+            depth_or_array_layers: 1,
+        };
+        if gpu.scratch.as_ref().is_none_or(|t| {
+            t.width() < size.width || t.height() < size.height || t.format() != dst.format
+        }) {
+            gpu.scratch = Some(gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("dynamic texture scratch"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: dst.format,
+                usage: wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }));
+        }
+        let tmp = gpu.scratch.as_ref().context("missing scratch")?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let at = |p: Point<DevicePixels>| wgpu::TexelCopyTextureInfo {
+            texture: &dst.texture,
+            mip_level: 0,
+            aspect: wgpu::TextureAspect::All,
+            origin: wgpu::Origin3d {
+                x: p.x.0 as u32,
+                y: p.y.0 as u32,
+                z: 0,
+            },
+        };
+        match draw {
+            gpui::TextureDraw::Copy(src) => {
+                encoder.copy_texture_to_texture(at(src), tmp.as_image_copy(), size)
+            }
+            gpui::TextureDraw::Fill([b, g, r, _]) => {
+                let view = tmp.create_view(&Default::default());
+                let color = wgpu::Color {
+                    r: r as f64 / 255.,
+                    g: g as f64 / 255.,
+                    b: b as f64 / 255.,
+                    a: 1.,
+                };
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+        }
+        encoder.copy_texture_to_texture(tmp.as_image_copy(), at(bounds.origin), size);
+        gpu.queue.submit([encoder.finish()]);
+        dst.content_version = dst.content_version.wrapping_add(1);
+        Ok(())
+    }
+
     fn gpu_submission(&self) -> Result<gpui::GpuSubmission> {
         let submission = gpui::GpuSubmission::default();
         self.submissions.lock().push(submission.clone());
@@ -329,6 +431,40 @@ impl PlatformAtlas for WgpuAtlas {
         };
         lock.backend
             .upload_texture(tile.texture_id, tile.tile_id, upload_bounds, bytes);
+        Ok(())
+    }
+
+    fn update_shared(
+        &self,
+        key: &AtlasKey,
+        bounds: Bounds<DevicePixels>,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        let mut lock = self.state.lock();
+        let Some(tile) = lock.tile(key) else {
+            return Ok(());
+        };
+        lock.backend.validate_upload(tile, bounds, bytes)?;
+        let texture = lock
+            .backend
+            .storage
+            .get(tile.texture_id)
+            .context("missing atlas texture")?;
+        let data = match swizzle_upload_data(bytes, texture.format) {
+            Cow::Borrowed(_) => UploadPixels::Shared(bytes.clone()),
+            Cow::Owned(data) => UploadPixels::Owned(data),
+        };
+        lock.backend
+            .pending_uploads
+            .entry((tile.texture_id, tile.tile_id.0))
+            .or_default()
+            .push(PendingUpload {
+                bounds: Bounds {
+                    origin: tile.bounds.origin + bounds.origin,
+                    size: bounds.size,
+                },
+                data,
+            });
         Ok(())
     }
 
@@ -481,7 +617,7 @@ impl WgpuAtlasTextures {
             }
         }
 
-        let texture = self.push_texture(size, texture_kind, dedicated, is_image);
+        let texture = self.push_texture(size, texture_kind, dedicated, is_image, dynamic);
         texture.allocate(size)
     }
 
@@ -491,6 +627,7 @@ impl WgpuAtlasTextures {
         kind: AtlasTextureKind,
         dedicated: bool,
         is_image: bool,
+        dynamic: bool,
     ) -> &mut WgpuAtlasTexture {
         let max_texture_size = self.max_texture_size as i32;
         let max_atlas_size = Size {
@@ -526,7 +663,13 @@ impl WgpuAtlasTextures {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | if dynamic {
+                    wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -588,7 +731,10 @@ impl WgpuAtlasTextures {
         self.pending_uploads
             .entry((id, tile_id.0))
             .or_default()
-            .push(PendingUpload { bounds, data });
+            .push(PendingUpload {
+                bounds,
+                data: UploadPixels::Owned(data),
+            });
     }
 
     fn validate_upload(
@@ -661,7 +807,7 @@ impl WgpuAtlasTextures {
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &upload.data,
+                    upload.data.as_ref(),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(
@@ -880,7 +1026,13 @@ mod tests {
         atlas
             .get_or_insert_with(key.clone(), &mut build)?
             .expect("tile should be created");
+        let pixels = Arc::new(vec![1, 2, 3, 255]);
+        atlas.update_shared(&key, texture_bounds(0, 0, 1, 1), &pixels)?;
+        assert_eq!(Arc::strong_count(&pixels), 2);
         atlas.remove(&key);
+        // A closed window may never flush another frame. Its queued pixels
+        // must be available to the reader as soon as the tile is removed.
+        assert_eq!(Arc::try_unwrap(pixels), Ok(vec![1, 2, 3, 255]));
         atlas.before_frame();
         Ok(())
     }
@@ -944,7 +1096,7 @@ mod tests {
         let mut first_build = || Ok(Some((size, Cow::Borrowed(bytes.as_slice()))));
         let mut second_build = || Ok(Some((size, Cow::Borrowed(bytes.as_slice()))));
         let first_tile = atlas
-            .get_or_insert_with(first_key, &mut first_build)?
+            .get_or_insert_with(first_key.clone(), &mut first_build)?
             .expect("first dynamic texture should be allocated");
         let second_tile = atlas
             .get_or_insert_with(second_key, &mut second_build)?
@@ -954,7 +1106,13 @@ mod tests {
         assert_eq!(first_tile.bounds, texture_bounds(0, 0, 3, 2));
         assert_eq!(second_tile.bounds, texture_bounds(0, 0, 3, 2));
 
+        let shared = Arc::new(vec![7; 24]);
+        atlas.update_shared(&first_key, texture_bounds(0, 0, 3, 2), &shared)?;
         let lock = atlas.state.lock();
+        let upload = lock.backend.pending_uploads[&(first_tile.texture_id, first_tile.tile_id.0)]
+            .last()
+            .unwrap();
+        assert_eq!(upload.data.as_ref().as_ptr(), shared.as_ptr());
         let first_texture = lock
             .backend
             .storage
@@ -991,7 +1149,7 @@ mod tests {
             .expect("dirty upload should be queued");
         assert_eq!(upload.bounds, texture_bounds(1, 0, 1, 2));
         assert_eq!(
-            upload.data,
+            upload.data.as_ref(),
             vec![0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
         drop(lock);

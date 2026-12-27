@@ -234,14 +234,26 @@ macro_rules! raw_stream_backend_methods {
         Ok(())
     }
 
-    fn set_output_capture(&mut self, capture: crate::OutputCapture) {
-        self.output_capture = capture;
-    }
+        fn set_manual_recording(
+            &mut self,
+            feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+        ) -> Result<()> {
+            self.manual.set(feed, self.resize.cols, self.resize.rows);
+            Ok(())
+        }
+
+        fn set_output_capture(&mut self, capture: crate::OutputCapture) {
+            self.output_capture = capture;
+        }
 
     fn set_output_processor(&mut self, processor: Option<TerminalOutputProcessor>) {
         self.output_processor = processor;
         self.output_decoder.reset();
         self.encoding_detector.set_encoding(self.encoding);
+    }
+
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.engine.set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
     }
 
     fn set_palette(&mut self, palette: TerminalPalette) {
@@ -252,6 +264,18 @@ macro_rules! raw_stream_backend_methods {
         // Unchanged rows still hold colors resolved from the old palette.
         self.term.lock().mark_fully_damaged();
         self.term.lock().notify_palette_changed();
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.term.lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.term.lock().set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -402,6 +426,7 @@ macro_rules! raw_stream_inherent_methods {
             self.advance_display(Input::Flush);
         }
         self.engine.end_stream();
+        self.term.lock().finish_peer();
     }
 
     fn advance_display(&mut self, input: Input<'_>) {
@@ -414,6 +439,7 @@ macro_rules! raw_stream_inherent_methods {
             line_endings: None,
             prompts: None,
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
         .dispatch(
@@ -439,8 +465,11 @@ macro_rules! raw_stream_inherent_methods {
     }
 
     fn feed_transport_output(&mut self, bytes: &[u8]) {
-        let events = self.modem_consumer.process_server_output(bytes);
-        self.handle_modem_consumer_events(events);
+        if let Some(events) = self.modem_consumer.filter_output(bytes) {
+            self.handle_modem_consumer_events(events);
+        } else {
+            self.feed_plain_transport_output(bytes);
+        }
     }
 
     fn feed_utf8_terminal_output(&mut self, bytes: &[u8]) {
@@ -450,6 +479,7 @@ macro_rules! raw_stream_inherent_methods {
             &mut self.pending_events,
             bytes,
             self.output_capture,
+            &self.manual,
         );
     }
 
@@ -459,9 +489,7 @@ macro_rules! raw_stream_inherent_methods {
         };
         let mut changed = false;
         while let Some(bytes) = transfer.take_server_write() {
-            let byte_len = bytes.len();
-            if self.write_protocol_bytes(&bytes).is_ok() {
-                transfer.complete_server_write(byte_len);
+            if self.queue_modem_write(&transfer, &bytes).is_ok() {
                 changed = true;
             } else {
                 transfer.restore_server_write(bytes);
@@ -503,6 +531,19 @@ macro_rules! raw_stream_inherent_methods {
                     .push(TerminalEvent::TitleChanged(self.title_text()));
                 false
             }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events.push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
+                false
+            }
             AlacEvent::Bell => {
                 self.pending_events.push(TerminalEvent::Bell);
                 false
@@ -521,6 +562,10 @@ macro_rules! raw_stream_inherent_methods {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -562,23 +607,42 @@ macro_rules! raw_stream_inherent_methods {
             SerialSendMode::Hex => parse_serial_hex_input(bytes),
         }
     }
-    fn prepare_display_output(&mut self, bytes: &[u8]) -> Vec<u8> {
+    fn prepare_display_output<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        use std::borrow::Cow;
         match self.runtime_options.display_mode {
             SerialDisplayMode::Text => {
                 // Serial ingress pairs: LineEndingIngress normalizes CR/LF,
                 // SerialConsoleIngress preserves OSC selectors while escaping
                 // invalid OSC prefixes and unsupported string controls in boot
                 // noise. BLE-UART bridges produce the same console traffic.
-                let normalized = self
-                    .line_ending_ingress
-                    .normalize(bytes, self.runtime_options.output_line_ending);
-                self.serial_console_ingress.filter(&normalized)
+                let ending = self.runtime_options.output_line_ending;
+                let normalized = if ending == SerialLineEnding::None
+                    || memchr::memchr2(b'\r', b'\n', bytes).is_none()
+                {
+                    if !bytes.is_empty() || ending == SerialLineEnding::None {
+                        self.line_ending_ingress.reset();
+                    }
+                    Cow::Borrowed(bytes)
+                } else {
+                    Cow::Owned(self.line_ending_ingress.normalize(bytes, ending))
+                };
+                if matches!(
+                    self.serial_console_ingress.pending_prefix,
+                    SerialEscapePrefix::None
+                ) && memchr::memchr(ESC_BYTE, &normalized).is_none()
+                {
+                    normalized
+                } else {
+                    Cow::Owned(self.serial_console_ingress.filter(&normalized))
+                }
             }
-            SerialDisplayMode::Hex => {
-                format_serial_hexdump(bytes, &mut self.hexdump_offset, false)
-            }
+            SerialDisplayMode::Hex => Cow::Owned(format_serial_hexdump(
+                bytes,
+                &mut self.hexdump_offset,
+                false,
+            )),
             SerialDisplayMode::Mixed => {
-                format_serial_hexdump(bytes, &mut self.hexdump_offset, true)
+                Cow::Owned(format_serial_hexdump(bytes, &mut self.hexdump_offset, true))
             }
         }
     }
@@ -589,8 +653,8 @@ macro_rules! raw_stream_inherent_methods {
     /// device traffic and would corrupt that text, so it bypasses them. The
     /// rest of the shared pipeline (magic scan, graphics ingress, triggers)
     /// still applies.
-    fn prepare_local_display_output(&self, bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
+    fn prepare_local_display_output<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        std::borrow::Cow::Borrowed(bytes)
     }
 
     fn flush_buffered_modem_output(&mut self) -> bool {

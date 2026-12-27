@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -11,7 +11,7 @@ pub(crate) use oxideterm_ssh_launch::config::{split_ssh_words, strip_comment};
 use crate::ssh_paths::{default_ssh_dir, expand_home_path, user_ssh_dir};
 use crate::{
     ConnectionStore, ConnectionX11ForwardingMode, ConnectionX11ForwardingOptions, SecretString,
-    SshAlgorithmPreferences, saved_connection_from_ssh_host,
+    SshAlgorithmPreferences,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -26,8 +26,7 @@ pub struct SshConfigHost {
     pub compression: Option<bool>,
     /// Explicit algorithm lists from this host's OpenSSH directives.
     pub ssh_algorithms: SshAlgorithmPreferences,
-    pub identity_file: Option<String>,
-    pub certificate_file: Option<String>,
+    pub identities: crate::SshIdentities,
     pub gssapi_authentication: bool,
     pub gssapi_server_identity: Option<String>,
     pub gssapi_delegate_credentials: bool,
@@ -46,8 +45,8 @@ pub struct SshConfigProxyHop {
     pub host: String,
     pub user: Option<String>,
     pub port: Option<u16>,
-    pub identity_file: Option<String>,
-    pub certificate_file: Option<String>,
+    pub identities: crate::SshIdentities,
+    pub requires_proxy_command: bool,
     pub gssapi_authentication: bool,
     pub gssapi_server_identity: Option<String>,
     pub gssapi_delegate_credentials: bool,
@@ -87,8 +86,9 @@ struct SshHostOptions {
     keep_alive_count_max: Option<u32>,
     compression: Option<String>,
     ssh_algorithms: SshAlgorithmPreferences,
-    identity_file: Option<String>,
-    certificate_file: Option<String>,
+    identity_files: Vec<String>,
+    certificate_files: Vec<String>,
+    identities_only: Option<String>,
     gssapi_authentication: Option<String>,
     gssapi_server_identity: Option<String>,
     gssapi_delegate_credentials: Option<String>,
@@ -132,22 +132,35 @@ pub fn list_ssh_config_hosts_from_path(
         return Ok(Vec::new());
     }
     let blocks = parse_ssh_config_file(path)?;
+    list_hosts(&blocks, existing_names)
+}
+
+fn list_hosts(
+    blocks: &[SshHostBlock],
+    existing_names: &HashSet<String>,
+) -> Result<Vec<SshConfigHost>> {
+    let index = HostIndex::new(blocks);
     let existing_names = existing_names
         .iter()
         .map(|name| name.to_lowercase())
         .collect::<HashSet<_>>();
     let mut hosts = Vec::new();
     let mut seen_aliases = HashSet::new();
-    for block in &blocks {
+    for block in blocks {
         for alias in &block.patterns {
-            let alias = alias.trim_start_matches('!');
+            if alias.starts_with('!') {
+                continue;
+            }
             if !seen_aliases.insert(alias.to_lowercase()) {
                 continue;
             }
             if alias_contains_pattern(&alias) {
                 continue;
             }
-            let Some(mut host) = resolve_ssh_config_alias_from_blocks(alias, &blocks)? else {
+            if !index.declared.contains(&alias.to_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(mut host) = resolve_host(alias, &|name| index.options(name)) else {
                 continue;
             };
             host.already_imported = existing_names.contains(&alias.to_lowercase());
@@ -189,35 +202,88 @@ pub fn resolve_proxy_command(
         .collect()
 }
 
-/// Resolves and imports one literal SSH config alias as one store transaction.
-pub fn import_ssh_config_alias(store: &mut ConnectionStore, alias: &str) -> Result<bool> {
-    if store
-        .connections()
-        .iter()
-        .any(|connection| connection.name.eq_ignore_ascii_case(alias))
-    {
-        return Ok(false);
+/// Resolve one immutable snapshot of the file and its includes, then commit once.
+pub fn import_ssh_config_hosts(
+    store: &mut ConnectionStore,
+    selected: Option<&[String]>,
+    use_agent: bool,
+) -> Result<SshBatchImportResult> {
+    let path = default_ssh_config_path();
+    if !path.try_exists()? {
+        return Ok(SshBatchImportResult::default());
     }
-    let Some(host) = resolve_ssh_config_alias(alias)? else {
-        return Ok(false);
-    };
-    import_resolved_ssh_config_host(store, host)
+    import_hosts_from_path(store, &path, selected, use_agent)
 }
 
-fn import_resolved_ssh_config_host(
+fn import_hosts_from_path(
     store: &mut ConnectionStore,
-    host: SshConfigHost,
-) -> Result<bool> {
-    if store
-        .connections()
-        .iter()
-        .any(|connection| connection.name.eq_ignore_ascii_case(&host.alias))
-    {
-        return Ok(false);
+    path: &Path,
+    selected: Option<&[String]>,
+    use_agent: bool,
+) -> Result<SshBatchImportResult> {
+    let blocks = parse_ssh_config_file(path)?;
+    let index = HostIndex::new(&blocks);
+    let mut names = HashSet::new();
+    for conn in store.connections() {
+        names.insert(conn.name.to_ascii_lowercase());
+        if conn.tags.iter().any(|tag| tag == crate::SSH_CONFIG_TAG)
+            && let Some(policy) = &conn.options.ssh_config_auth
+        {
+            names.insert(policy.alias.to_ascii_lowercase());
+        }
     }
-    let connection = saved_connection_from_ssh_host(host)?;
-    store.import_ssh_connection(connection)?;
-    Ok(true)
+    let mut pending = Vec::new();
+    let mut result = SshBatchImportResult::default();
+    let mut reserve = |alias: &str| {
+        let key = alias.to_ascii_lowercase();
+        if !index.declared.contains(&key) || !names.insert(key) {
+            result.skipped.push(alias.to_string());
+            return;
+        }
+        match resolve_host(alias, &|name| index.options(name))
+            .and_then(|host| crate::saved_connection_from_ssh_host_with_policy(host, use_agent))
+        {
+            Ok(row) => {
+                pending.push(row);
+                result.imported.push(alias.to_string());
+            }
+            Err(_) => result.errors.push(SshConfigImportError {
+                alias: alias.to_owned(),
+                message: "Unsupported or invalid SSH config entry".into(),
+            }),
+        }
+    };
+    if let Some(aliases) = selected {
+        for alias in aliases {
+            reserve(alias);
+        }
+    } else {
+        for alias in blocks.iter().flat_map(|block| &block.patterns) {
+            if !alias.starts_with('!') && !alias_contains_pattern(alias) {
+                reserve(alias);
+            }
+        }
+    }
+    store.save_ssh_config_batch(pending)?;
+    Ok(result)
+}
+
+pub fn import_ssh_config_alias_with_policy(
+    store: &mut ConnectionStore,
+    alias: &str,
+    use_agent: bool,
+) -> Result<bool> {
+    let outcome = import_ssh_config_hosts(store, Some(&[alias.to_owned()]), use_agent)?;
+    anyhow::ensure!(
+        outcome.errors.is_empty(),
+        "Unsupported or invalid SSH config entry"
+    );
+    Ok(!outcome.imported.is_empty())
+}
+
+/// Resolves and imports one literal SSH config alias as one store transaction.
+pub fn import_ssh_config_alias(store: &mut ConnectionStore, alias: &str) -> Result<bool> {
+    import_ssh_config_alias_with_policy(store, alias, false)
 }
 
 /// Returns whether text can represent one literal SSH config alias.
@@ -239,13 +305,87 @@ pub fn canonical_ssh_config_alias<'a>(hosts: &'a [SshConfigHost], query: &str) -
         .map(|host| host.alias.as_str())
 }
 
+#[derive(Default)]
+struct ListingInputs {
+    files: Vec<(PathBuf, PathBuf, u64, std::time::SystemTime)>,
+    includes: Vec<(PathBuf, String, Vec<PathBuf>)>,
+}
+impl ListingInputs {
+    fn valid(&self, root: &Path) -> bool {
+        self.files.first().is_some_and(|file| file.0 == root)
+            && self.files.iter().all(|(path, canonical, len, modified)| {
+                path.canonicalize().is_ok_and(|p| p == *canonical)
+                    && fs::metadata(path)
+                        .is_ok_and(|m| m.len() == *len && m.modified().ok() == Some(*modified))
+            })
+            && self
+                .includes
+                .iter()
+                .all(|(base, pattern, files)| expand_include_path(base, pattern) == *files)
+    }
+}
+
+/// Window-local display cache. Never use a cached row to open a connection:
+/// agent paths, proxy arguments, and remote commands are resolved on demand.
+#[derive(Default)]
+pub struct SshConfigListing {
+    inputs: ListingInputs,
+    rows: Vec<SshConfigHost>,
+}
+impl SshConfigListing {
+    pub fn load(&mut self, names: &HashSet<String>) -> Result<Vec<SshConfigHost>> {
+        self.load_path(&default_ssh_config_path(), names)
+    }
+    fn load_path(&mut self, path: &Path, names: &HashSet<String>) -> Result<Vec<SshConfigHost>> {
+        if !path.try_exists()? {
+            *self = Self::default();
+            return Ok(Vec::new());
+        }
+        if !self.inputs.valid(path) {
+            *self = Self::default();
+            let mut inputs = Some(ListingInputs::default());
+            let blocks = parse_with_inputs(path, &mut inputs)?;
+            let hosts = list_hosts(&blocks, &HashSet::new())?;
+            self.rows = hosts
+                .into_iter()
+                .map(|host| SshConfigHost {
+                    alias: host.alias,
+                    hostname: host.hostname,
+                    user: host.user,
+                    port: host.port,
+                    ..Default::default()
+                })
+                .collect();
+            self.inputs = inputs.unwrap_or_default();
+        }
+        let imported = names
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<HashSet<_>>();
+        let mut rows = self.rows.clone();
+        for row in &mut rows {
+            row.already_imported = imported.contains(&row.alias.to_lowercase());
+        }
+        Ok(rows)
+    }
+}
+
 fn parse_ssh_config_file(path: &Path) -> Result<Vec<SshHostBlock>> {
+    parse_with_inputs(path, &mut None)
+}
+fn parse_with_inputs(path: &Path, inputs: &mut Option<ListingInputs>) -> Result<Vec<SshHostBlock>> {
     // Includes are parsed in place because an included Host block changes the
     // active context for the lines that follow it, just as textual inclusion does.
     let mut blocks = vec![SshHostBlock::default()];
     let mut active_files = HashSet::new();
     let mut current_block = 0;
-    parse_ssh_config_file_into(path, &mut active_files, &mut blocks, &mut current_block)?;
+    parse_ssh_config_file_into(
+        path,
+        &mut active_files,
+        &mut blocks,
+        &mut current_block,
+        inputs,
+    )?;
     Ok(blocks)
 }
 
@@ -254,8 +394,22 @@ fn parse_ssh_config_file_into(
     active_files: &mut HashSet<PathBuf>,
     blocks: &mut Vec<SshHostBlock>,
     current_block: &mut usize,
+    inputs: &mut Option<ListingInputs>,
 ) -> Result<()> {
+    let original = path;
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(stamps) = inputs.as_mut() {
+        if let Some((len, modified)) = fs::metadata(&path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)))
+        {
+            stamps
+                .files
+                .push((original.to_owned(), path.clone(), len, modified));
+        } else {
+            *inputs = None;
+        }
+    }
     if !active_files.insert(path.clone()) {
         bail!(
             "recursive SSH config Include detected at {}",
@@ -283,22 +437,33 @@ fn parse_ssh_config_file_into(
         if line.is_empty() {
             continue;
         }
-        let mut words = split_ssh_words(line);
-        let Some(keyword) = words.first().cloned() else {
-            continue;
-        };
-        // OpenSSH accepts both `Keyword value` and `Keyword=value` forms.
-        if words.len() == 1
-            && let Some((key, value)) = keyword.split_once('=')
-        {
-            words = vec![key.to_string(), value.to_string()];
-        }
+        // Split only the directive boundary. '=' inside paths or command arguments is data.
+        let end = line
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(line.len());
+        let tail = line[end..].trim_start();
+        let mut words = vec![line[..end].to_owned()];
+        words.extend(split_ssh_words(
+            tail.strip_prefix('=').unwrap_or(tail).trim_start(),
+        ));
         let (keyword, values) = words.split_first().expect("words is known to be non-empty");
         let key = keyword.to_ascii_lowercase();
         if key == "include" {
             for pattern in values {
-                for include_path in expand_include_path(base_dir, pattern) {
-                    parse_ssh_config_file_into(&include_path, active_files, blocks, current_block)?;
+                let paths = expand_include_path(base_dir, pattern);
+                if let Some(stamps) = inputs.as_mut() {
+                    stamps
+                        .includes
+                        .push((base_dir.to_owned(), pattern.clone(), paths.clone()));
+                }
+                for include_path in paths {
+                    parse_ssh_config_file_into(
+                        &include_path,
+                        active_files,
+                        blocks,
+                        current_block,
+                        inputs,
+                    )?;
                 }
             }
             continue;
@@ -362,11 +527,10 @@ fn apply_option(options: &mut SshHostOptions, key: &str, values: &[String]) {
             options.keep_alive_count_max = value.parse::<u32>().ok().filter(|count| *count > 0)
         }
         "compression" if options.compression.is_none() => options.compression = Some(value.clone()),
-        "identityfile" if options.identity_file.is_none() => {
-            options.identity_file = Some(value.clone())
-        }
-        "certificatefile" if options.certificate_file.is_none() => {
-            options.certificate_file = Some(value.clone())
+        "identityfile" => options.identity_files.push(value.clone()),
+        "certificatefile" => options.certificate_files.push(value.clone()),
+        "identitiesonly" if options.identities_only.is_none() => {
+            options.identities_only = Some(value.clone())
         }
         "gssapiauthentication" if options.gssapi_authentication.is_none() => {
             options.gssapi_authentication = Some(value.clone())
@@ -407,20 +571,48 @@ fn apply_option(options: &mut SshHostOptions, key: &str, values: &[String]) {
 }
 
 fn merge_first_options(base: &mut SshHostOptions, update: &SshHostOptions) {
-    base.hostname = base.hostname.clone().or_else(|| update.hostname.clone());
-    base.user = base.user.clone().or_else(|| update.user.clone());
-    base.port = base.port.or(update.port);
-    base.connect_timeout_seconds = base
-        .connect_timeout_seconds
-        .or(update.connect_timeout_seconds);
-    base.keep_alive_interval_seconds = base
-        .keep_alive_interval_seconds
-        .or(update.keep_alive_interval_seconds);
-    base.keep_alive_count_max = base.keep_alive_count_max.or(update.keep_alive_count_max);
-    base.compression = base
-        .compression
-        .clone()
-        .or_else(|| update.compression.clone());
+    // OpenSSH takes the first value. Never copy an already resolved option again.
+    fn fill<T: Clone>(slot: &mut Option<T>, value: &Option<T>) {
+        if slot.is_none() {
+            slot.clone_from(value);
+        }
+    }
+    fill(&mut base.hostname, &update.hostname);
+    fill(&mut base.user, &update.user);
+    fill(&mut base.port, &update.port);
+    fill(
+        &mut base.connect_timeout_seconds,
+        &update.connect_timeout_seconds,
+    );
+    fill(
+        &mut base.keep_alive_interval_seconds,
+        &update.keep_alive_interval_seconds,
+    );
+    fill(&mut base.keep_alive_count_max, &update.keep_alive_count_max);
+    fill(&mut base.compression, &update.compression);
+    base.identity_files
+        .extend(update.identity_files.iter().cloned());
+    base.certificate_files
+        .extend(update.certificate_files.iter().cloned());
+    fill(&mut base.identities_only, &update.identities_only);
+    fill(
+        &mut base.gssapi_authentication,
+        &update.gssapi_authentication,
+    );
+    fill(
+        &mut base.gssapi_server_identity,
+        &update.gssapi_server_identity,
+    );
+    fill(
+        &mut base.gssapi_delegate_credentials,
+        &update.gssapi_delegate_credentials,
+    );
+    fill(&mut base.identity_agent, &update.identity_agent);
+    fill(&mut base.forward_agent, &update.forward_agent);
+    fill(&mut base.forward_x11, &update.forward_x11);
+    fill(&mut base.forward_x11_trusted, &update.forward_x11_trusted);
+    fill(&mut base.forward_x11_timeout, &update.forward_x11_timeout);
+    fill(&mut base.remote_command, &update.remote_command);
     for (base, update) in [
         (&mut base.ssh_algorithms.kex, &update.ssh_algorithms.kex),
         (
@@ -437,54 +629,10 @@ fn merge_first_options(base: &mut SshHostOptions, update: &SshHostOptions) {
             base.clone_from(update);
         }
     }
-    base.identity_file = base
-        .identity_file
-        .clone()
-        .or_else(|| update.identity_file.clone());
-    base.certificate_file = base
-        .certificate_file
-        .clone()
-        .or_else(|| update.certificate_file.clone());
-    base.gssapi_authentication = base
-        .gssapi_authentication
-        .clone()
-        .or_else(|| update.gssapi_authentication.clone());
-    base.gssapi_server_identity = base
-        .gssapi_server_identity
-        .clone()
-        .or_else(|| update.gssapi_server_identity.clone());
-    base.gssapi_delegate_credentials = base
-        .gssapi_delegate_credentials
-        .clone()
-        .or_else(|| update.gssapi_delegate_credentials.clone());
-    base.identity_agent = base
-        .identity_agent
-        .clone()
-        .or_else(|| update.identity_agent.clone());
-    base.forward_agent = base
-        .forward_agent
-        .clone()
-        .or_else(|| update.forward_agent.clone());
-    base.forward_x11 = base
-        .forward_x11
-        .clone()
-        .or_else(|| update.forward_x11.clone());
-    base.forward_x11_trusted = base
-        .forward_x11_trusted
-        .clone()
-        .or_else(|| update.forward_x11_trusted.clone());
-    base.forward_x11_timeout = base
-        .forward_x11_timeout
-        .clone()
-        .or_else(|| update.forward_x11_timeout.clone());
     if base.proxy_jump.is_none() && base.proxy_command.is_none() {
         base.proxy_jump = update.proxy_jump.clone();
         base.proxy_command = update.proxy_command.clone();
     }
-    base.remote_command = base
-        .remote_command
-        .clone()
-        .or_else(|| update.remote_command.clone());
 }
 
 fn resolve_ssh_config_alias_from_blocks(
@@ -505,28 +653,26 @@ fn resolve_ssh_config_alias_from_blocks(
 }
 
 fn resolve_ssh_config_host(alias: &str, blocks: &[SshHostBlock]) -> Result<SshConfigHost> {
-    let options = resolve_options(alias, blocks);
+    resolve_host(alias, &|name| resolve_options(name, blocks))
+}
+
+fn resolve_host(
+    alias: &str,
+    options_for: &dyn Fn(&str) -> SshHostOptions,
+) -> Result<SshConfigHost> {
+    let options = options_for(alias);
     let hostname = options
         .hostname
         .as_deref()
         .map(|value| expand_connection_tokens(value, alias, options.user.as_deref(), options.port));
-    let identity_file = options.identity_file.as_deref().map(|value| {
-        expand_home(&expand_connection_tokens(
-            value,
-            alias,
-            options.user.as_deref(),
-            options.port,
-        ))
-    });
-    let certificate_file = options.certificate_file.as_deref().map(|value| {
-        expand_home(&expand_connection_tokens(
-            value,
-            alias,
-            options.user.as_deref(),
-            options.port,
-        ))
-    });
     let resolved_hostname = hostname.as_deref().unwrap_or(alias);
+    let identities = resolve_identities(
+        &options,
+        alias,
+        resolved_hostname,
+        options.user.as_deref(),
+        options.port,
+    )?;
     let gssapi_authentication = options
         .gssapi_authentication
         .as_deref()
@@ -570,7 +716,7 @@ fn resolve_ssh_config_host(alias: &str, blocks: &[SshHostBlock]) -> Result<SshCo
     append_proxy_jump_chain(
         alias,
         &options,
-        blocks,
+        options_for,
         &mut active_aliases,
         &mut emitted_aliases,
         &mut proxy_chain,
@@ -625,8 +771,7 @@ fn resolve_ssh_config_host(alias: &str, blocks: &[SshHostBlock]) -> Result<SshCo
         keep_alive_count_max: options.keep_alive_count_max,
         compression,
         ssh_algorithms: options.ssh_algorithms,
-        identity_file,
-        certificate_file,
+        identities,
         gssapi_authentication,
         gssapi_server_identity,
         gssapi_delegate_credentials,
@@ -727,9 +872,9 @@ pub(crate) fn parse_ssh_time_seconds(value: &str) -> Result<u32> {
 fn append_proxy_jump_chain(
     alias: &str,
     options: &SshHostOptions,
-    blocks: &[SshHostBlock],
+    options_for: &dyn Fn(&str) -> SshHostOptions,
     active_aliases: &mut HashSet<String>,
-    emitted_aliases: &mut HashSet<String>,
+    emitted_aliases: &mut HashSet<(String, Option<String>, u16)>,
     proxy_chain: &mut Vec<SshConfigProxyHop>,
     depth: usize,
 ) -> Result<()> {
@@ -740,9 +885,6 @@ fn append_proxy_jump_chain(
     else {
         return Ok(());
     };
-    if depth >= MAX_PROXY_JUMP_DEPTH {
-        bail!("ProxyJump chain exceeds {MAX_PROXY_JUMP_DEPTH} hops");
-    }
 
     for jump in proxy_jump
         .split(',')
@@ -751,26 +893,42 @@ fn append_proxy_jump_chain(
     {
         let jump = expand_connection_tokens(jump, alias, options.user.as_deref(), options.port);
         let target = parse_proxy_jump_target(&jump)?;
-        let target_key = target.host.to_ascii_lowercase();
-        if !active_aliases.insert(target_key.clone()) {
+        let mut jump_options = options_for(&target.host);
+        if let Some(user) = &target.user {
+            jump_options.user = Some(user.clone());
+        }
+        if let Some(port) = target.port {
+            jump_options.port = Some(port);
+        }
+        let target_key = (
+            target.host.to_ascii_lowercase(),
+            jump_options.user.clone(),
+            jump_options.port.unwrap_or(22),
+        );
+        if !active_aliases.insert(target.host.to_ascii_lowercase()) {
             bail!("recursive ProxyJump alias detected");
         }
-        let jump_options = resolve_options(&target.host, blocks);
+        if depth >= MAX_PROXY_JUMP_DEPTH || proxy_chain.len() >= MAX_PROXY_JUMP_DEPTH {
+            bail!("ProxyJump chain exceeds {MAX_PROXY_JUMP_DEPTH} hops");
+        }
         append_proxy_jump_chain(
             &target.host,
             &jump_options,
-            blocks,
+            options_for,
             active_aliases,
             emitted_aliases,
             proxy_chain,
             depth + 1,
         )?;
-        active_aliases.remove(&target_key);
+        active_aliases.remove(&target.host.to_ascii_lowercase());
 
         // An explicit multi-hop list can name a hop that an alias has already
         // expanded. Emit each logical alias once while preserving route order.
         if !emitted_aliases.insert(target_key) {
             continue;
+        }
+        if proxy_chain.len() >= MAX_PROXY_JUMP_DEPTH {
+            bail!("ProxyJump chain exceeds {MAX_PROXY_JUMP_DEPTH} hops");
         }
         proxy_chain.push(resolved_proxy_jump_hop(target, jump_options)?);
     }
@@ -793,22 +951,13 @@ fn resolved_proxy_jump_hop(
             )
         })
         .unwrap_or_else(|| target.host.clone());
-    let jump_identity = jump_options.identity_file.as_deref().map(|value| {
-        expand_home(&expand_connection_tokens(
-            value,
-            &target.host,
-            jump_options.user.as_deref(),
-            jump_options.port,
-        ))
-    });
-    let jump_certificate = jump_options.certificate_file.as_deref().map(|value| {
-        expand_home(&expand_connection_tokens(
-            value,
-            &target.host,
-            jump_options.user.as_deref(),
-            jump_options.port,
-        ))
-    });
+    let identities = resolve_identities(
+        &jump_options,
+        &target.host,
+        &jump_hostname,
+        jump_options.user.as_deref(),
+        jump_options.port,
+    )?;
     let jump_gssapi_authentication = jump_options
         .gssapi_authentication
         .as_deref()
@@ -853,8 +1002,11 @@ fn resolved_proxy_jump_hop(
         host: jump_hostname,
         user: target.user.or(jump_options.user),
         port: target.port.or(jump_options.port),
-        identity_file: jump_identity,
-        certificate_file: jump_certificate,
+        identities,
+        requires_proxy_command: jump_options
+            .proxy_command
+            .as_ref()
+            .is_some_and(|words| !words.is_empty()),
         gssapi_authentication: jump_gssapi_authentication,
         gssapi_server_identity: jump_gssapi_server_identity,
         gssapi_delegate_credentials: jump_gssapi_delegate_credentials,
@@ -865,12 +1017,78 @@ fn resolved_proxy_jump_hop(
     })
 }
 
+// Literal-only blocks are indexed once for an entire listing, including its
+// recursive jump lookups. Mixed and negated patterns keep the full matcher.
+struct HostIndex<'a> {
+    blocks: &'a [SshHostBlock],
+    declared: HashSet<String>,
+    literals: HashMap<String, Vec<usize>>,
+    patterns: Vec<usize>,
+}
+impl<'a> HostIndex<'a> {
+    fn new(blocks: &'a [SshHostBlock]) -> Self {
+        let mut result = Self {
+            blocks,
+            declared: HashSet::new(),
+            literals: HashMap::new(),
+            patterns: Vec::new(),
+        };
+        for (i, block) in blocks.iter().enumerate() {
+            let complex = block.patterns.is_empty()
+                || block
+                    .patterns
+                    .iter()
+                    .any(|s| s.starts_with('!') || alias_contains_pattern(s));
+            if complex {
+                result.patterns.push(i);
+            }
+            for pattern in &block.patterns {
+                if pattern.starts_with('!') || alias_contains_pattern(pattern) {
+                    continue;
+                }
+                let key = pattern.to_ascii_lowercase();
+                result.declared.insert(key.clone());
+                if !complex {
+                    result.literals.entry(key).or_default().push(i);
+                }
+            }
+        }
+        result
+    }
+    fn options(&self, alias: &str) -> SshHostOptions {
+        let literal = self
+            .literals
+            .get(&alias.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .copied();
+        let mut ordered = self
+            .patterns
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let patterns = &self.blocks[i].patterns;
+                patterns.is_empty() || host_patterns_match(patterns, alias)
+            })
+            .chain(literal)
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        ordered.dedup();
+        merged_options(ordered.into_iter().map(|i| &self.blocks[i]))
+    }
+}
 fn resolve_options(alias: &str, blocks: &[SshHostBlock]) -> SshHostOptions {
+    merged_options(
+        blocks.iter().filter(|block| {
+            block.patterns.is_empty() || host_patterns_match(&block.patterns, alias)
+        }),
+    )
+}
+
+fn merged_options<'a>(blocks: impl Iterator<Item = &'a SshHostBlock>) -> SshHostOptions {
     let mut resolved = SshHostOptions::default();
     for block in blocks {
-        if block.patterns.is_empty() || host_patterns_match(&block.patterns, alias) {
-            merge_first_options(&mut resolved, &block.options);
-        }
+        merge_first_options(&mut resolved, &block.options);
     }
     // OpenSSH list modifiers and patterns don't map to explicit OxideTerm
     // preferences. Keep their first-value precedence without importing them as names.
@@ -968,6 +1186,47 @@ fn expand_connection_tokens(
     expanded
 }
 
+fn resolve_identities(
+    options: &SshHostOptions,
+    alias: &str,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u16>,
+) -> Result<crate::SshIdentities> {
+    let expand = |paths: &[String]| -> Result<Vec<String>> {
+        let mut output = Vec::new();
+        for path in paths {
+            anyhow::ensure!(!path.trim().is_empty(), "Invalid SSH identity file");
+            let value = expand_ssh_environment_variables(path)?;
+            let value = if value.contains('%') {
+                expand_agent_tokens(&value, alias, host, user, port)
+            } else {
+                value
+            };
+            let value = expand_home(&value);
+            anyhow::ensure!(
+                !value.is_empty() && !value.chars().any(char::is_control),
+                "Invalid SSH identity file"
+            );
+            if !output.contains(&value) {
+                output.push(value);
+            }
+        }
+        Ok(output)
+    };
+    Ok(crate::SshIdentities {
+        files: expand(&options.identity_files)?,
+        certificates: expand(&options.certificate_files)?,
+        identities_only: options
+            .identities_only
+            .as_deref()
+            .map(parse_yes_no)
+            .transpose()?
+            .unwrap_or(false),
+        ..Default::default()
+    })
+}
+
 fn expand_agent_selector(
     value: &str,
     alias: &str,
@@ -1056,7 +1315,7 @@ fn expand_agent_tokens(
             Some('i') => expanded.push_str(&local_uid),
             Some('n') => expanded.push_str(alias),
             Some('p') => expanded.push_str(&port.unwrap_or(22).to_string()),
-            Some('r') => expanded.push_str(remote_user.unwrap_or_default()),
+            Some('r') => expanded.push_str(remote_user.unwrap_or(&local_user)),
             Some('u') => expanded.push_str(&local_user),
             Some(token) => {
                 expanded.push('%');
@@ -1336,11 +1595,15 @@ mod tests {
                 "ServerAliveCountMax=5\n",
                 "Compression yes\n",
                 "  User deploy\n",
+                " IdentityFile = \"%n %h %p %r.pub\"\n",
+                " IdentitiesOnly=yes\n",
                 "  GSSAPIAuthentication yes\n",
                 "  GSSAPIServerIdentity host/service.example.com@EXAMPLE.COM\n",
                 "  GSSAPIDelegateCredentials yes\n",
                 "  RemoteCommand printf '\"%h\" %n %p %r %% # preserved'\n",
                 "Host *\n",
+                " IdentityFile extra=key\n",
+                " IdentitiesOnly no\n",
                 "  ServerAliveInterval 90\n",
                 "  ServerAliveCountMax 9\n",
                 "  Compression no\n",
@@ -1359,7 +1622,16 @@ mod tests {
         assert_eq!(host.keep_alive_interval_seconds, Some(45));
         assert_eq!(host.keep_alive_count_max, Some(5));
         assert_eq!(host.compression, Some(true));
-        let saved = saved_connection_from_ssh_host(host.clone()).unwrap();
+        assert_eq!(
+            host.identities.files,
+            ["production prod.example.com 2200 deploy.pub", "extra=key"]
+        );
+        assert!(host.identities.identities_only);
+        let saved = crate::saved_connection_from_ssh_host(host.clone()).unwrap();
+        assert!(matches!(
+            saved.auth.conventional_fallback(),
+            crate::SavedAuth::Agent
+        ));
         assert_eq!(saved.options.effective_keep_alive_interval_seconds(), 45);
         assert_eq!(saved.options.effective_keep_alive_count_max(), 5);
         assert!(saved.options.compression);
@@ -1514,21 +1786,33 @@ mod tests {
 
     #[test]
     fn resolved_alias_import_skips_duplicates_and_writes_once() {
-        let path = std::env::temp_dir().join(format!(
-            "oxideterm-ssh-alias-import-{}-connections.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let config = dir.path().join("config");
+        fs::write(&config,"Host production\n HostName prod.example.com\n User operator\n IdentityFile private\n ProxyJump admin@jump:2222\nHost jump\n IdentityFile %r-%p\nHost invalid\n IdentitiesOnly perhaps\n").unwrap();
         let mut store = ConnectionStore::load(&path).unwrap();
-        let host = SshConfigHost {
-            alias: "production".to_string(),
-            hostname: Some("prod.example.com".to_string()),
-            user: Some("operator".to_string()),
-            ..SshConfigHost::default()
-        };
-
-        assert!(import_resolved_ssh_config_host(&mut store, host.clone()).unwrap());
-        assert!(!import_resolved_ssh_config_host(&mut store, host).unwrap());
+        let selected = [
+            "production".to_owned(),
+            "PRODUCTION".to_owned(),
+            "invalid".to_owned(),
+        ];
+        let result = import_hosts_from_path(&mut store, &config, Some(&selected), true).unwrap();
+        assert_eq!(result.imported, ["production"]);
+        assert_eq!(result.skipped, ["PRODUCTION"]);
+        assert_eq!(result.errors[0].alias, "invalid");
+        let again =
+            import_hosts_from_path(&mut store, &config, Some(&selected[..1]), false).unwrap();
+        assert_eq!(again.skipped, ["production"]);
+        let store = ConnectionStore::load(&path).unwrap();
+        let row = &store.connections()[0];
+        assert!(matches!(row.auth, crate::SavedAuth::Agent));
+        assert!(matches!(row.proxy_chain[0].auth, crate::SavedAuth::Agent));
+        assert_eq!(
+            row.options.ssh_config_auth.as_ref().unwrap().hops[0]
+                .identities
+                .files,
+            ["admin-2222"]
+        );
         assert_eq!(store.connections().len(), 1);
         assert_eq!(store.connections()[0].host, "prod.example.com");
         let _ = std::fs::remove_file(path);
@@ -1549,7 +1833,7 @@ mod tests {
                 &["*", "!production-admin"],
                 SshHostOptions {
                     user: Some("fallback".to_string()),
-                    identity_file: Some("~/.ssh/id_default".to_string()),
+                    identity_files: vec!["~/.ssh/id_default".to_string()],
                     ..SshHostOptions::default()
                 },
             ),
@@ -1567,7 +1851,7 @@ mod tests {
 
         assert_eq!(resolved.user.as_deref(), Some("deployer"));
         assert_eq!(resolved.port, Some(2200));
-        assert_eq!(resolved.identity_file.as_deref(), Some("~/.ssh/id_default"));
+        assert_eq!(resolved.identity_files, ["~/.ssh/id_default"]);
         assert!(!host_patterns_match(
             &["*".to_string(), "!production-admin".to_string()],
             "production-admin"
@@ -1769,6 +2053,22 @@ mod tests {
         assert_eq!(host.hostname.as_deref(), Some("prod.example.com"));
         assert_eq!(host.user.as_deref(), Some("deployer"));
         assert_eq!(host.port, Some(2201));
+
+        let mut listing = SshConfigListing::default();
+        let path = directory.join("config");
+        let rows = listing.load_path(&path, &HashSet::new()).unwrap();
+        assert_eq!(rows[0].port, Some(2201));
+        fs::write(
+            directory.join("included.conf"),
+            "Port 2202\nRemoteCommand private-input\n",
+        )
+        .unwrap();
+        let rows = listing
+            .load_path(&path, &HashSet::from(["PRODUCTION".into()]))
+            .unwrap();
+        assert_eq!(rows[0].port, Some(2202));
+        assert!(rows[0].already_imported);
+        assert!(rows[0].remote_command.is_none());
         let _ = fs::remove_dir_all(directory);
     }
 }

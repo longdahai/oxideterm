@@ -2040,8 +2040,63 @@ impl From<DynamicTextureParams> for AtlasKey {
     }
 }
 
+/// An in-place edit of an existing, dedicated dynamic texture.
+#[derive(Clone, Copy, Debug)]
+pub enum TextureDraw {
+    /// Copy from the previous contents, including overlapping ranges.
+    Copy(Point<DevicePixels>),
+    /// Opaque, non-premultiplied BGRA8.
+    Fill([u8; 4]),
+}
+
+impl TextureDraw {
+    /// Check both endpoints before handing coordinates to a native driver.
+    pub fn validate(
+        self,
+        key: &AtlasKey,
+        tile: &AtlasTile,
+        bounds: Bounds<DevicePixels>,
+    ) -> Result<()> {
+        let fits = |p: Point<DevicePixels>| {
+            p.x.0 >= 0
+                && p.y.0 >= 0
+                && bounds.size.width.0 > 0
+                && bounds.size.height.0 > 0
+                && p.x
+                    .0
+                    .checked_add(bounds.size.width.0)
+                    .is_some_and(|n| n <= tile.bounds.size.width.0)
+                && p.y
+                    .0
+                    .checked_add(bounds.size.height.0)
+                    .is_some_and(|n| n <= tile.bounds.size.height.0)
+        };
+        anyhow::ensure!(
+            matches!(key, AtlasKey::DynamicTexture(_))
+                && tile.bounds.origin == Point::default()
+                && fits(bounds.origin)
+                && match self {
+                    Self::Copy(src) => fits(src),
+                    Self::Fill(bgra) => bgra[3] == 255,
+                },
+            "invalid dynamic texture edit"
+        );
+        Ok(())
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Unsupported backends ask the caller to refresh from its backing pixels.
+    fn draw_texture(
+        &self,
+        _key: &AtlasKey,
+        _bounds: Bounds<DevicePixels>,
+        _draw: TextureDraw,
+    ) -> Result<()> {
+        anyhow::bail!("dynamic texture drawing is unavailable")
+    }
+
     /// Register completion against the next actual renderer submission.
     fn gpu_submission(&self) -> Result<crate::GpuSubmission> {
         anyhow::bail!("streaming submissions are not supported by this platform atlas")
@@ -2083,6 +2138,16 @@ pub trait PlatformAtlas {
     /// Updates a device-pixel region relative to the top-left of an existing atlas entry.
     fn update(&self, _key: &AtlasKey, _bounds: Bounds<DevicePixels>, _bytes: &[u8]) -> Result<()> {
         anyhow::bail!("dynamic texture updates are not supported by this platform atlas")
+    }
+
+    /// Deferred backends can retain immutable bytes instead of copying them.
+    fn update_shared(
+        &self,
+        key: &AtlasKey,
+        bounds: Bounds<DevicePixels>,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        self.update(key, bounds, bytes)
     }
 
     /// Stream uploads may be staged into the command buffer instead of modifying an in-use texture.
@@ -2708,11 +2773,37 @@ impl PlatformInputHandler {
     /// returns `false` regardless of the handler's preference, because the next printable key may
     /// complete a binding whose prefix already bypassed the IME.
     pub fn query_prefers_ime_for_printable_keys(&mut self) -> bool {
+        self.prefers_ime(None)
+    }
+
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives a complete
+    /// binding priority over the IME. The platform decides which printable keys
+    /// qualify as shortcut candidates outside composition.
+    pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
+        self.prefers_ime(Some(keystroke))
+    }
+
+    fn prefers_ime(&mut self, keystroke: Option<&Keystroke>) -> bool {
         self.cx
             .update(|window, cx| {
-                // The next printable key may complete a chord whose prefix bypassed the IME.
-                !window.has_pending_keystrokes()
-                    && self.handler.prefers_ime_for_printable_keys(window, cx)
+                if window.has_pending_keystrokes()
+                    || !self.handler.prefers_ime_for_printable_keys(window, cx)
+                {
+                    return false;
+                }
+                let Some(key) = keystroke else {
+                    return true;
+                };
+                // Focus may have moved before the next paint installed a new handler.
+                // Let normal key dispatch refresh the window once this handler is back.
+                if self.focus_id.is_some_and(|id| !id.is_focused(window)) {
+                    return false;
+                }
+                let (bindings, _) = cx
+                    .keymap
+                    .borrow()
+                    .bindings_for_input(&[key], &window.context_stack());
+                bindings.is_empty()
             })
             .unwrap_or(false)
     }

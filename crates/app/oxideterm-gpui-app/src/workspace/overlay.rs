@@ -87,6 +87,10 @@ impl WorkspaceApp {
                     .read(cx)
                     .view_mode_menu_open)
             || (anchor.id == SelectAnchorId::ActiveSessionSort && self.session_sort_menu_open)
+            || (anchor.id == SelectAnchorId::TitlebarTabScope
+                && self.command_palette.read(cx).is_open()
+                && self.command_palette.read(cx).content()
+                    == oxideterm_gpui_shell::palette::PaletteContent::TabScopes)
             || (anchor.id == SelectAnchorId::SessionManagerSort
                 && self.connections.session_manager.read(cx).sort_menu_open)
             || (anchor.id == SelectAnchorId::SessionManagerBatchMove
@@ -144,6 +148,7 @@ pub(in crate::workspace) fn select_anchor_tracks_while_closed(anchor_id: SelectA
     matches!(
         anchor_id,
         SelectAnchorId::ActiveSessionSort
+            | SelectAnchorId::TitlebarTabScope
             | SelectAnchorId::SettingsAppearanceUiFontSizeSlider
             | SelectAnchorId::SettingsAppearanceBorderRadiusSlider
             | SelectAnchorId::OnboardingBorderRadiusSlider
@@ -207,6 +212,8 @@ pub(in crate::workspace) fn select_anchor_tracks_while_closed(anchor_id: SelectA
             | SelectAnchorId::TerminalProjectMenu
             | SelectAnchorId::TerminalCastSeekbar
             | SelectAnchorId::RemoteDesktopResizeMenu(_)
+            | SelectAnchorId::RemoteDesktopSpiceUsbMenu(_)
+            | SelectAnchorId::RemoteDesktopSpiceDisplayMenu(_)
             // Session Manager toolbar menus use window-anchored overlays, so
             // their trigger bounds must be cached before pointer-down.
             | SelectAnchorId::SessionManagerViewMode
@@ -276,6 +283,10 @@ pub(in crate::workspace) enum WorkspaceOverlayIntent {
     ClearTooltip {
         id: String,
     },
+    SuppressTooltip {
+        id: String,
+    },
+    SuppressActiveTooltip,
     ClearAllTooltips,
     ShowZenHint {
         ttl: Duration,
@@ -367,11 +378,11 @@ struct ZenHint {
 
 /// Owns every window-global transient overlay and its delivery/timer lifetime.
 pub(in crate::workspace) struct WorkspaceOverlayEntity {
-    notice_tx: delivery::ActiveDeliverySender<TerminalNotice>,
-    notice_rx: std::sync::mpsc::Receiver<TerminalNotice>,
+    notice_tx: ToastInbox<TerminalNotice>,
     _notice_wake: delivery::ActiveDeliveryWake,
     _notice_delivery_task: Task<()>,
     deadline_task: Option<Task<()>>,
+    armed_deadline: Option<Instant>,
     deadline_generation: u64,
     transients: TransientOverlays<TerminalNotice, NoticeAction>,
     progress: ConnectionCards,
@@ -390,8 +401,22 @@ impl WorkspaceOverlayEntity {
         cx: &mut Context<Self>,
     ) -> Self {
         let notice_wake = delivery::ActiveDeliveryWake::default();
-        let (notice_tx, notice_rx) =
-            delivery::ActiveDeliverySender::channel_with_wake(notice_wake.clone());
+        let notice_tx = ToastInbox::new(
+            notice_wake.clone(),
+            |notice| {
+                let notice = clean_notice(notice);
+                log_ui_notice(&notice, "notice_channel");
+                notice
+            },
+            important_notice,
+            |a, b| {
+                a.variant == b.variant
+                    && a.title == b.title
+                    && a.description == b.description
+                    && a.progress == b.progress
+                    && a.status_text == b.status_text
+            },
+        );
         let release_wake = notice_wake.clone();
         cx.on_release(move |_, _| {
             // Background producers may outlive the window overlay Entity.
@@ -419,10 +444,10 @@ impl WorkspaceOverlayEntity {
         });
         Self {
             notice_tx,
-            notice_rx,
             _notice_wake: notice_wake,
             _notice_delivery_task: notice_delivery_task,
             deadline_task: None,
+            armed_deadline: None,
             deadline_generation: 0,
             transients: TransientOverlays::new(control_exit_duration),
             progress: ConnectionCards::default(),
@@ -437,9 +462,7 @@ impl WorkspaceOverlayEntity {
         }
     }
 
-    pub(in crate::workspace) fn notice_sender(
-        &self,
-    ) -> delivery::ActiveDeliverySender<TerminalNotice> {
+    pub(in crate::workspace) fn notice_sender(&self) -> ToastInbox<TerminalNotice> {
         self.notice_tx.clone()
     }
 
@@ -450,9 +473,16 @@ impl WorkspaceOverlayEntity {
     ) -> bool {
         let changed = match intent {
             WorkspaceOverlayIntent::Notice { notice, ttl } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "intent_notice");
-                self.transients
-                    .push_notice(notice, ttl, None, cx.background_executor().now());
+                let important = important_notice(&notice);
+                self.transients.push_prioritized(
+                    notice,
+                    ttl,
+                    None,
+                    cx.background_executor().now(),
+                    important,
+                );
                 true
             }
             WorkspaceOverlayIntent::PluginRequired {
@@ -461,6 +491,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "plugin_required");
                 self.transients.push_notice(
                     notice,
@@ -480,6 +511,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "shell_integration");
                 self.transients.push_notice(
                     notice,
@@ -499,6 +531,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "appearance_setup");
                 self.transients.push_notice(
                     notice,
@@ -513,6 +546,7 @@ impl WorkspaceOverlayEntity {
                 true
             }
             WorkspaceOverlayIntent::PluginProgress { key, notice, ttl } => {
+                let notice = clean_notice(notice);
                 if matches!(
                     notice.variant,
                     TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
@@ -539,6 +573,10 @@ impl WorkspaceOverlayEntity {
             WorkspaceOverlayIntent::ClearTooltip { id } => self
                 .transients
                 .clear_tooltip(&id, cx.background_executor().now()),
+            WorkspaceOverlayIntent::SuppressTooltip { id } => self.transients.suppress_tooltip(id),
+            WorkspaceOverlayIntent::SuppressActiveTooltip => {
+                self.transients.suppress_active_tooltip()
+            }
             WorkspaceOverlayIntent::ClearAllTooltips => self.transients.clear_all_tooltips(),
             WorkspaceOverlayIntent::ShowZenHint { ttl, label } => {
                 self.zen_hint = Some(ZenHint {
@@ -745,22 +783,19 @@ impl WorkspaceOverlayEntity {
     }
 
     fn drain_notices(&mut self, cx: &mut Context<Self>) -> bool {
-        let batch =
-            delivery::drain_channel(&self.notice_rx, delivery::NOTIFICATION_DELIVERY_BUDGET);
-        if !batch.items.is_empty() {
-            for notice in batch.items {
-                log_ui_notice(&notice, "notice_channel");
-                self.transients.push_notice(
-                    notice,
-                    WORKSPACE_NOTICE_TTL,
-                    None,
-                    cx.background_executor().now(),
-                );
-            }
+        let mut changed = false;
+        let now = cx.background_executor().now();
+        let remaining = self.notice_tx.drain(|notice| {
+            let important = important_notice(&notice);
+            self.transients
+                .push_prioritized(notice, WORKSPACE_NOTICE_TTL, None, now, important);
+            changed = true;
+        });
+        if changed {
             self.schedule_next_deadline(cx);
             cx.notify();
         }
-        batch.outcome.backlog_remaining
+        remaining
     }
 
     pub(in crate::workspace) fn finish_ssh_preflight_card(
@@ -803,9 +838,17 @@ impl WorkspaceOverlayEntity {
     }
 
     fn schedule_next_deadline(&mut self, cx: &mut Context<Self>) {
+        let next = self.next_deadline();
+        if self.armed_deadline == next
+            && self.terminal_font_size_hud.is_none()
+            && self.zen_hint.is_none()
+        {
+            return;
+        }
+        self.armed_deadline = next;
         self.deadline_generation = self.deadline_generation.wrapping_add(1);
         self.deadline_task.take();
-        let Some(deadline) = self.next_deadline() else {
+        let Some(deadline) = next else {
             return;
         };
         let generation = self.deadline_generation;
@@ -822,6 +865,7 @@ impl WorkspaceOverlayEntity {
         if self.deadline_generation != generation {
             return;
         }
+        self.armed_deadline = None;
         if self.process_due_deadlines(now) {
             cx.notify();
         }
@@ -990,17 +1034,29 @@ impl WorkspaceOverlayEntity {
 }
 
 fn render_zen_hint(tokens: &ThemeTokens, label: &str) -> AnyElement {
+    let modern = tokens.is_modern_shell();
+    let card_radius = if modern {
+        tokens.radii.modern_toast_pill()
+    } else {
+        tokens.radii.md
+    };
+    let card_border = if modern {
+        oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     let card = div()
-        .rounded(px(tokens.radii.md))
+        .rounded(px(card_radius))
+        .when(modern, |card| card.clip_rounded())
         .border_1()
-        .border_color(rgb(tokens.ui.border))
+        .border_color(card_border)
         .bg(rgba((tokens.ui.bg_elevated << 8) | 0xe6))
         .px(px(16.0))
         .py(px(8.0))
         .text_size(px(14.0))
         .line_height(px(20.0))
         .text_color(rgb(tokens.ui.text_muted))
-        .shadow_lg()
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
         .child(label.to_owned());
     div()
         .absolute()
@@ -1026,10 +1082,22 @@ fn render_terminal_font_size_hud(
     mono_font_family: SharedString,
     font_size: i64,
 ) -> AnyElement {
+    let modern = tokens.is_modern_shell();
+    let card_radius = if modern {
+        tokens.radii.modern_toast_pill()
+    } else {
+        tokens.radii.sm
+    };
+    let card_border = if modern {
+        oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     let card = div()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(card_radius))
+        .when(modern, |card| card.clip_rounded())
         .border_1()
-        .border_color(rgb(tokens.ui.border))
+        .border_color(card_border)
         .bg(rgba(
             (tokens.ui.bg_elevated << 8) | TERMINAL_FONT_SIZE_HUD_BACKGROUND_ALPHA,
         ))
@@ -1038,7 +1106,7 @@ fn render_terminal_font_size_hud(
         .flex()
         .items_baseline()
         .font_family(mono_font_family)
-        .shadow_lg()
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
         .child(
             div()
                 .text_size(px(TERMINAL_FONT_SIZE_HUD_VALUE_TEXT_SIZE))
@@ -1079,12 +1147,25 @@ fn render_terminal_font_size_hud(
         .into_any_element()
 }
 
+fn clean_notice(mut notice: TerminalNotice) -> TerminalNotice {
+    notice.title = oxideterm_audit::redact_owned(notice.title);
+    notice.description = notice.description.map(oxideterm_audit::redact_owned);
+    notice.status_text = notice.status_text.map(oxideterm_audit::redact_owned);
+    notice
+}
+
+fn important_notice(notice: &TerminalNotice) -> bool {
+    matches!(
+        notice.variant,
+        TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
+    )
+}
+
 fn log_ui_notice(notice: &TerminalNotice, source: &'static str) {
     // Mirror every user-visible toast into the main log with secret redaction so
     // reported UI errors always carry an exact timestamp in oxideterm-native.log.
-    let title = oxideterm_audit::redact(&notice.title);
-    let detail = notice.description.as_deref().map(oxideterm_audit::redact);
-    let detail_str = detail.as_deref().map_or("", String::as_str);
+    let title = &notice.title;
+    let detail_str = notice.description.as_deref().unwrap_or_default();
     match notice.variant {
         TerminalNoticeVariant::Error => {
             tracing::warn!(
@@ -1383,7 +1464,9 @@ mod tests {
         let workspace = shell.read_with(cx, |shell, _| shell.session_entity());
         let directory = fixture_dir.join("saved-working-directory");
         fs::create_dir(&directory).unwrap();
-        let attempts = cx.update(|window, cx| {
+        let overlay = workspace.read_with(cx, |workspace, _| workspace.overlay.clone());
+        let initial = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let observation = cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace
                     .tokens
@@ -1480,22 +1563,10 @@ mod tests {
                     );
                     assert!(!workspace.command_palette.read(cx).is_open(), "{query}");
                 }
-                // Neither asynchronous gate can deliver until this window update returns.
+                // Both opens must join the in-flight profile reads before this update returns.
                 for id in [direct_id.as_str(), "routed"] {
-                    let before = workspace
-                        .overlay
-                        .read(cx)
-                        .progress
-                        .cards()
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    assert!(workspace.tab_host.read(cx).saved_starts.contains_key(id));
                     workspace.open_saved_connection(id, window, cx);
-                    let cards = workspace.overlay.read(cx).progress.cards();
-                    assert!(
-                        before.iter().all(|attempt| cards.contains_key(attempt)),
-                        "duplicate open restarted preflight for {id}"
-                    );
                 }
                 assert!(
                     workspace
@@ -1548,30 +1619,68 @@ mod tests {
                         .as_deref(),
                     Some("Saved SSH handshake failed")
                 );
-                // Enter must publish the initial card before any worker result can reach the window.
-                let overlay = workspace.overlay.read(cx);
-                let card = |label: &str| {
-                    overlay
-                        .progress
-                        .cards()
-                        .values()
-                        .filter_map(|card| card.displayed.as_ref())
-                        .find(|event| event.label.as_deref() == Some(label))
-                        .unwrap_or_else(|| panic!("no visible card for {label}"))
-                };
-                let missing = card("Palette missing key");
-                assert_eq!(missing.status, ConnectionTraceStatus::Failed);
-                assert_eq!(missing.detail.as_deref(), Some("No default SSH key found"));
-                ["Palette preflight", "Palette jump gate"].map(|label| {
-                    let event = card(label);
-                    assert_eq!(event.status, ConnectionTraceStatus::Running);
-                    assert_eq!(event.detail.as_deref(), Some("Preparing connection"));
-                    event.attempt_id.clone()
-                })
+                // Observe the first displayed state, before either real worker can replace
+                // it with its exit code. Exercise duplicate opens during preflight too.
+                let observed = initial.clone();
+                cx.observe_in(
+                    &workspace.overlay,
+                    window,
+                    move |ws, overlay, window, cx| {
+                        for (label, id) in [
+                            ("Palette preflight", direct_id.as_str()),
+                            ("Palette jump gate", "routed"),
+                        ] {
+                            let mut seen = observed.borrow_mut();
+                            if seen.contains_key(label) {
+                                continue;
+                            }
+                            let cards = overlay.read(cx).progress.cards();
+                            let Some(event) = cards
+                                .values()
+                                .filter_map(|card| card.displayed.as_ref())
+                                .find(|event| event.label.as_deref() == Some(label))
+                            else {
+                                continue;
+                            };
+                            assert_eq!(event.status, ConnectionTraceStatus::Running);
+                            assert_eq!(event.detail.as_deref(), Some("Preparing connection"));
+                            seen.insert(label, event.attempt_id.clone());
+                            let before = cards.keys().cloned().collect::<Vec<_>>();
+                            ws.open_saved_connection(id, window, cx);
+                            let cards = overlay.read(cx).progress.cards();
+                            assert!(
+                                before.iter().all(|attempt| cards.contains_key(attempt)),
+                                "duplicate open restarted preflight for {id}"
+                            );
+                            assert!(
+                                !ws.tab_host.read(cx).saved_starts.contains_key(id),
+                                "duplicate open scheduled another profile read for {id}"
+                            );
+                        }
+                    },
+                )
             })
         });
         cx.run_until_parked();
-        let overlay = workspace.read_with(cx, |workspace, _| workspace.overlay.clone());
+        drop(observation);
+        let attempts = ["Palette preflight", "Palette jump gate"].map(|label| {
+            initial
+                .borrow()
+                .get(label)
+                .unwrap_or_else(|| panic!("no visible card for {label}"))
+                .clone()
+        });
+        overlay.read_with(cx, |overlay, _| {
+            let missing = overlay
+                .progress
+                .cards()
+                .values()
+                .filter_map(|card| card.displayed.as_ref())
+                .find(|event| event.label.as_deref() == Some("Palette missing key"))
+                .expect("no visible card for Palette missing key");
+            assert_eq!(missing.status, ConnectionTraceStatus::Failed);
+            assert_eq!(missing.detail.as_deref(), Some("No default SSH key found"));
+        });
         overlay.read_with(cx, |overlay, _| {
             assert_eq!(
                 overlay

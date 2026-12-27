@@ -28,15 +28,13 @@ fn ssh_client_config_with_keepalive(
     };
     let keepalive_interval = (!single_channel_device)
         .then(|| Duration::from_secs(u64::from(keep_alive_interval_secs.max(1))));
-    let mut config = client::Config {
-        inactivity_timeout: None,
-        keepalive_interval,
-        keepalive_max: keep_alive_count_max.max(1) as usize,
-        window_size,
-        maximum_packet_size,
-        gex: crate::algorithms::preferred_gex(legacy_ssh_compatibility, ssh_algorithms),
-        ..client::Config::default()
-    };
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = keepalive_interval;
+    config.keepalive_max = keep_alive_count_max.max(1) as usize;
+    config.window_size = window_size;
+    config.maximum_packet_size = maximum_packet_size;
+    config.gex = crate::algorithms::preferred_gex(legacy_ssh_compatibility, ssh_algorithms);
     // The persisted policy is compiled once per physical connection. Invalid
     // names fail before the handshake instead of silently widening the offer.
     config.preferred = crate::preferred_algorithms(legacy_ssh_compatibility, ssh_algorithms)
@@ -138,7 +136,15 @@ async fn authenticate_proxy_hop(
     .await
 }
 
+struct PreflightGate {
+    owner: std::sync::Weak<parking_lot::Mutex<Option<PendingHandshake>>>,
+    report: oneshot::Sender<HostKeyStatus>,
+    resume: oneshot::Receiver<Box<NativeClientHandler>>,
+    timeout: Duration,
+}
+
 struct NativeClientHandler {
+    preflight: Option<PreflightGate>,
     audit: Option<oxideterm_audit::AuditContext>,
     discovery_disconnect: Option<oneshot::Sender<()>>,
     host: String,
@@ -185,6 +191,7 @@ impl NativeClientHandler {
             None
         };
         Ok(Self {
+            preflight: None,
             audit: None,
             discovery_disconnect: None,
             host,
@@ -501,6 +508,32 @@ impl client::Handler for NativeClientHandler {
         &mut self,
         server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        if let Some(gate) = self.preflight.take() {
+            let Some(status) =
+                crate::host_key::preflight_status(&self.host, self.port, server_key)?
+            else {
+                return Ok(false);
+            };
+            let verified = status == HostKeyStatus::Verified;
+            if gate.report.send(status).is_err() || !verified {
+                return Err(SshTransportError::PreflightComplete);
+            }
+            // No authentication, forwarding or trust mutation before the node owns the
+            // attempt. Dropping the last config or reaching the deadline closes the probe.
+            match timeout(gate.timeout, gate.resume).await {
+                Ok(Ok(handler)) => *self = *handler,
+                Ok(Err(_)) => return Err(SshTransportError::PreflightComplete),
+                Err(_) => {
+                    // A pooled connection may have won the race. Do not retain an
+                    // expired future in the long-lived node configuration.
+                    if let Some(owner) = gate.owner.upgrade() {
+                        owner.lock().take();
+                    }
+                    return Err(SshTransportError::Timeout);
+                }
+            }
+            // Recheck this same live key with the node's current policy and audit context.
+        }
         let fingerprint = match server_key {
             russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
                 Some(public_key_fingerprint(key))
@@ -821,6 +854,13 @@ async fn authenticate_flow(
         .map(|handler| handler as &dyn SshPromptHandler)
         .or(prompt_handler);
     let result = match auth {
+        AuthMethod::OpenSsh {
+            primary,
+            identities,
+        } => {
+            authenticate_imported(handle, config, audit, prompt_handler, primary, identities)
+                .await?
+        }
         AuthMethod::Password { password, prompt } => {
             let prompted;
             let password = if *prompt {
@@ -1083,6 +1123,7 @@ fn auth_method_label(auth: &AuthMethod) -> &'static str {
         AuthMethod::Password { .. } => "password",
         AuthMethod::Key { .. } => "publickey",
         AuthMethod::Agent => "agent",
+        AuthMethod::OpenSsh { .. } => "openssh",
         AuthMethod::ManagedKey { .. } => "managed-key",
         AuthMethod::Certificate { .. } => "certificate",
         AuthMethod::KeyboardInteractive => "keyboard-interactive",

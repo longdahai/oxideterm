@@ -5,7 +5,7 @@
 use std::cmp::{max, min};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::history::storage::CellIter;
+use crate::history::{PageWriter, storage::CellIter};
 use crate::grid::{CellView, GridCell, HistoryCursor, HistoryStorage};
 use crate::index::Column;
 use crate::screen::cell::ResetDiscriminant;
@@ -64,6 +64,22 @@ impl<T: GridCell> RowData<T> {
 
 fn next_row_identity() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
+    // Ranges stay process-unique even when one session migrates between
+    // parser threads. Row IDs are opaque, not a chronological sequence.
+    #[cfg(target_pointer_width = "64")]
+    {
+        thread_local! { static BLOCK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
+        BLOCK.with(|block| {
+            let (mut id, mut left) = block.get();
+            if left == 0 {
+                left = 256;
+                id = NEXT.fetch_add(left, Ordering::Relaxed);
+            }
+            block.set((id + 1, left - 1));
+            id
+        })
+    }
+    #[cfg(not(target_pointer_width = "64"))]
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -97,7 +113,7 @@ impl Row<Cell> {
     }
 
     #[inline]
-    pub(crate) fn write_ascii_cores(cells: &mut [CellCore], bytes: &[u8], mut core: CellCore) {
+    fn write_ascii_cores(cells: &mut [CellCore], bytes: &[u8], mut core: CellCore) {
         for (dst, &byte) in cells.iter_mut().zip(bytes) {
             core.c = char::from(byte);
             *dst = core;
@@ -105,11 +121,17 @@ impl Row<Cell> {
     }
 
     #[inline]
-    pub(crate) fn write_fresh_ascii(&mut self, start: usize, text: &str, style: &Cell) {
-        debug_assert_eq!(self.occupied_len(), start);
+    pub(crate) fn write_ascii(&mut self, start: usize, text: &str, style: &Cell) {
+        debug_assert!(text.is_ascii());
+        let fresh = start == 0 && self.occ == 0;
         let range = start..start + text.len();
         if style.extra.is_none() && let Some(cells) = self.core_cells_mut(range.clone()) {
             Self::write_ascii_cores(cells, text.as_bytes(), CellCore::plain(style));
+            if fresh && style == &Cell::default() && !text.as_bytes().contains(&0)
+                && let RowData::Screen(screen) = &mut self.data
+            {
+                screen.note_plain_ascii(text.len());
+            }
         } else {
             for (dst, byte) in self.cells_mut(range).iter_mut().zip(text.bytes()) {
                 *dst = Cell { c: char::from(byte), ..style.clone() };
@@ -118,7 +140,7 @@ impl Row<Cell> {
     }
 
     pub(super) fn pack_styled(
-        &mut self, line: StyledLine<'_>, blank: &Cell, mut reuse: Option<PackedHistory>,
+        &mut self, line: StyledLine<'_>, blank: &Cell, mut reuse: Option<PackedHistory>, writer: &mut PageWriter,
     ) -> Option<(RowData<Cell>, usize)> {
         // The exposed row inherits the previous line's erase color, not the
         // background in effect when its printable span was emitted.
@@ -126,7 +148,7 @@ impl Row<Cell> {
             && blank == &Cell::default()
             && (style.bg == blank.bg || PackedHistory::prefer_text(style.view(), line.cols, line.cols < self.len()))
         {
-            return Some(self.pack_ascii_with_blank(text, style, blank, reuse));
+            return Some(self.pack_ascii_with_blank(text, style, blank, reuse, writer));
         }
         if line.spans.len() > 1 && blank == &Cell::default()
             && let Some(data) = PackedHistory::from_bands(line, self.len(), &mut reuse)
@@ -138,6 +160,22 @@ impl Row<Cell> {
         // Preserve the regular storage budget for short or complex style runs.
         self.write_styled(line);
         self.compact_reusing(reuse)
+    }
+
+    /// Read plain history directly in display order without expanding the
+    /// encoded text into styled cells. Nonblank repeated tails and clipped
+    /// rows require the general iterator to preserve the final column.
+    pub fn plain_history_cells(&self, limit: usize) -> Option<impl Iterator<Item = (char, bool)> + '_> {
+        let RowData::Packed(stored) = &self.data else { return None };
+        let (text, wide) = stored.default_text()?;
+        if limit < self.len() || (stored.len() < self.len() && !text.ends_with(' ')) {
+            return None;
+        }
+        let text = text.trim_end_matches(' ');
+        Some(text.char_indices().map(move |(i, ch)| {
+            let paired = wide && ch != '\0' && text.as_bytes().get(i + ch.len_utf8()) == Some(&0);
+            (if ch == '\0' { ' ' } else { ch }, paired)
+        }))
     }
 
     /// Keep the iterator that located the last painted cell. An implicit
@@ -216,11 +254,15 @@ impl Row<Cell> {
     }
 
     pub(crate) fn shift_cells(&mut self, start: usize, count: usize, insert: bool, blank: Cell) {
+        self.shift_range(start..self.len(), count, insert, blank);
+    }
+
+    pub(crate) fn shift_range(&mut self, range: std::ops::Range<usize>, count: usize, insert: bool, blank: Cell) {
         if count == 0 {
             return;
         }
-        let len = self.len() - start;
-        if let Some(cells) = self.core_cells_mut(start..self.len()) {
+        let len = range.len();
+        if let Some(cells) = self.core_cells_mut(range.clone()) {
             let blank = CellCore::plain(&blank);
             if insert {
                 cells.copy_within(..len - count, count);
@@ -231,7 +273,7 @@ impl Row<Cell> {
             }
         } else {
             // Rotation moves each owned extra with its cell, including overlapping edits.
-            let cells = &mut self.as_mut_slice()[start..];
+            let cells = &mut self.as_mut_slice()[range];
             if insert {
                 cells.rotate_right(count);
                 cells[..count].fill(blank);
@@ -246,14 +288,14 @@ impl Row<Cell> {
     /// straight back to the screen without clearing the text stored in history.
     #[inline]
     pub(super) fn pack_ascii(
-        &mut self, line: &str, style: &Cell, reuse: Option<PackedHistory>,
+        &mut self, line: &str, style: &Cell, reuse: Option<PackedHistory>, writer: &mut PageWriter,
     ) -> (RowData<Cell>, usize) {
-        self.pack_ascii_with_blank(line, style, &Cell::from(style.bg), reuse)
+        self.pack_ascii_with_blank(line, style, &Cell::from(style.bg), reuse, writer)
     }
 
     #[inline]
-    fn pack_ascii_with_blank(
-        &mut self, line: &str, style: &Cell, blank: &Cell, reuse: Option<PackedHistory>,
+    pub(super) fn pack_ascii_with_blank(
+        &mut self, line: &str, style: &Cell, blank: &Cell, reuse: Option<PackedHistory>, writer: &mut PageWriter,
     ) -> (RowData<Cell>, usize) {
         debug_assert_eq!(self.occ, 0);
         let (prefix, tail) = if line.len() == self.len() {
@@ -275,7 +317,9 @@ impl Row<Cell> {
             RowData::Owned(prefix.bytes().map(|c| Cell { c: char::from(c), ..style.clone() })
                 .chain(tail.cloned()).collect())
         } else {
-            RowData::Packed(PackedHistory::from_ascii(prefix, style, tail, reuse))
+            let direct = style == &Cell::default() && blank == &Cell::default();
+            RowData::Packed(if direct { PackedHistory::page_ascii(writer, prefix, tail.is_some()) } else { None }
+                .unwrap_or_else(|| PackedHistory::from_ascii(prefix, style, tail, reuse)))
         };
         let buffer = std::mem::replace(&mut self.data, data);
         (buffer, 0)
@@ -287,12 +331,12 @@ impl Row<Cell> {
         &mut self,
         line: crate::unicode::MeasuredLine<'_>,
         style: &Cell,
-        reuse: Option<PackedHistory>,
+        reuse: Option<PackedHistory>, writer: &mut PageWriter,
     ) -> (RowData<Cell>, usize) {
         // With zero wide or combining cells, only ASCII can have one byte per column.
         let cols = line.cols;
         if line.wide_count == 0 && line.text().len() == cols {
-            return self.pack_ascii(line.text(), style, reuse);
+            return self.pack_ascii(line.text(), style, reuse, writer);
         }
         debug_assert_eq!(self.occ, 0);
         debug_assert!(cols <= self.len());
@@ -330,12 +374,9 @@ impl Row<Cell> {
             }
             RowData::Owned(cells)
         } else {
-            RowData::Packed(PackedHistory::from_utf8(
-                prefix,
-                style,
-                tail,
-                reuse,
-            ))
+            let direct = style == &Cell::default();
+            RowData::Packed(if direct { PackedHistory::page_utf8(writer, prefix, tail.is_some()) } else { None }
+                .unwrap_or_else(|| PackedHistory::from_utf8(prefix, style, tail, reuse)))
         };
         let buffer = std::mem::replace(&mut self.data, data);
         (buffer, 0)
@@ -358,7 +399,7 @@ impl<T: GridCell> Clone for Row<T> {
     fn clone(&self) -> Self {
         Self {
             identity: next_row_identity(),
-            revision: 0,
+            revision: self.revision & Self::RENDITION,
             data: self.data.clone(),
             len: self.len,
             occ: self.occ,
@@ -411,14 +452,25 @@ impl<T: GridCell> Row<T> {
         self.revision
     }
 
+    // Keep the two line attributes in the revision so packed history and
+    // the 56-byte hot row retain their layout and cache identity.
+    const RENDITION: u64 = 3 << 62;
+    pub fn rendition(&self) -> u8 {
+        (self.revision >> 62) as u8
+    }
+    pub(crate) fn set_rendition(&mut self, kind: u8) {
+        self.revision = (self.revision & !Self::RENDITION) | ((kind as u64) << 62);
+        self.invalidate_content();
+    }
+
     #[inline]
     fn invalidate_content(&mut self) {
-        if let Some(revision) = self.revision.checked_add(1) {
-            self.revision = revision;
+        if self.revision & !Self::RENDITION != !Self::RENDITION {
+            self.revision += 1;
         } else {
             // Reusing a version after wraparound must not alias an old snapshot.
             self.identity = next_row_identity();
-            self.revision = 0;
+            self.revision &= Self::RENDITION;
         }
     }
 
@@ -466,6 +518,10 @@ impl<T: GridCell> Row<T> {
     /// Exact ASCII columns when available; the last byte repeats through the logical tail.
     pub fn ascii_prefix(&self) -> Option<&str> {
         self.data.stored()?.ascii_prefix()
+    }
+
+    pub(super) fn archive_text(&self) -> Option<(&str, bool)> {
+        self.data.stored()?.archive_text()
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -595,13 +651,18 @@ impl<T: GridCell> Row<T> {
     }
 
     pub(super) fn compact_reusing(&mut self, reuse: Option<T::History>) -> Option<(RowData<T>, usize)> {
+        self.compact_into(reuse, None)
+    }
+
+    pub(super) fn compact_into(&mut self, reuse: Option<T::History>, mut writer: Option<&mut PageWriter>) -> Option<(RowData<T>, usize)> {
         let len = self.len();
         let occ = self.occupied_len();
         if len == 0 {
             return None;
         }
         if let RowData::Screen(screen) = &self.data {
-            if let Some(history) = screen.pack_screen(occ, reuse) {
+            if let Some(history) = writer.as_mut().and_then(|out| screen.pack_page(occ, out))
+                .or_else(|| screen.pack_screen(occ, reuse)) {
                 return Some((std::mem::replace(&mut self.data, RowData::Packed(history)), occ));
             }
             // High-entropy screen data is already in its most compact representation.
@@ -623,7 +684,8 @@ impl<T: GridCell> Row<T> {
         let tail = cells.last().unwrap();
         let keep = cells[..occ.min(len - 1)].iter().rposition(|cell| cell != tail).map_or(1, |i| i + 2);
         let prefix = &cells[..keep];
-        let data = if let Some(packed) = T::History::encode(prefix, reuse)
+        let data = if let Some(packed) = writer.and_then(|out| T::History::pack_cells(prefix, out))
+            .or_else(|| T::History::encode(prefix, reuse))
             .or_else(|| T::History::dense_fallback(prefix))
         {
             RowData::Packed(packed)
@@ -769,12 +831,14 @@ impl<T: GridCell> Row<T> {
         true
     }
 
+    #[inline]
     pub fn reset<D>(&mut self, template: &T)
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
         self.identity = next_row_identity();
+        self.revision = 0;
         let len = self.len();
         let occ = self.occupied_len();
         if len == 0 {
@@ -804,6 +868,7 @@ impl<T: GridCell> Row<T> {
         self.occ = 0;
     }
 
+    #[inline]
     pub(super) fn recycle<D>(&mut self, buffer: RowData<T>, occ: usize, template: &T)
     where
         T: ResetDiscriminant<D>,
@@ -1137,6 +1202,11 @@ mod tests {
             _ => panic!("expected a writable screen buffer"),
         };
         let mut grid = Grid::<Cell>::new(3, 400, 20);
+        for line in [Line(0), Line(1)] {
+            assert_eq!(grid[line].heap_bytes(), 0);
+            grid[line].write_ascii(0, "seed", &Cell::default());
+            assert_eq!(grid[line].heap_bytes(), 400 * 16);
+        }
         for line in 0..80 {
             grid[Line(2)].cell_mut(Column(0)).c = char::from(b'A' + (line % 26) as u8);
             let leaving_identity = grid[Line(0)].identity();
@@ -1279,6 +1349,8 @@ mod tests {
             assert_eq!(row.occupied_len(), 120);
         }
         let row = &mut grid[Line(0)];
+        assert_eq!(row.heap_bytes(), 0, "direct history writes need no visible cell buffer");
+        row.write_ascii(0, "x", &style);
         assert_eq!(row.heap_bytes(), 120 * 16);
         for (dst, byte) in row.cells_mut(0..120).iter_mut().zip(line(3_150).bytes()) {
             dst.c = char::from(byte);
@@ -1288,13 +1360,54 @@ mod tests {
         assert_eq!(last.ascii_prefix(), Some(line(3_150).as_str()));
         assert_eq!(last.heap_bytes(), 120);
         assert_eq!(grid[Line(-3_011)].ascii_prefix(), Some(line(140).as_str()));
+        // A cloned viewport pins the old page while the live grid evicts it.
+        let pinned = grid.clone();
+        for n in 3_151..4_175 {
+            let text = line(n);
+            grid.scroll_up_ascii(&(Line(0)..Line(3)), 1, &style, |_| Some(&text));
+        }
+        assert_eq!(pinned[Line(-3_011)].ascii_prefix(), Some(line(140).as_str()));
+        assert_eq!(grid[Line(-3_011)].ascii_prefix(), Some(line(1164).as_str()));
+        assert_eq!(grid[Line(-1)].ascii_prefix(), Some(line(4174).as_str()));
+    }
+
+    #[test]
+    fn plain_ascii_history_respects_later_edits_and_nondefault_tails() {
+        let mut grid = Grid::<Cell>::new(5, 260, 16);
+        let text = format!("{}XY{}Z", "a".repeat(127), "b".repeat(128));
+        let style = Cell::default();
+        for line in 0..4 {
+            grid[Line(line)].write_ascii(0, &text, &style);
+        }
+        // A changed attribute alone must invalidate the plain-text path.
+        grid[Line(1)].mark_wrapped(Column(259));
+        grid[Line(2)].write_core_prefix(127, |cells| {
+            cells[0].c = '界';
+            cells[0].flags = Flags::WIDE_CHAR;
+            cells[1].c = ' ';
+            cells[1].flags = Flags::WIDE_CHAR_SPACER;
+            2
+        });
+        grid[Line(3)].clear_cells(0..260, Color::Indexed(5));
+        grid[Line(3)].write_ascii(0, "ok", &style);
+
+        grid.scroll_up::<Color>(&(Line(0)..Line(5)), 4);
+        assert_eq!(grid[Line(-4)].ascii_prefix().unwrap(), format!("{text} "));
+        assert!(grid[Line(-3)].last().unwrap().flags.contains(Flags::WRAPLINE));
+        assert_eq!(grid[Line(-2)].cell(Column(127)).c, '界');
+        assert_eq!(grid[Line(-2)].cell(Column(128)).flags, Flags::WIDE_CHAR_SPACER);
+        assert_eq!(grid[Line(-2)].cell(Column(129)).c, 'b');
+        assert_eq!(grid[Line(-1)].cell(Column(1)).c, 'k');
+        assert_eq!(grid[Line(-1)].last().unwrap().bg, Color::Indexed(5));
     }
 
     #[test]
     fn styled_ascii_keeps_wrap_and_blank_tail_out_of_the_run_table() {
         let mut row = Row::<Cell>::new(120);
         let style = Cell { fg: Color::Indexed(42), flags: Flags::BOLD, ..Cell::default() };
-        drop(row.pack_ascii("build passed", &style, None));
+        let mut writer = crate::history::PageWriter::default();
+        drop(row.pack_ascii("build passed", &style, None, &mut writer));
+        writer.publish();
         assert_eq!(row.heap_bytes(), 13);
         assert_eq!(row.cell(Column(11)).fg, style.fg);
         assert_eq!(row.cell(Column(12)), Cell::default());

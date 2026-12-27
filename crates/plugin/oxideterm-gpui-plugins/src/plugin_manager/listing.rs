@@ -16,8 +16,10 @@ pub use plugin_host::catalog_browser::{
     filter_tags as native_plugin_filter_tags, tag_matches as native_plugin_tag_matches,
 };
 
-pub fn sort_plugin_marketplace_entries(
-    entries: &mut [plugin_host::NativePluginRegistryEntry],
+pub fn sort_plugin_marketplace_entries<
+    T: std::borrow::Borrow<plugin_host::NativePluginRegistryEntry>,
+>(
+    entries: &mut [T],
     sort: oxideterm_settings::PluginMarketplaceSort,
 ) {
     plugin_host::catalog_browser::sort_entries(entries, |entry| match sort {
@@ -29,16 +31,13 @@ pub fn sort_plugin_marketplace_entries(
     });
 }
 
-pub fn native_plugin_tags_for_id<'a>(
-    id: &str,
-    entries: &'a [plugin_host::NativePluginRegistryEntry],
-    registry: &'a plugin_host::NativePluginRegistry,
-) -> &'a [String] {
+pub fn native_plugin_tag_index(
+    entries: &[plugin_host::NativePluginRegistryEntry],
+) -> std::collections::HashMap<&str, &[String]> {
     entries
         .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| entry.tags.as_deref().unwrap_or_default())
-        .unwrap_or_else(|| registry.catalog_tags(id))
+        .map(|entry| (entry.id.as_str(), entry.tags.as_deref().unwrap_or_default()))
+        .collect()
 }
 
 pub fn native_plugin_marketplace_entry_visible(
@@ -52,11 +51,7 @@ pub fn native_plugin_marketplace_entry_visible(
         && native_plugin_tag_matches(entry.tags.as_deref().unwrap_or_default(), tag)
         && (!updates_only
             || installed_version.is_some_and(|version| {
-                plugin_host::NativePluginRegistry::select_registry_release(entry).is_some_and(
-                    |entry| {
-                        plugin_host::NativePluginRegistry::registry_entry_is_update(&entry, version)
-                    },
-                )
+                plugin_host::NativePluginRegistry::has_registry_update(entry, version)
             }))
 }
 
@@ -107,26 +102,17 @@ pub fn native_plugin_contribution_labels(
     if let Some(tabs) = &contributes.tabs
         && !tabs.is_empty()
     {
-        labels.push(
-            i18n.t("plugin.contrib_tabs")
-                .replace("{{count}}", &tabs.len().to_string()),
-        );
+        labels.push(i18n.t_count("plugin.contrib_tabs", tabs.len() as u64));
     }
     if let Some(sidebar_panels) = &contributes.sidebar_panels
         && !sidebar_panels.is_empty()
     {
-        labels.push(
-            i18n.t("plugin.contrib_sidebar_panels")
-                .replace("{{count}}", &sidebar_panels.len().to_string()),
-        );
+        labels.push(i18n.t_count("plugin.contrib_sidebar_panels", sidebar_panels.len() as u64));
     }
     if let Some(settings) = &contributes.settings
         && !settings.is_empty()
     {
-        labels.push(
-            i18n.t("plugin.contrib_settings")
-                .replace("{{count}}", &settings.len().to_string()),
-        );
+        labels.push(i18n.t_count("plugin.contrib_settings", settings.len() as u64));
     }
     if let Some(terminal_hooks) = &contributes.terminal_hooks {
         if terminal_hooks.input_interceptor == Some(true) {
@@ -138,19 +124,16 @@ pub fn native_plugin_contribution_labels(
         if let Some(shortcuts) = &terminal_hooks.shortcuts
             && !shortcuts.is_empty()
         {
-            labels.push(
-                i18n.t("plugin.contrib_shortcuts")
-                    .replace("{{count}}", &shortcuts.len().to_string()),
-            );
+            labels.push(i18n.t_count("plugin.contrib_shortcuts", shortcuts.len() as u64));
         }
     }
     if let Some(connection_hooks) = &contributes.connection_hooks
         && !connection_hooks.is_empty()
     {
-        labels.push(
-            i18n.t("plugin.contrib_connection_hooks")
-                .replace("{{count}}", &connection_hooks.len().to_string()),
-        );
+        labels.push(i18n.t_count(
+            "plugin.contrib_connection_hooks",
+            connection_hooks.len() as u64,
+        ));
     }
     labels
 }

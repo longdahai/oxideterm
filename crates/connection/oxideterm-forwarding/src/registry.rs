@@ -173,7 +173,20 @@ impl ForwardingRegistry {
                 .await;
         }
 
-        let manager = self.register(session_id.clone(), ssh_connection.clone());
+        // Suspension may have yielded across an explicit disconnect. Never
+        // register the old transport over a new owner after that await.
+        let manager = if let Some(existing) = existing_manager {
+            if let Some(current) = self.managers.get(&session_id)
+                && Arc::ptr_eq(&current, &existing)
+            {
+                existing.replace_ssh_connection(ssh_connection.clone());
+            } else {
+                return (existing, Vec::new());
+            }
+            existing
+        } else {
+            self.register(session_id.clone(), ssh_connection.clone())
+        };
         let restored = if let Some(connection) = previous_connection_id {
             self.stop_session_port_profiler(&session_id, &connection);
             manager
@@ -193,25 +206,55 @@ impl ForwardingRegistry {
         expected_previous_connection_id: Option<&str>,
     ) -> Arc<ForwardingManager> {
         let session_id = session_id.into();
-        if let Some(manager) = self.get(&session_id) {
-            let current_connection_id = manager.ssh_connection_handle().connection_id().to_string();
-            let should_replace = current_connection_id != ssh_connection.connection_id()
-                && expected_previous_connection_id
-                    .is_none_or(|expected| expected == current_connection_id);
+        let (manager, old) = match self.managers.entry(session_id.clone()) {
+            Entry::Occupied(mut entry) => {
+                let manager = entry.get();
+                let current_connection_id =
+                    manager.ssh_connection_handle().connection_id().to_string();
+                let should_replace = current_connection_id != ssh_connection.connection_id()
+                    && expected_previous_connection_id
+                        .is_none_or(|expected| expected == current_connection_id);
 
-            if should_replace {
-                // Reconnect restore is driven by the Tauri-style snapshot phase:
-                // old active forwards are destroyed with the old node state and
-                // recreated through nodeCreateForward semantics below. The
-                // generic rebind path intentionally preserves suspended rules
-                // for UI acquisition, but using it here would resurrect stale
-                // listener ids before the reconnect job generation can decide
-                // whether this worker is still current.
-                let _ = self.remove(&session_id).await;
+                if should_replace {
+                    // Reconnect restore is driven by the Tauri-style snapshot phase:
+                    // old active forwards are destroyed with the old node state and
+                    // recreated through nodeCreateForward semantics below. The
+                    // generic rebind path intentionally preserves suspended rules
+                    // for UI acquisition, but using it here would resurrect stale
+                    // listener ids before the reconnect job generation can decide
+                    // whether this worker is still current.
+                    let next = Arc::new(ForwardingManager::with_ssh_registry(
+                        session_id.clone(),
+                        ssh_connection,
+                        self.event_tx.clone(),
+                        self.ssh_registry.clone(),
+                    ));
+                    let old = entry.insert(next.clone());
+                    old.retire();
+                    (next, Some(old))
+                } else {
+                    (manager.clone(), None)
+                }
             }
+            Entry::Vacant(entry) => {
+                let next = Arc::new(ForwardingManager::with_ssh_registry(
+                    session_id.clone(),
+                    ssh_connection,
+                    self.event_tx.clone(),
+                    self.ssh_registry.clone(),
+                ));
+                entry.insert(next.clone());
+                (next, None)
+            }
+        };
+        if let Some(old) = old {
+            self.stop_session_port_profiler(
+                &session_id,
+                old.ssh_connection_handle().connection_id(),
+            );
+            old.stop_all().await;
         }
-
-        self.register(session_id, ssh_connection)
+        manager
     }
 
     /// Forget stopped and suspended runtime rules once their logical node leaves the session tree.
@@ -222,12 +265,18 @@ impl ForwardingRegistry {
         }
     }
 
-    pub async fn remove(&self, session_id: &str) -> Option<Arc<ForwardingManager>> {
+    pub fn take_session(&self, session_id: &str) -> Option<Arc<ForwardingManager>> {
         let (_, manager) = LazyLock::get(&self.managers)?.remove(session_id)?;
+        manager.retire();
         self.stop_session_port_profiler(
             session_id,
             manager.ssh_connection_handle().connection_id(),
         );
+        Some(manager)
+    }
+
+    pub async fn remove(&self, session_id: &str) -> Option<Arc<ForwardingManager>> {
+        let manager = self.take_session(session_id)?;
         manager.stop_all().await;
         Some(manager)
     }
@@ -256,7 +305,7 @@ impl ForwardingRegistry {
     ) -> Option<Arc<PortDetectionProfiler>> {
         let event_tx = self.event_tx.clone()?;
         let connection_id = connection_id.into();
-        if !self.accepts_new_work() {
+        if !self.accepts_new_work() || ssh_connection.command_channel_state().blocked() {
             return None;
         }
         if let Some((_, old)) = self
@@ -444,7 +493,10 @@ impl ForwardingRegistry {
         // listeners and unregisters remote router targets.
         let stop_batches = managers
             .iter()
-            .map(|manager| manager.begin_stop_all())
+            .map(|manager| {
+                manager.retire();
+                manager.begin_stop_all()
+            })
             .collect::<Vec<_>>();
         let completed = tokio::time::timeout(grace_period, async move {
             for batch in stop_batches {
@@ -464,9 +516,15 @@ impl ForwardingRegistry {
         }
     }
 
+    fn manager_handles(&self) -> Vec<Arc<ForwardingManager>> {
+        self.manager_entries()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
     pub fn active_forward_counts_by_connection(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
-        for manager in self.manager_entries() {
+        for manager in self.manager_handles() {
             let active = manager.active_forward_count();
             if active > 0 {
                 let handle = manager.ssh_connection_handle();
@@ -480,12 +538,12 @@ impl ForwardingRegistry {
         &self,
     ) -> HashMap<String, Vec<ForwardRuleSnapshot>> {
         let mut by_connection: HashMap<String, Vec<ForwardRuleSnapshot>> = HashMap::new();
-        for manager in self.manager_entries() {
-            let snapshots = manager.list_forward_snapshots();
-            if snapshots.is_empty() {
+        for manager in self.manager_handles() {
+            let snapshots = manager.unsorted_snapshots();
+            let Some(first) = snapshots.first() else {
                 continue;
-            }
-            let connection_id = manager.ssh_connection_handle().connection_id().to_owned();
+            };
+            let connection_id = first.connection_id.clone();
             by_connection
                 .entry(connection_id)
                 .or_default()
@@ -758,6 +816,14 @@ mod tests {
             .await;
 
         assert!(!Arc::ptr_eq(&manager, &restored));
+        assert!(matches!(
+            manager
+                .create_forward(ForwardRule::dynamic("127.0.0.1", 0))
+                .await,
+            Err(ForwardingError::ConnectionFailed(_))
+        ));
+        manager.stop_all().await;
+        assert!(Arc::ptr_eq(&registry.get("node:a").unwrap(), &restored));
         assert_eq!(
             restored.ssh_connection_handle().connection_id(),
             second_connection_id

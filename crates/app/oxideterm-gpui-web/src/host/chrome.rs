@@ -23,11 +23,11 @@ pub(super) fn glyph(icon: LucideIcon, size: f32, color: u32) -> AnyElement {
 
 impl Workspace {
     pub(crate) fn chrome_divider(&self) -> Rgba {
-        self.divider(0x66)
+        self.divider(0x45)
     }
     pub(super) fn divider(&self, opaque: u32) -> Rgba {
         let alpha = if self.wallpaper.is_some() {
-            opaque.min(0x26)
+            opaque.min(0x20)
         } else {
             opaque
         };
@@ -68,8 +68,7 @@ impl Workspace {
         let tokens = self.tokens;
         let owner = cx.weak_entity();
         let accessible = activate.clone();
-        button
-            .id(id)
+        oxideterm_gpui_ui::button::button_press_feedback(button.id(id), false)
             .flex_none()
             .role(Role::Button)
             .aria_label(label.clone())
@@ -88,6 +87,7 @@ impl Workspace {
         &self,
         window: &Window,
         env: &ShellEnvironment,
+        center_tabs: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = &self.tokens;
@@ -125,6 +125,12 @@ impl Workspace {
                 }))
             });
 
+        let center_tabs_leading_align = (center_tabs.is_some()
+            && !env.swap_sidebars
+            && !env.zen_mode
+            && !self.rails.left.collapsed()
+            && !self.rails.left.floating())
+        .then(|| self.rails.left.occupied_width(t) + oxideterm_gpui_shell::MODERN_SHEET_GUTTER);
         WorkspaceTitlebar {
             style: TitlebarStyle::new(t),
             background: self.chrome_fill(t.ui.shell_bg()),
@@ -136,8 +142,15 @@ impl Workspace {
             right_controls: None,
             left_fill: status.into_any_element(),
             right_fill: div().flex_1().into_any_element(),
+            center_tabs,
+            center_tabs_leading_align,
             background_tasks: None,
-            sidebar_controls: self.rails.titlebar_controls(TitlebarStyle::new(t), env, cx),
+            floating_toggle: Some(self.rails.titlebar_floating_button(
+                TitlebarStyle::new(t),
+                env,
+                cx,
+            )),
+            sidebar_toggles: self.rails.titlebar_toggles(TitlebarStyle::new(t), env, cx),
         }
         .render(
             t,

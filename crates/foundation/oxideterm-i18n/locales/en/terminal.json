@@ -1,5 +1,18 @@
 {
   "terminal": {
+    "transport_input_full": "Input not sent. Wait for the queue to drain or send a smaller block.",
+    "toolbar_customize": {
+      "restore_defaults": "Restore defaults",
+      "sender_toggle": "Command bar toggle",
+      "sender_expand": "Command sender panel",
+      "directory": "Working directory",
+      "git": "Git status",
+      "project": "Project tasks",
+      "latency": "SSH latency",
+      "search": "Search"
+    },
+    "function_key_confirm": "Send the program’s definition for this function key? It may run commands immediately.",
+    "function_key_send": "Send once",
     "demo_shell_welcome": "Browser demo shell. Type help to list commands.",
     "ssh_latency": {
       "measured": "SSH round-trip time: {{millis}} ms, including network and server response. Updated {{seconds}} s ago.",
@@ -55,6 +68,7 @@
       "hide_controls": "Hide controls"
     },
     "autosuggest": {
+      "matches_one": "{{count}} match",
       "matches": "{{count}} matches",
       "navigation_hint": "{{select}} select · {{run}} run · Click fill",
       "dismiss_hint": "{{dismiss}} close · {{remove}} remove"
@@ -230,6 +244,7 @@
       "select_command": "Select command",
       "collapse_output": "Collapse output",
       "expand_output": "Expand output",
+      "folded_output_one": "{{count}} output line collapsed",
       "folded_output": "{{count}} output lines collapsed",
       "folded_exit_code": "Exit code {{code}}",
       "previous_command": "Previous command",
@@ -289,6 +304,11 @@
       "line_ending_none": "Raw"
     },
     "recording": {
+      "interrupted": "Recording interrupted or unavailable",
+      "pending": "Recording kept until you quit. Save it from the recording menu.",
+      "retry_save": "Save pending recording",
+      "discard_pending": "Discard pending recording",
+      "read_failed": "Could not read recording",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -330,7 +350,31 @@
       "open_failed": "Could not open the session log",
       "save_output_to_file": "Save output to file...",
       "output_saved": "Terminal output saved",
-      "output_save_failed": "Failed to save terminal output"
+      "output_save_failed": "Failed to save terminal output",
+      "browse_logs": "Browse Logs...",
+      "manager_title": "Terminal Logs",
+      "manager_count_one": "{{count}} file",
+      "manager_count": "{{count}} files",
+      "empty_title": "No terminal logs yet",
+      "empty_desc": "Start session logging from the terminal capture menu to record output here.",
+      "select_prompt": "Select a log file to inspect",
+      "loading": "Loading...",
+      "read_failed": "Could not read the selected log file",
+      "list_failed": "Could not list the session log folder",
+      "mode_ansi": "Terminal",
+      "mode_plain": "Plain Text",
+      "copy": "Copy",
+      "copy_selection": "Copy Selection",
+      "copied": "Copied to clipboard",
+      "open_external": "Open Externally",
+      "refresh": "Refresh",
+      "close": "Close",
+      "chunk_range": "Chunk {{current}} / {{total}}",
+      "chunk_first": "Start",
+      "chunk_prev": "Prev",
+      "chunk_next": "Next",
+      "chunk_tail": "End",
+      "empty_file": "This log file is empty."
     },
     "highlight_override": {
       "title": "Highlighting",
@@ -439,6 +483,7 @@
       "manage": "Manage",
       "import": "Import Quick Commands",
       "export": "Export Quick Commands",
+      "import_success_one": "Imported {{count}} Quick Command",
       "import_success": "Imported {{count}} Quick Commands",
       "import_failed": "Quick Commands could not be imported.",
       "export_success": "Quick Commands exported",
@@ -602,6 +647,8 @@
       "group_staged": "Staged",
       "group_modified": "Changes",
       "group_untracked": "Untracked",
+      "loading_status": "Checking Git status…",
+      "status_failed": "Could not read the full Git status.",
       "clean_title": "Working tree clean",
       "clean_description": "No local changes in this repository.",
       "path_action_stage": "Stage",
@@ -672,7 +719,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Pure Shell installs no agent. Using an agent installs or reuses ~/.oxideterm/oxideterm-agent in the selected environment.",
       "sftp_unavailable": "SFTP is unavailable. Choose SSH.",
-      "ssh_unavailable": "SSH file access failed. Check the environment; if interactive login is required, complete it in a terminal, then right-click that terminal and choose Convert to IDE.",
+      "ssh_unavailable": "SSH file access failed",
+      "ssh_probe_failed": "SSH command channel unavailable. Reconnect to the server.",
+      "ssh_login_hint": "If interactive login is required, sign in using a terminal, then right-click that terminal and choose Convert to IDE.",
       "ssh_shell": "SSH (shell channel)",
       "agent_installing": "Installing agent: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Starting agent…"
@@ -749,7 +798,11 @@
       "section_rules": "Rules",
       "timestamps": "Line timestamps",
       "long_line": "Long-line view",
-      "back": "Back"
+      "back": "Back",
+      "emulation_submenu": "Terminal mode",
+      "emulation_live_section": "Local emulation (live)",
+      "term_reconnect_section": "TERM (next reconnect)",
+      "term_reconnect_apply": "Reconnect to apply TERM"
     },
     "encoding_hint": {
       "detected": "Non-UTF-8 output detected"

@@ -86,68 +86,64 @@ impl HostToolsDialogs {
                 .child(self.i18n.t("sidebar.host_container.captures.loading"))
                 .into_any_element()
         } else if let Some(error) = dialog.error.as_ref() {
-            div()
-                .p_4()
-                .text_color(rgb(MONITOR_RED))
-                .child(error.clone())
-                .into_any_element()
+            self.host_tools.update(cx, |tools, cx| {
+                tools.render_dialog_failure(error.clone(), &self.tokens, &self.i18n, cx)
+            })
         } else {
-            let mut lines = div()
+            let output = dialog.output.unwrap_or_default();
+            let mut content = div()
+                .size_full()
                 .p_3()
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
                 .font_family(mono_font_family.clone())
                 .text_size(px(self.tokens.metrics.ui_text_2xs))
                 .text_color(rgb(theme.text));
-            let mut rendered_lines = 0;
-            let mut omitted_lines = 0;
-            if let Some(output) = dialog.output.as_deref() {
-                // One element per line: a newline-heavy capture would otherwise
-                // build millions of nodes inside the output cap.
-                const MAX_RENDERED_LINES: usize = 4000;
-                for (index, line) in output.lines().enumerate() {
-                    if rendered_lines >= MAX_RENDERED_LINES {
-                        omitted_lines = output.lines().count().saturating_sub(MAX_RENDERED_LINES);
-                        break;
-                    }
-                    // Inspect/log output can embed secrets; lines stay bounded,
-                    // non-wrapping rows and never reach notices.
-                    let display_line = if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.chars().take(512).collect::<String>()
-                    };
-                    lines = lines.child(
-                        div()
-                            .id(("host-container-capture-line", index))
-                            .flex_none()
-                            .child(self.window.selection(
-                                text_group_id,
-                                "host-container-capture-line",
-                                index,
-                                display_line,
-                                theme.text,
-                                Some(mono_font_family.clone()),
-                                cx,
-                            )),
-                    );
-                    rendered_lines += 1;
-                }
-            }
-            if rendered_lines == 0 {
-                lines =
-                    lines.child(div().child(self.i18n.t("sidebar.host_container.captures.empty")));
-            } else if omitted_lines > 0 {
-                lines = lines.child(
-                    div().flex_none().text_color(rgb(theme.text_muted)).child(
-                        self.i18n
-                            .t("sidebar.host_container.captures.truncated")
-                            .replace("{{count}}", &omitted_lines.to_string()),
-                    ),
+            if output.truncated {
+                content = content.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.warning))
+                        .child(self.i18n.t("profiler.probe.output_limit")),
                 );
             }
-            lines.into_any_element()
+            if output.len() == 0 {
+                content
+                    .child(self.i18n.t("sidebar.host_container.captures.empty"))
+                    .into_any_element()
+            } else {
+                let view = cx.entity();
+                let widest = output.widest;
+                let list = gpui::uniform_list(
+                    "host-container-capture-lines",
+                    output.len(),
+                    move |range, _, cx| {
+                        view.update(cx, |view, cx| {
+                            range
+                                .map(|index| {
+                                    div()
+                                        .id(("host-container-capture-line", index))
+                                        .whitespace_nowrap()
+                                        .child(view.window.selection(
+                                            text_group_id,
+                                            "host-container-capture-line",
+                                            index,
+                                            output.line(index),
+                                            theme.text,
+                                            Some(mono_font_family.clone()),
+                                            cx,
+                                        ))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    },
+                )
+                .with_width_from_item(Some(widest))
+                .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&dialog.scroll_handle)
+                .size_full();
+                content.child(list).into_any_element()
+            }
         };
 
         Some(
@@ -176,91 +172,94 @@ impl HostToolsDialogs {
                         });
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(
-                    oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
-                        .relative()
-                        .w(px(dialog_width))
-                        .max_h(px(dialog_height + 96.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(rgb(theme.border))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(self.tokens.metrics.ui_text_sm))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(theme.text))
-                                        .child(dialog.title.clone()),
-                                )
-                                .child(host_tools_tooltip_icon_button(
-                                    &self.tokens,
-                                    "lucide/x.svg",
-                                    14.0,
-                                    rgb(theme.text_muted),
-                                    IconButtonOptions {
-                                        size: 24.0,
-                                        has_background: true,
-                                        background: Some(rgb(theme.bg_hover)),
-                                        hover_background: Some(rgb(theme.bg_panel)),
-                                        idle_opacity: 1.0,
-                                        ..IconButtonOptions::compact(24.0)
-                                    },
-                                    self.i18n.t("sidebar.host_container.captures.close"),
-                                    "host-container-capture-close",
-                                    true,
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.host_tools.update(cx, |host_tools, cx| {
-                                            host_tools.dismiss_container_text_dialog(cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("host-container-capture-scroll")
-                                .h(px(dialog_height))
-                                .overflow_y_scroll()
-                                .track_scroll(&dialog.scroll_handle)
-                                .vertical_scrollbar(&dialog.scroll_handle)
-                                .overflow_x_scroll()
-                                .child(content),
-                        )
-                        .child(
-                            // Invisible corner hotzone: drag resizes, double
-                            // click restores the default size.
-                            div()
-                                .id("host-container-capture-resize")
-                                .absolute()
-                                .right(px(2.0))
-                                .bottom(px(2.0))
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .border_r_2()
-                                .border_b_2()
-                                .border_color(rgba((theme.text_muted << 8) | 0x66))
-                                .cursor(CursorStyle::ResizeUpLeftDownRight)
-                                .occlude()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                        this.host_tools.update(cx, |host_tools, cx| {
-                                            host_tools
-                                                .start_container_text_dialog_resize(event, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        ),
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "host-container-text-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(
+                        oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
+                            .relative()
+                            .w(px(dialog_width))
+                            .max_h(px(dialog_height + 96.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(rgb(theme.border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(self.tokens.metrics.ui_text_sm))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text))
+                                            .child(dialog.title.clone()),
+                                    )
+                                    .child(host_tools_tooltip_icon_button(
+                                        &self.tokens,
+                                        "lucide/x.svg",
+                                        14.0,
+                                        rgb(theme.text_muted),
+                                        IconButtonOptions {
+                                            size: 24.0,
+                                            has_background: true,
+                                            background: Some(rgb(theme.bg_hover)),
+                                            hover_background: Some(rgb(theme.bg_panel)),
+                                            idle_opacity: 1.0,
+                                            ..IconButtonOptions::compact(24.0)
+                                        },
+                                        self.i18n.t("sidebar.host_container.captures.close"),
+                                        "host-container-capture-close",
+                                        true,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.host_tools.update(cx, |host_tools, cx| {
+                                                host_tools.dismiss_container_text_dialog(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("host-container-capture-scroll")
+                                    .h(px(dialog_height))
+                                    .vertical_scrollbar(
+                                        &dialog.scroll_handle.0.borrow().base_handle,
+                                    )
+                                    .child(content),
+                            )
+                            .child(
+                                // Invisible corner hotzone: drag resizes, double
+                                // click restores the default size.
+                                div()
+                                    .id("host-container-capture-resize")
+                                    .absolute()
+                                    .right(px(2.0))
+                                    .bottom(px(2.0))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .border_r_2()
+                                    .border_b_2()
+                                    .border_color(rgba((theme.text_muted << 8) | 0x66))
+                                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                                    .occlude()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                            this.host_tools.update(cx, |host_tools, cx| {
+                                                host_tools
+                                                    .start_container_text_dialog_resize(event, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            ),
+                    ),
                 ))
                 .into_any_element(),
         )
@@ -464,9 +463,12 @@ impl HostToolsDialogs {
                         cx.stop_propagation();
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(
-                    oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
-                        .w(px(560.0))
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "host-container-input-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(
+                        oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
+                            .w(px(560.0))
                         .child(
                             div()
                                 .px_4()
@@ -558,6 +560,7 @@ impl HostToolsDialogs {
                                 .child(cancel_action)
                                 .child(submit_action),
                         ),
+                    ),
                 ))
                 .into_any_element(),
         )

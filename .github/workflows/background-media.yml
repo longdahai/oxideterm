@@ -39,8 +39,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: macos-arm64, runner: macos-15 }
-          - { platform: macos-x64, runner: macos-15-intel }
+          - { platform: macos-arm64, runner: macos-26 }
+          - { platform: macos-x64, runner: macos-26-intel }
           - { platform: windows-x64, runner: windows-latest }
           - { platform: windows-arm64, runner: windows-11-arm }
           - { platform: linux-x64, runner: ubuntu-22.04 }
@@ -62,7 +62,8 @@ jobs:
         with:
           prefix-key: v1-rust
           key: background-media-${{ matrix.platform }}
-          cache-on-failure: true
+          # Avoid saving partial caches when cancel-in-progress or an early failure aborts the run.
+          cache-on-failure: false
       - name: Install Linux decoding dependencies
         if: steps.scope.outputs.rust == 'true' && runner.os == 'Linux'
         uses: ./.github/actions/install-linux-deps

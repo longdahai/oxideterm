@@ -74,10 +74,11 @@ impl CatalogView {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let (roots, children) = self.session_group_tree();
-        let mut group_set = HashSet::new();
-        collect_session_group_paths(&roots, &children, &mut group_set);
-        let mut groups = group_set.into_iter().collect::<Vec<_>>();
-        groups.sort_by_key(|group| group.to_lowercase());
+        let mut groups = roots
+            .iter()
+            .chain(children.values().flatten())
+            .collect::<Vec<_>>();
+        groups.sort_by_cached_key(|group| group.to_lowercase());
         let has_groups = !groups.is_empty();
         let (editor, group_name, editor_error, manager_error) = {
             let session_manager = self.session_manager.read(cx);
@@ -276,8 +277,11 @@ impl CatalogView {
                 cx.stop_propagation();
             }),
         )
-        .child(overlay_content_boundary(
-            material_surface(&self.tokens, div(), MaterialRole::Popover)
+        .child(oxideterm_gpui_ui::modal::dialog_enter(
+            &self.tokens,
+            "session-group-manager-dialog",
+            overlay_content_boundary(
+                material_surface(&self.tokens, div(), MaterialRole::Popover)
                 .w(px(460.0))
                 .flex()
                 .flex_col()
@@ -493,6 +497,7 @@ impl CatalogView {
                         ),
                     ))
                 }),
+            ),
         ));
 
         div()

@@ -1,5 +1,18 @@
 {
   "terminal": {
+    "transport_input_full": "Saisie non envoyée. Attendez que la file se vide ou envoyez des blocs plus petits.",
+    "toolbar_customize": {
+      "restore_defaults": "Rétablir par défaut",
+      "sender_toggle": "Barre de commandes",
+      "sender_expand": "Panneau d’envoi de commandes",
+      "directory": "Répertoire de travail",
+      "git": "État Git",
+      "project": "Tâches du projet",
+      "latency": "Latence SSH",
+      "search": "Recherche"
+    },
+    "function_key_confirm": "Envoyer la séquence définie par le programme pour cette touche de fonction ? Des commandes peuvent s’exécuter immédiatement.",
+    "function_key_send": "Envoyer une fois",
     "demo_shell_welcome": "Terminal de démonstration dans le navigateur. Tapez help pour afficher les commandes.",
     "ssh_latency": {
       "measured": "Temps aller-retour SSH : {{millis}} ms, réseau et réponse du serveur compris. Mis à jour il y a {{seconds}} s.",
@@ -55,6 +68,7 @@
       "hide_controls": "Masquer les commandes"
     },
     "autosuggest": {
+      "matches_one": "{{count}} résultat",
       "matches": "{{count}} résultats",
       "navigation_hint": "{{select}} sélectionner · {{run}} exécuter · Clic insérer",
       "dismiss_hint": "{{dismiss}} fermer · {{remove}} supprimer"
@@ -139,6 +153,7 @@
       "select_command": "Sélectionner la commande",
       "collapse_output": "Replier la sortie",
       "expand_output": "Déplier la sortie",
+      "folded_output_one": "{{count}} ligne de sortie repliée",
       "folded_output": "{{count}} lignes de sortie repliées",
       "folded_exit_code": "Code de sortie {{code}}",
       "previous_command": "Commande précédente",
@@ -198,15 +213,20 @@
       "line_ending_none": "Brut"
     },
     "recording": {
-      "started": "Terminal recording started",
-      "discarded": "Terminal recording discarded",
-      "saved": "Terminal recording saved",
-      "save_failed": "Failed to save terminal recording",
+      "interrupted": "Enregistrement interrompu ou indisponible",
+      "pending": "L’enregistrement reste disponible jusqu’à la fermeture de l’application. Sauvegardez-le depuis le menu d’enregistrement.",
+      "retry_save": "Sauvegarder l’enregistrement en attente",
+      "discard_pending": "Supprimer l’enregistrement en attente",
+      "read_failed": "Lecture de l’enregistrement impossible",
+      "started": "Enregistrement du terminal démarré",
+      "discarded": "Enregistrement du terminal supprimé",
+      "saved": "Enregistrement du terminal sauvegardé",
+      "save_failed": "Échec de la sauvegarde de l’enregistrement du terminal",
       "title": "Enregistrement du terminal",
       "open_cast": "Ouvrir un enregistrement du terminal",
-      "open_failed": "Could not open terminal recording",
-      "recording": "REC",
-      "paused": "Paused",
+      "open_failed": "Impossible d’ouvrir l’enregistrement du terminal",
+      "recording": "ENR",
+      "paused": "En pause",
       "start": "Enregistrer la session",
       "stop": "Arrêter l'enregistrement",
       "pause": "Pause",
@@ -214,10 +234,10 @@
       "discard": "Abandonner",
       "show_timestamps": "Afficher les horodatages",
       "hide_timestamps": "Masquer les horodatages",
-      "search_placeholder": "Search recording...",
-      "matches": "matches",
-      "search_no_results": "No results",
-      "player_empty": "No playback output yet"
+      "search_placeholder": "Rechercher dans l’enregistrement...",
+      "matches": "correspondances",
+      "search_no_results": "Aucun résultat",
+      "player_empty": "Aucune sortie de lecture pour le moment"
     },
     "session_log": {
       "select_directory": "Choisir le dossier des journaux de session",
@@ -239,7 +259,31 @@
       "open_failed": "Impossible d’ouvrir le journal de session",
       "save_output_to_file": "Enregistrer la sortie dans un fichier...",
       "output_saved": "Sortie du terminal enregistrée",
-      "output_save_failed": "Impossible d'enregistrer la sortie du terminal"
+      "output_save_failed": "Impossible d'enregistrer la sortie du terminal",
+      "browse_logs": "Parcourir les journaux...",
+      "manager_title": "Journaux du terminal",
+      "manager_count_one": "{{count}} fichier",
+      "manager_count": "{{count}} fichiers",
+      "empty_title": "Aucun journal de terminal",
+      "empty_desc": "Démarrez la journalisation de session depuis le menu de capture pour afficher les fichiers ici.",
+      "select_prompt": "Sélectionnez un fichier journal à consulter",
+      "loading": "Chargement...",
+      "read_failed": "Impossible de lire le fichier journal sélectionné",
+      "list_failed": "Impossible de lister le dossier des journaux",
+      "mode_ansi": "Terminal",
+      "mode_plain": "Texte brut",
+      "copy": "Copier",
+      "copy_selection": "Copier la sélection",
+      "copied": "Copié dans le presse-papiers",
+      "open_external": "Ouvrir en externe",
+      "refresh": "Actualiser",
+      "close": "Fermer",
+      "chunk_range": "Bloc {{current}} / {{total}}",
+      "chunk_first": "Début",
+      "chunk_prev": "Précédent",
+      "chunk_next": "Suivant",
+      "chunk_tail": "Fin",
+      "empty_file": "Ce fichier journal est vide."
     },
     "highlight_override": {
       "title": "Surlignage",
@@ -303,7 +347,7 @@
       "local_shell": "Shell local",
       "remote_shell": "Shell distant",
       "all_targets": "Tout",
-      "recording": "REC",
+      "recording": "ENR",
       "source_runtime": "historique",
       "source_local_history": "local",
       "source_ai_ledger": "IA",
@@ -374,6 +418,7 @@
       "manage": "Gérer",
       "import": "Importer des commandes rapides",
       "export": "Exporter les commandes rapides",
+      "import_success_one": "{{count}} commande rapide importée",
       "import_success": "{{count}} commandes rapides importées",
       "import_failed": "Les commandes rapides n’ont pas pu être importées.",
       "export_success": "Commandes rapides exportées",
@@ -537,6 +582,8 @@
       "group_staged": "Indexés",
       "group_modified": "Non indexés",
       "group_untracked": "Non suivis",
+      "loading_status": "Vérification de l’état de Git…",
+      "status_failed": "Impossible de lire l’état complet de Git.",
       "clean_title": "Arbre de travail propre",
       "clean_description": "Ce dépôt ne contient aucune modification locale.",
       "path_action_stage": "Indexer",
@@ -672,7 +719,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Le Shell seul n’installe aucun agent. L’agent est installé ou réutilisé dans ~/.oxideterm/oxideterm-agent de l’environnement choisi.",
       "sftp_unavailable": "SFTP est indisponible. Choisissez SSH.",
-      "ssh_unavailable": "Échec de l’accès aux fichiers SSH. Vérifiez l’environnement. Si une connexion interactive est nécessaire, terminez-la dans un terminal, puis faites un clic droit sur celui-ci et choisissez « Convertir en IDE ».",
+      "ssh_unavailable": "Échec de l’accès aux fichiers par SSH",
+      "ssh_probe_failed": "Le canal de commandes SSH est indisponible. Reconnectez-vous au serveur.",
+      "ssh_login_hint": "Si une connexion interactive est nécessaire, connectez-vous dans un terminal, puis faites un clic droit sur ce terminal et choisissez « Convertir en IDE ».",
       "ssh_shell": "SSH (canal Shell)",
       "agent_installing": "Installation de l’agent : {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Démarrage de l’agent…"
@@ -749,7 +798,11 @@
       "section_rules": "Règles",
       "timestamps": "Horodatage par ligne",
       "long_line": "Vue lignes longues",
-      "back": "Retour"
+      "back": "Retour",
+      "emulation_submenu": "Mode du terminal",
+      "emulation_live_section": "Émulation locale (immédiate)",
+      "term_reconnect_section": "TERM (à la reconnexion)",
+      "term_reconnect_apply": "Reconnecter pour appliquer TERM"
     },
     "encoding_hint": {
       "detected": "Sortie non UTF-8 détectée"

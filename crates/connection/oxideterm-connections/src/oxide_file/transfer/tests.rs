@@ -472,6 +472,7 @@ mod tests {
             upstream_proxy: SavedUpstreamProxyPolicy::UseGlobal,
             proxy_command: None,
             options: ConnectionOptions {
+                ssh_config_auth: None,
                 ssh_tools: Default::default(),
                 host_tool_overrides: Default::default(),
                 totp_credential_id: None,
@@ -495,6 +496,7 @@ mod tests {
                 post_connect_command: None,
                 default_project_directory: None,
                 pre_connect_command: None,
+                disable_remote_env_detection: false,
                 terminal: ConnectionTerminalOptions::default(),
             },
             created_at: Utc::now(),

@@ -73,6 +73,14 @@ impl ConnectionFormState {
         let Some(form) = self.form.as_mut() else {
             return (FormKeyAction::NotHandled, false);
         };
+        // The saved FTP prompt has no other editable fields. Never let Tab
+        // move secret input into an invisible host or path field.
+        if form.ftp_login_prompt && key == "tab" {
+            form.field_focused = !form.empty_password;
+            form.focused_field = NewConnectionField::Password;
+            cx.notify();
+            return (FormKeyAction::Handled, form.field_focused);
+        }
         if !form.field_focused {
             return match key {
                 "escape" if form.transport_picker_open || form.appearance_popover_open => {
@@ -248,16 +256,11 @@ impl ConnectionFormState {
                 #[cfg(not(target_family = "wasm"))]
                 if form.transport == NewConnectionTransport::Ssh
                     && form.login_editor.enabled
-                    && form.active_drawer == Some(crate::form_state::ConnectionFormDrawer::Terminal)
+                    && form.active_drawer
+                        == Some(crate::form_state::ConnectionFormDrawer::LoginActions)
                 {
                     use NewConnectionField::*;
-                    let mut fields = vec![
-                        DefaultProjectDirectory,
-                        PreConnectCommand,
-                        PostConnectCommand,
-                        LoginTimeout,
-                        LoginExpect,
-                    ];
+                    let mut fields = vec![LoginTimeout, LoginExpect];
                     if form.login_editor.current().credential_id.is_none() {
                         fields.push(LoginText);
                     }

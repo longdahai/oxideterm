@@ -169,7 +169,7 @@ pub(super) fn write_measured_line(
     row: &mut crate::grid::Row<Cell>, start: usize, line: MeasuredLine<'_>, template: &Cell,
 ) {
     if line.wide_count == 0 && line.text().len() == line.cols && row.occupied_len() == start {
-        return row.write_fresh_ascii(start, line.text(), template);
+        return row.write_ascii(start, line.text(), template);
     }
     fn fill<C: SpanCell>(cells: &mut [C], line: MeasuredLine<'_>, template: &C) {
         let mut col = 0;
@@ -220,6 +220,18 @@ pub(super) fn write_mixed_prefix<const GRAPHEME: bool>(
                 if GRAPHEME { *last_width = width; }
                 used += written;
                 *chars = rest[len..].chars();
+                continue;
+            }
+            // Validated two-byte spacing letters cannot extend a cluster.
+            // Keep marks, controls and split glyphs on the normal boundary path.
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4 && (0xc3..=0xd9).contains(&bytes[0])
+                && (0xc3..=0xd9).contains(&bytes[2])
+                && let Some(count) = crate::unicode::narrow_pairs(bytes, cells.len() - used)
+            {
+                used += narrow(&mut cells[used..], template, &rest[..count * 2], false);
+                if GRAPHEME { *last_width = 1; }
+                *chars = rest[count * 2..].chars();
                 continue;
             }
             let c = chars.next().unwrap();

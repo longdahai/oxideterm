@@ -1,4 +1,4 @@
-use oxideterm_gpui_command_sender::toolbar::TERMINAL_COMMAND_TOOLBAR_HEIGHT;
+use oxideterm_gpui_command_sender::toolbar::TERMINAL_COMMAND_BAR_POPOVER_BOTTOM;
 
 use super::actions::TerminalBroadcastMenuPlacement;
 use super::ime::WorkspaceImeTarget;
@@ -24,7 +24,9 @@ mod sender;
 
 struct ToolWindow(gpui::WeakEntity<WorkspaceApp>);
 
-pub(in crate::workspace) use history::{SavedConsoleProfileKind, delete_saved_console_profile};
+pub(in crate::workspace) use history::{
+    SavedConsoleProfileKind, clear_saved_console_history, delete_saved_console_profile,
+};
 pub(in crate::workspace) const TERMINAL_SYNC_HEADER_HEIGHT: f32 = 26.0;
 pub(super) use oxideterm_gpui_terminal_tools::privilege::PrivilegeCredentialPicker;
 use oxideterm_gpui_terminal_tools::privilege::*;

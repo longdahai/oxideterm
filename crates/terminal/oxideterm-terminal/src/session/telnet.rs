@@ -1,5 +1,5 @@
 const TELNET_DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const TELNET_TERMINAL_TYPE: &[u8] = b"xterm-256color";
+const TELNET_DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
 const TELNET_COMMAND_IAC: u8 = 255;
 const TELNET_COMMAND_DONT: u8 = 254;
 const TELNET_COMMAND_DO: u8 = 253;
@@ -26,6 +26,7 @@ const TELNET_URI_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const TELNET_URI_PROMPT_TAIL_LIMIT: usize = 256;
 
 pub struct TelnetSession {
+    resume: Arc<tokio::sync::Notify>,
     shutdown_token: tokio_util::sync::CancellationToken,
     audit: Option<oxideterm_audit::AuditContext>,
     recording_sink: Option<oxideterm_audit::RecordingSink>,
@@ -41,7 +42,9 @@ pub struct TelnetSession {
     pending_events: Vec<TerminalEvent>,
     resize: TerminalResize,
     lifecycle: TerminalLifecycle,
-    runtime: Option<Runtime>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    input_budget: Arc<InputBudget>,
+    window_size: tokio::sync::watch::Sender<(u16, u16)>,
     command_tx: tokio::sync::mpsc::Sender<TelnetCommand>,
     title: Option<String>,
     engine: TerminalEngine,
@@ -52,6 +55,7 @@ pub struct TelnetSession {
     encoding: TerminalEncoding,
     output_decoder: TerminalOutputDecoder,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
     input_encoder: TerminalInputEncoder,
@@ -62,19 +66,14 @@ pub struct TelnetSession {
 }
 
 enum TelnetCommand {
-    Data(Vec<u8>),
+    Data(TransportInput),
     Observed {
-        bytes: zeroize::Zeroizing<Vec<u8>>,
+        bytes: TransportInput,
         claim: Box<dyn FnOnce(u64, &mut dyn FnMut() -> bool) -> bool + Send>,
         cancelled: tokio_util::sync::CancellationToken,
         reply: tokio::sync::oneshot::Sender<ObservedInputOutcome>,
     },
     Control(TelnetControlCommand),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
-    Close,
 }
 
 #[derive(Debug)]
@@ -90,73 +89,143 @@ enum TelnetWorkerEvent {
 struct TelnetCodec {
     cols: u16,
     rows: u16,
+    term_type: String,
+    state: TelnetParse,
+    local: [bool; 256],
+    remote: [bool; 256],
+    sub: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TelnetParse {
+    #[default]
+    Data,
+    Iac,
+    Option(u8),
+    Sub,
+    SubIac,
+    Discard,
+    DiscardIac,
 }
 
 impl TelnetCodec {
+    #[cfg(test)]
     fn new(cols: u16, rows: u16) -> Self {
-        Self { cols, rows }
+        Self::with_terminal_type(cols, rows, None)
     }
 
-    fn set_window_size(&mut self, cols: u16, rows: u16) {
-        self.cols = cols.max(2);
-        self.rows = rows.max(2);
+    fn with_terminal_type(cols: u16, rows: u16, term_type: Option<&str>) -> Self {
+        let term = term_type
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
+            })
+            .unwrap_or(TELNET_DEFAULT_TERMINAL_TYPE)
+            .to_owned();
+        Self {
+            cols,
+            rows,
+            term_type: term,
+            state: TelnetParse::Data,
+            local: [false; 256],
+            remote: [false; 256],
+            sub: Vec::new(),
+        }
     }
 
-    fn filter_server_bytes(&self, bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let mut data = Vec::with_capacity(bytes.len());
+    fn set_window_size(&mut self, cols: u16, rows: u16) -> Option<Vec<u8>> {
+        let size = (cols.max(2), rows.max(2));
+        if (self.cols, self.rows) == size {
+            return None;
+        }
+        (self.cols, self.rows) = size;
+        self.local[TELNET_OPTION_NAWS as usize].then(|| self.naws_message())
+    }
+
+    // Compact the read buffer in place. A TCP read never defines a protocol boundary.
+    fn filter_server_bytes(&mut self, bytes: &mut [u8]) -> (usize, Vec<Vec<u8>>) {
+        use TelnetParse::*;
         let mut responses = Vec::new();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] != TELNET_COMMAND_IAC {
-                data.push(bytes[index]);
-                index += 1;
-                continue;
+        let (mut src, mut dst) = (0, 0);
+        while src < bytes.len() {
+            if self.state == Data {
+                let n =
+                    memchr::memchr(TELNET_COMMAND_IAC, &bytes[src..]).unwrap_or(bytes.len() - src);
+                if dst != src {
+                    bytes.copy_within(src..src + n, dst);
+                }
+                src += n;
+                dst += n;
+                if src == bytes.len() {
+                    break;
+                }
             }
-
-            index += 1;
-            let Some(command) = bytes.get(index).copied() else {
-                break;
-            };
-            index += 1;
-            match command {
-                TELNET_COMMAND_IAC => data.push(TELNET_COMMAND_IAC),
-                TELNET_COMMAND_DO | TELNET_COMMAND_DONT | TELNET_COMMAND_WILL
-                | TELNET_COMMAND_WONT => {
-                    let Some(option) = bytes.get(index).copied() else {
-                        break;
-                    };
-                    index += 1;
+            let b = bytes[src];
+            src += 1;
+            self.state = match (self.state, b) {
+                (Data, _) => Iac,
+                (Iac, TELNET_COMMAND_IAC) => {
+                    bytes[dst] = b;
+                    dst += 1;
+                    Data
+                }
+                (
+                    Iac,
+                    TELNET_COMMAND_DO | TELNET_COMMAND_DONT | TELNET_COMMAND_WILL
+                    | TELNET_COMMAND_WONT,
+                ) => Option(b),
+                (Iac, TELNET_COMMAND_SB) => {
+                    self.sub.clear();
+                    Sub
+                }
+                (Iac, _) => Data,
+                (Option(command), option) => {
                     responses.extend(self.negotiation_responses(command, option));
+                    Data
                 }
-                TELNET_COMMAND_SB => {
-                    let start = index;
-                    while index + 1 < bytes.len()
-                        && !(bytes[index] == TELNET_COMMAND_IAC
-                            && bytes[index + 1] == TELNET_COMMAND_SE)
-                    {
-                        index += 1;
-                    }
-                    let subnegotiation = &bytes[start..index.min(bytes.len())];
-                    responses.extend(self.subnegotiation_responses(subnegotiation));
-                    if index + 1 < bytes.len() {
-                        index += 2;
+                (Sub, TELNET_COMMAND_IAC) => SubIac,
+                (SubIac, TELNET_COMMAND_SE) => {
+                    responses.extend(self.subnegotiation_responses(&self.sub));
+                    self.sub.clear();
+                    Data
+                }
+                (Sub, _) | (SubIac, TELNET_COMMAND_IAC) => {
+                    if self.sub.len() < 1024 {
+                        self.sub.push(b);
+                        Sub
+                    } else {
+                        self.sub.clear();
+                        Discard
                     }
                 }
-                _ => {}
-            }
+                (Discard, TELNET_COMMAND_IAC) => DiscardIac,
+                (DiscardIac, TELNET_COMMAND_SE) => Data,
+                (Discard, _) | (DiscardIac, _) | (SubIac, _) => Discard,
+            };
         }
-        (data, responses)
+        (dst, responses)
     }
 
-    fn encode_client_data(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut encoded = Vec::with_capacity(bytes.len());
-        for byte in bytes {
-            encoded.push(*byte);
-            if *byte == TELNET_COMMAND_IAC {
-                encoded.push(TELNET_COMMAND_IAC);
+    fn encode_client_data(bytes: &mut Vec<u8>) {
+        let Some(first) = memchr::memchr(TELNET_COMMAND_IAC, bytes) else {
+            return;
+        };
+        let old_len = bytes.len();
+        let extra = memchr::memchr_iter(TELNET_COMMAND_IAC, &bytes[first..]).count();
+        bytes.resize(old_len + extra, 0);
+        let mut dst = bytes.len();
+        for src in (first..old_len).rev() {
+            let b = bytes[src];
+            dst -= 1;
+            bytes[dst] = b;
+            if b == TELNET_COMMAND_IAC {
+                dst -= 1;
+                bytes[dst] = b;
             }
         }
-        encoded
     }
 
     fn naws_message(&self) -> Vec<u8> {
@@ -179,39 +248,37 @@ impl TelnetCodec {
         bytes
     }
 
-    fn negotiation_responses(&self, command: u8, option: u8) -> Vec<Vec<u8>> {
-        match command {
-            TELNET_COMMAND_DO => {
-                if matches!(
-                    option,
-                    TELNET_OPTION_BINARY
-                        | TELNET_OPTION_SUPPRESS_GO_AHEAD
-                        | TELNET_OPTION_TERMINAL_TYPE
-                        | TELNET_OPTION_NAWS
-                ) {
-                    let mut responses = vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_WILL, option]];
-                    if option == TELNET_OPTION_NAWS {
-                        responses.push(self.naws_message());
-                    }
-                    responses
-                } else {
-                    vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_WONT, option]]
-                }
-            }
-            TELNET_COMMAND_WILL => {
-                if matches!(
-                    option,
-                    TELNET_OPTION_BINARY | TELNET_OPTION_ECHO | TELNET_OPTION_SUPPRESS_GO_AHEAD
-                ) {
-                    vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_DO, option]]
-                } else {
-                    vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_DONT, option]]
-                }
-            }
-            TELNET_COMMAND_DONT => vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_WONT, option]],
-            TELNET_COMMAND_WONT => vec![vec![TELNET_COMMAND_IAC, TELNET_COMMAND_DONT, option]],
-            _ => Vec::new(),
+    fn negotiation_responses(&mut self, command: u8, option: u8) -> Vec<Vec<u8>> {
+        let local = matches!(command, TELNET_COMMAND_DO | TELNET_COMMAND_DONT);
+        let enabled = matches!(command, TELNET_COMMAND_DO | TELNET_COMMAND_WILL);
+        let supported = matches!(
+            option,
+            TELNET_OPTION_BINARY | TELNET_OPTION_SUPPRESS_GO_AHEAD
+        ) || if local {
+            matches!(option, TELNET_OPTION_TERMINAL_TYPE | TELNET_OPTION_NAWS)
+        } else {
+            option == TELNET_OPTION_ECHO
+        };
+        let state = if local {
+            &mut self.local
+        } else {
+            &mut self.remote
+        };
+        let old = std::mem::replace(&mut state[option as usize], enabled && supported);
+        if old == enabled {
+            return Vec::new();
         }
+        let reply = match (local, enabled && supported) {
+            (true, true) => TELNET_COMMAND_WILL,
+            (true, false) => TELNET_COMMAND_WONT,
+            (false, true) => TELNET_COMMAND_DO,
+            (false, false) => TELNET_COMMAND_DONT,
+        };
+        let mut replies = vec![vec![TELNET_COMMAND_IAC, reply, option]];
+        if local && enabled && option == TELNET_OPTION_NAWS {
+            replies.push(self.naws_message());
+        }
+        replies
     }
 
     fn subnegotiation_responses(&self, bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -224,7 +291,7 @@ impl TelnetCodec {
                 TELNET_OPTION_TERMINAL_TYPE,
                 TELNET_TERMINAL_TYPE_IS,
             ];
-            response.extend_from_slice(TELNET_TERMINAL_TYPE);
+            response.extend_from_slice(self.term_type.as_bytes());
             response.extend_from_slice(&[TELNET_COMMAND_IAC, TELNET_COMMAND_SE]);
             return vec![response];
         }
@@ -253,6 +320,10 @@ impl TelnetSession {
         };
         let (listener, event_rx) = local_event_channel();
         let recording_activity = listener.activity_sender();
+        let modem_activity = listener.activity_sender();
+        let input_budget = InputBudget::new(listener.activity_sender());
+        let (window_size, sizes) =
+            tokio::sync::watch::channel((resize.cols as u16, resize.rows as u16));
         let (worker_tx, worker_rx) = crate::backpressure::byte_bounded_channel_with_activity(
             crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES,
             listener.activity_sender(),
@@ -260,6 +331,7 @@ impl TelnetSession {
         let (command_tx, command_rx) = tokio::sync::mpsc::channel(256);
         let term_config = interactive_terminal_config(scrollback_lines);
         let term = Arc::new(FairMutex::new(Term::new(term_config, &size, listener)));
+        term.lock().set_terminal_name(config.term_type.as_deref());
         let connect_audit = Some(oxideterm_audit::AuditOperation::in_context(
             audit.as_ref(),
             oxideterm_audit::AuditCategory::Connection,
@@ -281,27 +353,34 @@ impl TelnetSession {
         let login =
             login.map(|credentials| (credentials, Arc::new(std::sync::atomic::AtomicU64::new(0))));
         let login_input_count = login.as_ref().map(|(_, count)| count.clone());
+        let resume = Arc::new(tokio::sync::Notify::new());
         let shutdown_token = tokio_util::sync::CancellationToken::new();
-        let runtime = Runtime::new().ok();
-        if let Some(runtime) = runtime.as_ref() {
+        let worker = if let Some(runtime) = ssh_worker::standalone_runtime() {
             let worker_config = config.clone();
-            runtime.spawn(run_telnet_worker(
-                worker_config,
-                login,
-                upstream_proxy,
-                encoding,
-                resize,
-                command_rx,
-                shutdown_token.clone(),
-                worker_tx,
-            ));
+            let network = resume.clone();
+            let stop = shutdown_token.clone();
+            let budget = input_budget.clone();
+            let ticket = oxideterm_workspace::shutdown::register();
+            Some(runtime.spawn(async move {
+                let _ticket = ticket;
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {},
+                    _ = run_telnet_worker(
+                        worker_config, login, upstream_proxy, encoding, resize, command_rx,
+                        network, sizes, budget, stop.clone(), worker_tx,
+                    ) => {},
+                }
+            }))
         } else {
             let _ = worker_tx.send_control(TelnetWorkerEvent::Failed(
                 "failed to initialize Telnet runtime".to_string(),
             ));
-        }
+            None
+        };
 
         Self {
+            resume,
             shutdown_token,
             audit,
             recording_sink,
@@ -317,7 +396,9 @@ impl TelnetSession {
             pending_events: Vec::new(),
             resize,
             lifecycle: TerminalLifecycle::Running,
-            runtime,
+            worker,
+            input_budget,
+            window_size,
             command_tx,
             title: None,
             engine: TerminalEngine::new(graphics_options),
@@ -328,12 +409,13 @@ impl TelnetSession {
             encoding,
             output_decoder: TerminalOutputDecoder::new(encoding),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(encoding),
             line_ending_ingress: LineEndingIngress::default(),
             encoding_detector: EncodingMismatchDetector::new(encoding),
-            modem_consumer: ModemConsumer::new(),
+            modem_consumer: ModemConsumer::with_wake(Arc::new(move || modem_activity.notify())),
             shell_integration: TerminalShellIntegration::default(),
         }
     }
@@ -424,7 +506,9 @@ impl TelnetSession {
             if self.lifecycle.is_running()
                 && matches!(
                     event.value(),
-                    TelnetWorkerEvent::Failed(_) | TelnetWorkerEvent::Closed | TelnetWorkerEvent::Eof
+                    TelnetWorkerEvent::Failed(_)
+                        | TelnetWorkerEvent::Closed
+                        | TelnetWorkerEvent::Eof
                 )
             {
                 self.finish_display();
@@ -513,15 +597,18 @@ impl TelnetSession {
     }
 
     fn feed_transport_output(&mut self, bytes: &[u8]) {
-        let events = self.modem_consumer.process_server_output(bytes);
-        self.handle_modem_consumer_events(events);
+        if let Some(events) = self.modem_consumer.filter_output(bytes) {
+            self.handle_modem_consumer_events(events);
+        } else {
+            self.feed_plain_transport_output(bytes);
+        }
     }
 
     fn feed_plain_transport_output(&mut self, bytes: &[u8]) {
         // Preserve protocol bytes before optional plugin display transforms.
         let processed_output = self.process_terminal_output(bytes);
         let bytes = processed_output.as_ref();
-        for kind in self.magic_scan.scan(bytes) {
+        for kind in self.magic_scan.subscribed(self.output_capture.magic, bytes) {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
         self.advance_display(Input::Bytes(bytes));
@@ -536,6 +623,7 @@ impl TelnetSession {
             self.advance_display(Input::Flush);
         }
         self.engine.end_stream();
+        self.term.lock().finish_peer();
     }
 
     fn advance_display(&mut self, input: Input<'_>) {
@@ -551,19 +639,14 @@ impl TelnetSession {
             )),
             prompts: None,
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
-        .dispatch(
-            &mut self.engine,
-            &self.term,
-            self.resize,
-            input,
-            |output| {
-                if let Some(pending) = &mut self.recording_pending {
-                    pending.output(output);
-                }
-            },
-        );
+        .dispatch(&mut self.engine, &self.term, self.resize, input, |output| {
+            if let Some(pending) = &mut self.recording_pending {
+                pending.output(output);
+            }
+        });
         for response in protocol_responses {
             let _ = self.write_protocol_bytes(&response);
         }
@@ -575,9 +658,15 @@ impl TelnetSession {
         };
         let mut changed = false;
         while let Some(bytes) = transfer.take_server_write() {
-            let byte_len = bytes.len();
-            if self.write_protocol_bytes(&bytes).is_ok() {
-                transfer.complete_server_write(byte_len);
+            let slot = self.command_tx.try_reserve().or_else(|_| {
+                self.input_budget.wait_for_slot();
+                self.command_tx.try_reserve()
+            });
+            if let Ok(slot) = slot
+                && let Ok(mut data) = self.input_budget.copy(&bytes)
+            {
+                data.track(&transfer);
+                slot.send(TelnetCommand::Data(data));
                 changed = true;
             } else {
                 transfer.restore_server_write(bytes);
@@ -632,6 +721,7 @@ impl TelnetSession {
             &mut self.pending_events,
             bytes,
             self.output_capture,
+            &self.manual,
         );
     }
 
@@ -646,6 +736,20 @@ impl TelnetSession {
                 self.title = Some(self.title_text());
                 self.pending_events
                     .push(TerminalEvent::TitleChanged(self.title_text()));
+                false
+            }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events
+                    .push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
                 false
             }
             AlacEvent::Bell => {
@@ -666,6 +770,10 @@ impl TelnetSession {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -700,9 +808,16 @@ impl TelnetSession {
     }
 
     fn send_command(&mut self, command: TelnetCommand) -> Result<()> {
-        self.command_tx
-            .try_send(command)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
+        match self.command_tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+                self.input_budget.wait_for_slot();
+                self.command_tx
+                    .try_send(command)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+            }
+            Err(_) => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+        }
     }
 
     fn control_command_byte(command: TelnetControlCommand) -> u8 {
@@ -727,6 +842,9 @@ impl Drop for TelnetSession {
 }
 
 impl TerminalSessionBackend for TelnetSession {
+    fn console_connected(&self) -> bool {
+        self.connected
+    }
     fn automatic_input_count(&self) -> u64 {
         self.login_input_count
             .as_ref()
@@ -788,7 +906,11 @@ impl TerminalSessionBackend for TelnetSession {
     }
 
     fn pending_output_flush_delay(&self) -> Option<Duration> {
-        self.modem_consumer.pending_plain_output_delay().into_iter().chain(self.engine.sync_delay()).min()
+        self.modem_consumer
+            .pending_plain_output_delay()
+            .into_iter()
+            .chain(self.engine.sync_delay())
+            .min()
     }
 
     fn activity_receiver(&self) -> TerminalActivityReceiver {
@@ -868,7 +990,7 @@ impl TerminalSessionBackend for TelnetSession {
         });
         let (reply, receipt) = tokio::sync::oneshot::channel();
         self.send_command(TelnetCommand::Observed {
-            bytes: zeroize::Zeroizing::new(bytes),
+            bytes: self.input_budget.take(zeroize::Zeroizing::new(bytes))?,
             claim,
             cancelled,
             reply,
@@ -878,7 +1000,7 @@ impl TerminalSessionBackend for TelnetSession {
 
     fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if self.lifecycle.is_running() && !bytes.is_empty() {
-            self.send_command(TelnetCommand::Data(bytes.to_vec()))?;
+            self.send_command(TelnetCommand::Data(self.input_budget.copy(bytes)?))?;
         }
         Ok(())
     }
@@ -902,6 +1024,12 @@ impl TerminalSessionBackend for TelnetSession {
         self.write_input(&bytes)
     }
 
+    fn network_resumed(&mut self) {
+        if self.connected {
+            self.resume.notify_one();
+        }
+    }
+
     fn telnet_line_endings(&self) -> Option<TelnetLineEndings> {
         Some(self.config.line_endings)
     }
@@ -914,6 +1042,11 @@ impl TerminalSessionBackend for TelnetSession {
         Ok(())
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.engine
+            .set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         if self.palette == palette {
             return;
@@ -922,6 +1055,23 @@ impl TerminalSessionBackend for TelnetSession {
         // Unchanged rows still hold colors resolved from the old palette.
         self.term.lock().mark_fully_damaged();
         self.term.lock().notify_palette_changed();
+    }
+
+    fn function_key(
+        &self,
+        n: u8,
+        shift: bool,
+        alt: bool,
+    ) -> Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.term.lock().function_key(n, shift, alt)
+    }
+
+    fn set_legacy_keys(&mut self, keys: oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.term.lock().set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -943,6 +1093,14 @@ impl TerminalSessionBackend for TelnetSession {
         self.output_processor = processor;
         self.output_decoder.reset();
         self.encoding_detector.set_encoding(self.encoding);
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.manual.set(feed, self.resize.cols, self.resize.rows);
+        Ok(())
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -991,6 +1149,7 @@ impl TerminalSessionBackend for TelnetSession {
 
     fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let size = TerminalSize {
             cols: resize.cols,
@@ -1000,7 +1159,7 @@ impl TerminalSessionBackend for TelnetSession {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize(size);
+            term.resize_with_area(size, resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -1013,10 +1172,10 @@ impl TerminalSessionBackend for TelnetSession {
                 pending.resize(resize.cols as u16, resize.rows as u16);
             }
         }
-        let _ = self.send_command(TelnetCommand::Resize {
-            cols: resize.cols as u16,
-            rows: resize.rows as u16,
-        });
+        if grid_changed {
+            self.window_size
+                .send_replace((resize.cols as u16, resize.rows as u16));
+        }
         Ok(())
     }
 
@@ -1248,8 +1407,10 @@ impl TerminalSessionBackend for TelnetSession {
             }
             self.connected = false;
         }
-        let _ = self.send_command(TelnetCommand::Close);
-        self.runtime = None;
+        self.worker_rx.close();
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
         self.lifecycle = TerminalLifecycle::Closed;
     }
 }
@@ -1361,7 +1522,7 @@ fn login_line(value: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
     line
 }
 
-// A session can drop its private runtime while a short socket write is suspended.
+// Closing this session can cancel a short socket write before its final byte.
 struct PartialTelnetWrite(Option<tokio::sync::oneshot::Sender<ObservedInputOutcome>>);
 
 impl Drop for PartialTelnetWrite {
@@ -1372,34 +1533,20 @@ impl Drop for PartialTelnetWrite {
     }
 }
 
-async fn finish_observed_telnet_write(
+async fn observed_write_slice(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     bytes: &[u8],
-    mut offset: usize,
     cancelled: &tokio_util::sync::CancellationToken,
     shutdown: &tokio_util::sync::CancellationToken,
-    reply: tokio::sync::oneshot::Sender<ObservedInputOutcome>,
-) -> std::io::Result<()> {
-    let mut receipt = PartialTelnetWrite(Some(reply));
-    while offset < bytes.len() {
-        let result = tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => return Ok(()),
-            _ = shutdown.cancelled() => return Ok(()),
-            _ = receipt.0.as_mut().unwrap().closed() => return Ok(()),
-            result = writer.write(&bytes[offset..]) => result,
-        };
-        match result? {
-            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-            n => offset += n,
-        }
+    receipt: &mut PartialTelnetWrite,
+) -> std::io::Result<Option<usize>> {
+    tokio::select! {
+        biased;
+        _ = cancelled.cancelled() => Ok(None),
+        _ = shutdown.cancelled() => Ok(None),
+        _ = receipt.0.as_mut().unwrap().closed() => Ok(None),
+        result = writer.write(bytes) => result.map(Some),
     }
-    let _ = receipt
-        .0
-        .take()
-        .unwrap()
-        .send(ObservedInputOutcome::Accepted);
-    Ok(())
 }
 
 async fn run_telnet_worker(
@@ -1409,6 +1556,9 @@ async fn run_telnet_worker(
     encoding: TerminalEncoding,
     initial_resize: TerminalResize,
     mut command_rx: tokio::sync::mpsc::Receiver<TelnetCommand>,
+    network: Arc<tokio::sync::Notify>,
+    mut sizes: tokio::sync::watch::Receiver<(u16, u16)>,
+    input_budget: Arc<InputBudget>,
     shutdown_token: tokio_util::sync::CancellationToken,
     worker_tx: crate::backpressure::ByteBoundedSender<TelnetWorkerEvent>,
 ) {
@@ -1442,136 +1592,279 @@ async fn run_telnet_worker(
         }
     };
 
+    // Probe only after a network transition. Never inject Telnet input or
+    // keep a periodic heartbeat on an otherwise idle connection.
+    let probe_allowed = matches!(socket2::SockRef::from(&stream).keepalive(), Ok(false));
+    let mut probe_until = None;
     let _ = worker_tx.send_control(TelnetWorkerEvent::Connected);
     let (mut reader, mut writer) = stream.into_split();
-    let mut codec = TelnetCodec::new(initial_resize.cols as u16, initial_resize.rows as u16);
+    let mut codec = TelnetCodec::with_terminal_type(
+        initial_resize.cols as u16,
+        initial_resize.rows as u16,
+        config.term_type.as_deref(),
+    );
     let mut login = login.map(|(credentials, count)| {
         (
             TelnetLoginAutomation::new(encode_telnet_login(credentials, encoding)),
             count,
         )
     });
-    let login_timeout = tokio::time::sleep(TELNET_URI_LOGIN_TIMEOUT);
-    tokio::pin!(login_timeout);
-    let mut buffer = zeroize::Zeroizing::new(vec![0_u8; 8192]);
-    let mut pending_output: Option<std::pin::Pin<Box<_>>> = None;
-    let mut received_output = 0_u64;
-    loop {
+    let deadline = tokio::time::Instant::now() + TELNET_URI_LOGIN_TIMEOUT;
+    let timeout = tokio::time::sleep_until(deadline);
+    tokio::pin!(timeout);
+    let mut buffer = zeroize::Zeroizing::new(vec![0u8; 8192]);
+    let mut pending_output: Option<
+        futures_util::future::BoxFuture<'_, Result<(), TelnetWorkerEvent>>,
+    > = None;
+    let mut received_output = 0u64;
+    let mut reply_batch = None;
+    let mut login_line = None;
+    let mut pending: Option<TelnetWrite> = None;
+    let mut offset = 0;
+    let mut stalled = None;
+    let end = loop {
+        if pending.is_none() {
+            stalled = None;
+            pending = reply_batch
+                .take()
+                .map(TelnetWrite::Protocol)
+                .or_else(|| login_line.take().map(TelnetWrite::Login));
+            offset = 0;
+        }
+        // Keep at most one extra read of replies. A stalled data write must
+        // not prevent the peer from making progress in the other direction.
+        let can_read = pending_output.is_none()
+            && reply_batch.is_none()
+            && login_line.is_none()
+            && !matches!(pending, Some(TelnetWrite::Login(_)));
+        if pending.is_some() && stalled.is_none() {
+            stalled = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        }
         tokio::select! {
-            _ = shutdown_token.cancelled() => break,
-            sent = async {
-                match &mut pending_output {
-                    Some(send) => send.await,
-                    None => std::future::pending::<std::result::Result<(), TelnetWorkerEvent>>().await,
+            _ = async { tokio::time::sleep_until(stalled.unwrap()).await }, if stalled.is_some() => break TelnetWorkerEvent::Closed,
+            _ = network.notified(), if probe_allowed && probe_until.is_none() => {
+                let socket = socket2::SockRef::from(reader.as_ref());
+                let probe = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(5))
+                    .with_interval(Duration::from_secs(5));
+                if let Err(e) = socket.set_tcp_keepalive(&probe) {
+                    tracing::debug!(kind = ?e.kind(), "Telnet TCP probe unavailable");
+                    let _ = socket.set_keepalive(false);
+                } else {
+                    probe_until = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                 }
-            } => {
+            }
+            _ = async { tokio::time::sleep_until(probe_until.unwrap()).await }, if probe_until.is_some() => {
+                if let Err(e) = socket2::SockRef::from(reader.as_ref()).set_keepalive(false) {
+                    tracing::debug!(kind = ?e.kind(), "Telnet TCP probe cleanup failed");
+                }
+                probe_until = None;
+            }
+            _ = shutdown_token.cancelled() => return,
+            _ = &mut timeout, if login.is_some() => {
+                login = None;
+                login_line = None;
+                if matches!(pending, Some(TelnetWrite::Login(_))) {
+                    pending = None;
+                    // Never append ordinary input to a partially delivered secret.
+                    if offset > 0 {
+                        break TelnetWorkerEvent::Closed;
+                    }
+                }
+            }
+            sent = async { pending_output.as_mut().unwrap().await }, if pending_output.is_some() => {
                 pending_output = None;
-                if sent.is_err() { break; }
+                if sent.is_err() {
+                    return;
+                }
             }
-            read_result = reader.read(&mut buffer), if pending_output.is_none() => {
-                match read_result {
-                    Ok(0) => {
-                        let _ = worker_tx.send_control(TelnetWorkerEvent::Eof);
-                        break;
+            result = reader.read(&mut buffer), if can_read => {
+                let n = match result {
+                    Ok(0) => break TelnetWorkerEvent::Eof,
+                    Ok(n) => n,
+                    Err(e) => break TelnetWorkerEvent::Failed(e.to_string()),
+                };
+                let (len, mut responses) = codec.filter_server_bytes(&mut buffer[..n]);
+                reply_batch = match responses.len() {
+                    0 => None,
+                    1 => responses.pop(),
+                    _ => Some(responses.concat()),
+                };
+                if len != 0 {
+                    let data = &buffer[..len];
+                    if let Some((automation, _)) = &mut login
+                        && let Some(mut line) = automation.observe(data)
+                    {
+                        TelnetCodec::encode_client_data(&mut line);
+                        login_line = Some(line);
                     }
-                    Ok(read_count) => {
-                        let (data, responses) = codec.filter_server_bytes(&buffer[..read_count]);
-                        for response in responses {
-                            if writer.write_all(&response).await.is_err() {
-                                let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                                return;
-                            }
+                    received_output = received_output.wrapping_add(1);
+                    let event = TelnetWorkerEvent::Output(data.to_vec());
+                    match worker_tx.send_timeout(event, len, Duration::ZERO) {
+                        Ok(()) => {}
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(event)) => {
+                            pending_output = Some(Box::pin(worker_tx.send_async(event, len)));
                         }
-                        if let Some((automation, count)) = login.as_mut()
-                            && let Some(line) = automation.observe(&data)
-                        {
-                            let encoded = zeroize::Zeroizing::new(codec.encode_client_data(&line));
-                            if writer.write_all(&encoded).await.is_err() {
-                                let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                                return;
-                            }
-                            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if automation.complete() {
-                                login = None;
-                            }
-                        }
-                        if !data.is_empty() {
-                            received_output = received_output.wrapping_add(1);
-                            let data_len = data.len();
-                            pending_output = Some(Box::pin(worker_tx.send_async(
-                                TelnetWorkerEvent::Output(data), data_len,
-                            )));
-                        }
-                    }
-                    Err(error) => {
-                        let _ = worker_tx.send_control(TelnetWorkerEvent::Failed(error.to_string()));
-                        break;
+                        Err(_) => return,
                     }
                 }
             }
-            command = command_rx.recv() => {
+            changed = sizes.changed(), if pending.is_none() => {
+                if changed.is_err() {
+                    return;
+                }
+                let (cols, rows) = *sizes.borrow_and_update();
+                pending = codec.set_window_size(cols, rows).map(TelnetWrite::Protocol);
+            }
+            command = command_rx.recv(), if pending.is_none() => {
+                input_budget.resume();
                 match command {
-                    Some(TelnetCommand::Observed { bytes, claim, cancelled, reply }) => {
-                        use ObservedInputOutcome::Rejected;
-                        let encoded = zeroize::Zeroizing::new(codec.encode_client_data(&bytes));
+                    None => return,
+                    Some(TelnetCommand::Control(command)) => {
+                        pending = Some(TelnetWrite::Protocol(vec![
+                            TELNET_COMMAND_IAC,
+                            TelnetSession::control_command_byte(command),
+                        ]));
+                    }
+                    Some(TelnetCommand::Data(mut data)) => {
+                        TelnetCodec::encode_client_data(&mut data.bytes);
+                        pending = Some(TelnetWrite::Data(data));
+                    }
+                    Some(TelnetCommand::Observed {
+                        mut bytes,
+                        claim,
+                        cancelled,
+                        reply,
+                    }) => {
+                        TelnetCodec::encode_client_data(&mut bytes.bytes);
                         let mut first = Ok(0);
-                        if shutdown_token.is_cancelled() || reply.is_closed()
+                        if shutdown_token.is_cancelled()
+                            || reply.is_closed()
                             || !claim(received_output, &mut || {
-                                if shutdown_token.is_cancelled() || reply.is_closed() { return false; }
-                                first = writer.try_write(&encoded);
-                                matches!(first, Ok(n) if n > 0)
-                            }) {
-                            let _ = reply.send(Rejected);
+                                if shutdown_token.is_cancelled() || reply.is_closed() {
+                                    return false;
+                                }
+                                let len = bytes.bytes.len().min(transport_input::WRITE_SLICE);
+                                first = writer.try_write(&bytes.bytes[..len]);
+                                matches!(first,Ok(n) if n>0)
+                            })
+                        {
+                            let _ = reply.send(ObservedInputOutcome::Rejected);
                             continue;
                         }
-                        let failed = match first {
-                            Ok(0) => { let _ = reply.send(Rejected); false }
-                            Ok(n) => finish_observed_telnet_write(&mut writer, &encoded, n, &cancelled, &shutdown_token, reply).await.is_err(),
-                            Err(error) => {
-                                let _ = reply.send(Rejected);
-                                error.kind() != std::io::ErrorKind::WouldBlock
+                        match first {
+                            Ok(n) if n > 0 => {
+                                if n == bytes.bytes.len() {
+                                    let _ = reply.send(ObservedInputOutcome::Accepted);
+                                } else {
+                                    pending = Some(TelnetWrite::Observed(
+                                        bytes,
+                                        cancelled,
+                                        PartialTelnetWrite(Some(reply)),
+                                    ));
+                                    offset = n;
+                                }
                             }
-                        };
-                        if failed {
-                            let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                            break;
+                            other => {
+                                let _ = reply.send(ObservedInputOutcome::Rejected);
+                                if other.is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock)
+                                {
+                                    break TelnetWorkerEvent::Closed;
+                                }
+                            }
                         }
-                    }
-                    Some(TelnetCommand::Data(bytes)) => {
-                        let encoded = codec.encode_client_data(&bytes);
-                        if writer.write_all(&encoded).await.is_err() {
-                            let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                            break;
-                        }
-                    }
-                    Some(TelnetCommand::Control(command)) => {
-                        // Protocol controls must bypass normal data escaping so
-                        // the peer receives one IAC command rather than literal bytes.
-                        let bytes = [TELNET_COMMAND_IAC, TelnetSession::control_command_byte(command)];
-                        if writer.write_all(&bytes).await.is_err() {
-                            let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                            break;
-                        }
-                    }
-                    Some(TelnetCommand::Resize { cols, rows }) => {
-                        codec.set_window_size(cols, rows);
-                        if writer.write_all(&codec.naws_message()).await.is_err() {
-                            let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                            break;
-                        }
-                    }
-                    Some(TelnetCommand::Close) | None => {
-                        let _ = writer.shutdown().await;
-                        let _ = worker_tx.send_control(TelnetWorkerEvent::Closed);
-                        break;
                     }
                 }
             }
-            _ = &mut login_timeout, if login.is_some() => {
-                // URI credentials are one-shot runtime state and must not survive a stalled login.
-                login = None;
+            result = async {
+                pending.as_mut().unwrap().advance(&mut writer, offset, &shutdown_token, deadline).await
+            }, if pending.is_some() => {
+                match result {
+                    Ok(Some(0)) | Err(_) => break TelnetWorkerEvent::Closed,
+                    Ok(None) => {
+                        pending = None;
+                        continue;
+                    }
+                    Ok(Some(n)) => {
+                        offset += n;
+                        stalled = None;
+                    }
+                }
+                let current = pending.as_mut().unwrap();
+                if offset == current.bytes().len() {
+                    match current {
+                        TelnetWrite::Data(data) => data.delivered(),
+                        TelnetWrite::Login(_) => {
+                            if let Some((automation, count)) = &login {
+                                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if automation.complete() {
+                                    login = None;
+                                }
+                            }
+                        }
+                        TelnetWrite::Observed(_, _, receipt) => {
+                            let _ = receipt
+                                .0
+                                .take()
+                                .unwrap()
+                                .send(ObservedInputOutcome::Accepted);
+                        }
+                        _ => {}
+                    }
+                    pending = None;
+                }
             }
         }
+    };
+    let _ = worker_tx.send_control(end);
+}
+
+enum TelnetWrite {
+    Data(TransportInput),
+    Observed(
+        TransportInput,
+        tokio_util::sync::CancellationToken,
+        PartialTelnetWrite,
+    ),
+    Protocol(Vec<u8>),
+    Login(zeroize::Zeroizing<Vec<u8>>),
+}
+
+impl TelnetWrite {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Data(v) | Self::Observed(v, ..) => &v.bytes,
+            Self::Protocol(v) => v,
+            Self::Login(v) => v,
+        }
+    }
+
+    async fn advance(
+        &mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        offset: usize,
+        stop: &tokio_util::sync::CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> std::io::Result<Option<usize>> {
+        // Only a cancellation-safe single write is polled alongside the read half.
+        let end = self
+            .bytes()
+            .len()
+            .min(offset + transport_input::WRITE_SLICE);
+        if let Self::Observed(data, cancelled, receipt) = self {
+            return observed_write_slice(
+                writer,
+                &data.bytes[offset..end],
+                cancelled,
+                stop,
+                receipt,
+            )
+            .await;
+        }
+        if matches!(self, Self::Login(_)) && tokio::time::Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        writer.write(&self.bytes()[offset..end]).await.map(Some)
     }
 }
 
@@ -1616,13 +1909,13 @@ mod telnet_tests {
         let token = tokio_util::sync::CancellationToken::new();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let (reply, receipt) = tokio::sync::oneshot::channel();
-        let mut resume = Box::pin(finish_observed_telnet_write(
+        let mut pending = PartialTelnetWrite(Some(reply));
+        let mut resume = Box::pin(observed_write_slice(
             &mut writer,
-            input,
-            n,
+            &input[n..],
             &token,
             &shutdown,
-            reply,
+            &mut pending,
         ));
         tokio::select! {
             biased;
@@ -1630,7 +1923,8 @@ mod telnet_tests {
             _ = std::future::ready(()) => {}
         }
         token.cancel();
-        resume.await.unwrap();
+        assert_eq!(resume.await.unwrap(), None);
+        drop(pending);
         assert_eq!(
             receipt.await.unwrap(),
             ObservedInputOutcome::PartiallyDelivered
@@ -1650,6 +1944,7 @@ mod telnet_tests {
             TelnetSessionConfig {
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
                 host: "127.0.0.1".into(),
                 port,
             },
@@ -1794,6 +2089,7 @@ mod telnet_tests {
             TelnetSessionConfig {
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
                 host: "127.0.0.1".to_string(),
                 port,
             },
@@ -1961,6 +2257,7 @@ mod telnet_tests {
                 TelnetSessionConfig {
                     pre_connect_command: None,
                     line_endings: Default::default(),
+                    term_type: None,
                     host: "127.0.0.1".into(),
                     port,
                 },
@@ -2076,6 +2373,7 @@ mod telnet_tests {
             TelnetSessionConfig {
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
                 host: "127.0.0.1".to_string(),
                 port,
             },
@@ -2139,6 +2437,7 @@ mod telnet_tests {
             TelnetSessionConfig {
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
                 host: "127.0.0.1".to_string(),
                 port,
             },
@@ -2226,8 +2525,8 @@ mod telnet_tests {
 
     #[test]
     fn telnet_codec_filters_negotiation_and_answers_supported_options() {
-        let codec = TelnetCodec::new(80, 24);
-        let (data, responses) = codec.filter_server_bytes(&[
+        let mut codec = TelnetCodec::new(80, 24);
+        let mut wire = [
             b'h',
             TELNET_COMMAND_IAC,
             TELNET_COMMAND_DO,
@@ -2236,9 +2535,27 @@ mod telnet_tests {
             TELNET_COMMAND_WILL,
             TELNET_OPTION_ECHO,
             b'i',
-        ]);
-
+        ];
+        let mut data = Vec::new();
+        let mut responses = Vec::new();
+        for byte in wire.chunks_mut(1) {
+            let (n, replies) = codec.filter_server_bytes(byte);
+            data.extend_from_slice(&byte[..n]);
+            responses.extend(replies);
+        }
         assert_eq!(data, b"hi");
+        let mut duplicate = [255, 253, 31];
+        assert!(codec.filter_server_bytes(&mut duplicate).1.is_empty());
+        assert_eq!(
+            codec.set_window_size(255, 30),
+            Some(vec![255, 250, 31, 0, 255, 255, 0, 30, 255, 240])
+        );
+        assert_eq!(codec.set_window_size(255, 30), None);
+        assert_eq!(
+            codec.filter_server_bytes(&mut [255, 254, 31]).1,
+            vec![vec![255, 252, 31]]
+        );
+        assert_eq!(codec.set_window_size(80, 24), None);
         assert!(responses.contains(&vec![
             TELNET_COMMAND_IAC,
             TELNET_COMMAND_WILL,
@@ -2258,11 +2575,66 @@ mod telnet_tests {
 
     #[test]
     fn telnet_codec_escapes_client_iac_bytes() {
-        let codec = TelnetCodec::new(80, 24);
+        let mut wire = vec![b'a', TELNET_COMMAND_IAC, b'b'];
+        TelnetCodec::encode_client_data(&mut wire);
         assert_eq!(
-            codec.encode_client_data(&[b'a', TELNET_COMMAND_IAC, b'b']),
+            wire,
             vec![b'a', TELNET_COMMAND_IAC, TELNET_COMMAND_IAC, b'b']
         );
+        let mut codec = TelnetCodec::new(80, 24);
+        assert_eq!(codec.filter_server_bytes(&mut wire[..2]).0, 1);
+        assert_eq!(codec.filter_server_bytes(&mut wire[2..]).0, 2);
+        assert_eq!(&wire[2..], &[0xff, b'b']);
+    }
+
+    #[test]
+    fn telnet_codec_replies_with_configured_term_type_and_rejects_invalid() {
+        let ttype_send = [
+            TELNET_COMMAND_IAC,
+            TELNET_COMMAND_SB,
+            TELNET_OPTION_TERMINAL_TYPE,
+            TELNET_TERMINAL_TYPE_SEND,
+            TELNET_COMMAND_IAC,
+            TELNET_COMMAND_SE,
+        ];
+        let mut custom = TelnetCodec::with_terminal_type(80, 24, Some(" vt220 "));
+        let mut responses = Vec::new();
+        for byte in ttype_send {
+            let (n, replies) = custom.filter_server_bytes(&mut [byte]);
+            assert_eq!(n, 0);
+            responses.extend(replies);
+        }
+        let mut expected_custom = vec![
+            TELNET_COMMAND_IAC,
+            TELNET_COMMAND_SB,
+            TELNET_OPTION_TERMINAL_TYPE,
+            TELNET_TERMINAL_TYPE_IS,
+        ];
+        expected_custom.extend_from_slice(b"vt220");
+        expected_custom.extend_from_slice(&[TELNET_COMMAND_IAC, TELNET_COMMAND_SE]);
+        assert_eq!(responses, vec![expected_custom]);
+
+        // An oversized SB cannot leak into the display or become a valid TTYPE request.
+        assert_eq!(
+            custom.filter_server_bytes(&mut ttype_send[..4].to_vec()),
+            (0, vec![])
+        );
+        assert_eq!(custom.filter_server_bytes(&mut [b'x'; 2048]), (0, vec![]));
+        let mut tail = [0xff, 0xff, b'y', 0xff, 0xf0, b'o', b'k'];
+        assert_eq!(custom.filter_server_bytes(&mut tail), (2, vec![]));
+        assert_eq!(&tail[..2], b"ok");
+
+        let mut invalid = TelnetCodec::with_terminal_type(80, 24, Some("vt220 bad\r\n"));
+        let (_, fallback_responses) = invalid.filter_server_bytes(&mut ttype_send.clone());
+        let mut expected_default = vec![
+            TELNET_COMMAND_IAC,
+            TELNET_COMMAND_SB,
+            TELNET_OPTION_TERMINAL_TYPE,
+            TELNET_TERMINAL_TYPE_IS,
+        ];
+        expected_default.extend_from_slice(TELNET_DEFAULT_TERMINAL_TYPE.as_bytes());
+        expected_default.extend_from_slice(&[TELNET_COMMAND_IAC, TELNET_COMMAND_SE]);
+        assert_eq!(fallback_responses, vec![expected_default]);
     }
 
     #[test]

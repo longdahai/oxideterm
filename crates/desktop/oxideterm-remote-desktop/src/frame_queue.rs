@@ -5,9 +5,8 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use crate::{
@@ -19,10 +18,11 @@ const DEFAULT_MAX_EVENTS: usize = 256;
 // 64 MiB accommodates bursts of HiDPI/4K dirty regions without tripping spurious full-frame recovery.
 const DEFAULT_MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
 const MIN_RECYCLED_FRAME_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_POOLED_BYTES: usize = MAX_BASE_FRAME_BYTES;
+const MAX_POOLED_BUFFERS: usize = 4;
 const MAX_BASE_FRAME_BYTES: usize = RemoteDesktopSize::MAX_DIMENSION as usize
     * RemoteDesktopSize::MAX_DIMENSION as usize
     * RemoteDesktopFrameFormat::Rgba8.bytes_per_pixel();
-const FRAME_PRESENTATION_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemoteDesktopFrameQueuePush {
@@ -40,6 +40,7 @@ pub struct RemoteDesktopFrameDeliveryDecision {
 
 pub struct RemoteDesktopFrameQueue {
     frames: VecDeque<RemoteDesktopHelperEvent>,
+    presenting: std::vec::IntoIter<crate::RemoteDesktopFrameUpdate>,
     queued_dirty_bytes: usize,
     active_graphics_epoch: Option<u64>,
     surface_size: Option<RemoteDesktopSize>,
@@ -65,6 +66,7 @@ impl RemoteDesktopFrameQueue {
     pub fn with_limits(max_events: usize, max_dirty_bytes: usize) -> Self {
         Self {
             frames: VecDeque::new(),
+            presenting: Default::default(),
             queued_dirty_bytes: 0,
             active_graphics_epoch: None,
             surface_size: None,
@@ -75,13 +77,14 @@ impl RemoteDesktopFrameQueue {
     }
 
     pub fn push(&mut self, event: RemoteDesktopHelperEvent) -> RemoteDesktopFrameQueuePush {
-        self.push_recycling(event, &mut None)
+        self.push_recycling(event, &mut VecDeque::new(), false)
     }
 
     fn push_recycling(
         &mut self,
         event: RemoteDesktopHelperEvent,
-        displaced: &mut Option<Vec<u8>>,
+        displaced: &mut VecDeque<RemoteDesktopHelperEvent>,
+        defer_pixels: bool,
     ) -> RemoteDesktopFrameQueuePush {
         if let RemoteDesktopHelperEvent::FrameStreamReset { graphics_epoch } = &event {
             let graphics_epoch = *graphics_epoch;
@@ -93,7 +96,7 @@ impl RemoteDesktopFrameQueue {
             }
             // A reset starts a new graphics lineage while the currently
             // presented frame remains available until its replacement arrives.
-            self.frames.clear();
+            self.retire_pending(displaced);
             self.queued_dirty_bytes = 0;
             self.active_graphics_epoch = Some(graphics_epoch);
             self.base_state = BaseState::AfterReset;
@@ -108,6 +111,7 @@ impl RemoteDesktopFrameQueue {
                 .active_graphics_epoch
                 .is_some_and(|active_epoch| frame.graphics_epoch < active_epoch)
             {
+                displaced.push_back(event);
                 return RemoteDesktopFrameQueuePush::Discarded;
             }
             let event_bytes = frame_event_bytes(&event);
@@ -116,11 +120,7 @@ impl RemoteDesktopFrameQueue {
                 return RemoteDesktopFrameQueuePush::RecoveryRequired;
             }
             // Only an accepted replacement may take ownership of the queued base's pixels.
-            for old in self.frames.drain(..) {
-                if let RemoteDesktopHelperEvent::Frame { frame } = old {
-                    *displaced = Some(frame.bytes);
-                }
-            }
+            self.retire_pending(displaced);
             self.queued_dirty_bytes = 0;
             self.active_graphics_epoch = Some(frame.graphics_epoch);
             self.surface_size = Some(frame.size);
@@ -142,22 +142,28 @@ impl RemoteDesktopFrameQueue {
                 .active_graphics_epoch
                 .is_some_and(|epoch| delta.graphics_epoch < epoch)
             {
+                displaced.push_back(event);
                 return RemoteDesktopFrameQueuePush::Discarded;
             }
             let epoch_changed = self
                 .active_graphics_epoch
                 .is_some_and(|e| e != delta.graphics_epoch);
-            let changed = epoch_changed || self.surface_size.is_some_and(|s| s != delta.size);
+            let changed = epoch_changed
+                || self.surface_size.is_some_and(|s| s != delta.size)
+                || (self.surface_size.is_none() && event.has_draw_commands());
             self.active_graphics_epoch = Some(delta.graphics_epoch);
             self.surface_size = Some(delta.size);
             if changed || self.base_state != BaseState::Streaming {
                 if let Some(frame) = recovery_frame(event) {
-                    return self
-                        .push_recycling(RemoteDesktopHelperEvent::Frame { frame }, displaced);
+                    return self.push_recycling(
+                        RemoteDesktopHelperEvent::Frame { frame },
+                        displaced,
+                        defer_pixels,
+                    );
                 }
                 if changed {
                     if epoch_changed {
-                        self.frames.clear();
+                        self.retire_pending(displaced);
                         self.queued_dirty_bytes = 0;
                     }
                     self.base_state = BaseState::AfterReset;
@@ -166,25 +172,43 @@ impl RemoteDesktopFrameQueue {
             }
         }
 
-        if let Some(existing) = self.frames.back_mut() {
+        let incoming_bytes = frame_event_bytes(&event);
+        if defer_pixels || event.has_draw_commands() {
+            // Visible updates retain their original order and buffer ownership.
+            // Their total size is additive; never walk a growing tail here.
+            self.queued_dirty_bytes = self.queued_dirty_bytes.saturating_add(incoming_bytes);
+            match (self.frames.back_mut(), event) {
+                (
+                    Some(RemoteDesktopHelperEvent::FrameUpdateBatch { batch }),
+                    RemoteDesktopHelperEvent::FrameUpdateBatch { batch: next },
+                ) if batch.updates.len() + next.updates.len()
+                    <= REMOTE_DESKTOP_MAX_FRAME_UPDATE_BATCH_REGIONS
+                    && batch.updates[0].format == next.updates[0].format
+                    && !batch
+                        .updates
+                        .iter()
+                        .chain(&next.updates)
+                        .any(|u| u.draw.is_some()) =>
+                {
+                    batch.updates.extend(next.updates);
+                }
+                (_, incoming) => self.frames.push_back(incoming),
+            }
+        } else if let Some(existing) = self.frames.back_mut() {
+            let before = dirty_event_bytes(existing);
             if let Some(incoming) = merge_frame_event(existing, event) {
+                self.queued_dirty_bytes = self.queued_dirty_bytes.saturating_add(incoming_bytes);
                 self.frames.push_back(incoming);
+            } else {
+                self.queued_dirty_bytes = self
+                    .queued_dirty_bytes
+                    .saturating_sub(before)
+                    .saturating_add(dirty_event_bytes(existing));
             }
         } else {
+            self.queued_dirty_bytes = self.queued_dirty_bytes.saturating_add(incoming_bytes);
             self.frames.push_back(event);
         }
-        self.queued_dirty_bytes = self
-            .frames
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    RemoteDesktopHelperEvent::FrameUpdate { .. }
-                        | RemoteDesktopHelperEvent::FrameUpdateBatch { .. }
-                )
-            })
-            .map(frame_event_bytes)
-            .fold(0_usize, usize::saturating_add);
         if self.frames.len() <= self.max_events && self.queued_dirty_bytes <= self.max_dirty_bytes {
             return RemoteDesktopFrameQueuePush::Queued;
         }
@@ -195,12 +219,23 @@ impl RemoteDesktopFrameQueue {
             .iter()
             .rposition(|event| matches!(event, RemoteDesktopHelperEvent::Frame { .. }))
             .and_then(|index| self.frames.remove(index));
-        self.frames.clear();
+        self.retire_pending(displaced);
         self.queued_dirty_bytes = 0;
         if let Some(frame) = recoverable_frame {
             self.frames.push_back(frame);
         }
         self.request_recovery()
+    }
+
+    fn retire_pending(&mut self, displaced: &mut VecDeque<RemoteDesktopHelperEvent>) {
+        displaced.append(&mut self.frames);
+        if self.presenting.len() != 0 {
+            displaced.push_back(RemoteDesktopHelperEvent::FrameUpdateBatch {
+                batch: crate::RemoteDesktopFrameUpdateBatch::new(
+                    std::mem::take(&mut self.presenting).collect(),
+                ),
+            });
+        }
     }
 
     fn request_recovery(&mut self) -> RemoteDesktopFrameQueuePush {
@@ -211,8 +246,11 @@ impl RemoteDesktopFrameQueue {
         RemoteDesktopFrameQueuePush::RecoveryRequired
     }
 
-    fn retain_latest_frame_only(&mut self) -> bool {
-        if self.frames.is_empty()
+    fn retain_latest_frame_only(
+        &mut self,
+        displaced: &mut VecDeque<RemoteDesktopHelperEvent>,
+    ) -> bool {
+        if self.is_empty()
             || (self.frames.len() == 1
                 && self
                     .frames
@@ -224,13 +262,17 @@ impl RemoteDesktopFrameQueue {
 
         // A hidden surface cannot safely preserve an unbounded sparse-delta
         // history. Drop it and request one new base frame from the live worker.
-        self.frames.clear();
+        self.retire_pending(displaced);
         self.queued_dirty_bytes = 0;
         self.base_state = BaseState::RecoveryRequested;
         true
     }
 
     pub fn pop_front(&mut self) -> Option<RemoteDesktopHelperEvent> {
+        if let Some(update) = self.presenting.next() {
+            self.queued_dirty_bytes = self.queued_dirty_bytes.saturating_sub(update.bytes.len());
+            return Some(RemoteDesktopHelperEvent::FrameUpdate { update });
+        }
         let event = self.frames.pop_front()?;
         if matches!(
             event,
@@ -245,7 +287,7 @@ impl RemoteDesktopFrameQueue {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.frames.is_empty() && self.presenting.len() == 0
     }
 
     #[cfg(test)]
@@ -259,8 +301,8 @@ pub struct RemoteDesktopFrameDeliverySlot {
     queue: Arc<Mutex<RemoteDesktopFrameQueue>>,
     ready_queued: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
-    last_presented_at: Arc<Mutex<Option<Instant>>>,
-    frame_buffer_pool: Arc<Mutex<Option<Vec<u8>>>>,
+    frame_buffer_pool: Arc<Mutex<Vec<Arc<Vec<u8>>>>>,
+    shared_bytes: Arc<AtomicU64>,
 }
 
 impl Default for RemoteDesktopFrameDeliverySlot {
@@ -269,13 +311,23 @@ impl Default for RemoteDesktopFrameDeliverySlot {
             queue: Arc::new(Mutex::new(RemoteDesktopFrameQueue::default())),
             ready_queued: Arc::new(AtomicBool::new(false)),
             visible: Arc::new(AtomicBool::new(true)),
-            last_presented_at: Arc::new(Mutex::new(None)),
-            frame_buffer_pool: Arc::new(Mutex::new(None)),
+            frame_buffer_pool: Arc::default(),
+            shared_bytes: Arc::default(),
         }
     }
 }
 
 impl RemoteDesktopFrameDeliverySlot {
+    /// Pixel bytes transferred out of band, excluding descriptors and L0 spill.
+    pub fn shared_frame_bytes(&self) -> u64 {
+        self.shared_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn record_shared_frame(&self, len: usize) {
+        self.shared_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -283,11 +335,20 @@ impl RemoteDesktopFrameDeliverySlot {
     /// Reuses a warm full-frame buffer when its capacity fits `len`, avoiding
     /// repeated multi-megabyte mmap/page-fault/munmap cycles on steady-state frames.
     pub fn take_reusable_frame_buffer(&self, len: usize) -> Vec<u8> {
-        if let Ok(mut pool) = self.frame_buffer_pool.lock()
-            && let Some(mut buffer) = pool.take()
-        {
-            let cap = buffer.capacity();
-            if len <= cap && cap <= len.saturating_mul(2) {
+        if len >= MIN_RECYCLED_FRAME_BUFFER_BYTES {
+            let buffer = self.frame_buffer_pool.lock().ok().and_then(|mut pool| {
+                let index = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        Arc::strong_count(b) == 1
+                            && (len..=len.saturating_mul(2)).contains(&b.capacity())
+                    })
+                    .min_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)?;
+                Arc::try_unwrap(pool.swap_remove(index)).ok()
+            });
+            if let Some(mut buffer) = buffer {
                 buffer.resize(len, 0);
                 return buffer;
             }
@@ -296,31 +357,121 @@ impl RemoteDesktopFrameDeliverySlot {
     }
 
     pub fn recycle_frame_buffer(&self, buffer: Vec<u8>) {
+        if buffer.capacity() >= MIN_RECYCLED_FRAME_BUFFER_BYTES {
+            self.recycle_shared_frame_buffer(Arc::new(buffer));
+        }
+    }
+
+    /// A renderer may still hold the immutable pixels. The reader skips
+    /// these entries until the pool becomes their sole owner.
+    pub fn recycle_shared_frame_buffer(&self, buffer: Arc<Vec<u8>>) {
         let cap = buffer.capacity();
         if !(MIN_RECYCLED_FRAME_BUFFER_BYTES..=MAX_BASE_FRAME_BYTES).contains(&cap) {
             return;
         }
         if let Ok(mut pool) = self.frame_buffer_pool.lock() {
-            *pool = Some(buffer);
+            let mut used: usize = pool.iter().map(|buffer| buffer.capacity()).sum();
+            let mut retired = Vec::new();
+            // The pool must never retain more than one maximum-sized surface in total.
+            while !pool.is_empty()
+                && (pool.len() >= MAX_POOLED_BUFFERS || used + cap > MAX_POOLED_BYTES)
+            {
+                let old = pool.remove(0);
+                used -= old.capacity();
+                retired.push(old);
+            }
+            pool.push(buffer);
+            drop(pool);
+            drop(retired);
+        }
+    }
+
+    fn recycle_events(&self, events: VecDeque<RemoteDesktopHelperEvent>) {
+        for event in events {
+            match event {
+                RemoteDesktopHelperEvent::Frame { frame } => self.recycle_frame_buffer(frame.bytes),
+                RemoteDesktopHelperEvent::FrameUpdate { update } => {
+                    self.recycle_frame_buffer(update.bytes)
+                }
+                RemoteDesktopHelperEvent::FrameUpdateBatch { batch } => {
+                    for update in batch.updates {
+                        self.recycle_frame_buffer(update.bytes);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
     pub fn push(&self, event: RemoteDesktopHelperEvent) -> RemoteDesktopFrameDeliveryDecision {
-        let mut displaced_frame_bytes = None;
+        let mut displaced = VecDeque::new();
+        // Complete updates supersede the queued surface and can transfer their
+        // allocation instead of patching a second frame under the queue lock.
+        let event = match event {
+            RemoteDesktopHelperEvent::FrameUpdate { update }
+                if update.draw.is_none()
+                    && update.rect
+                        == crate::RemoteDesktopRect::new(
+                            0,
+                            0,
+                            update.size.width,
+                            update.size.height,
+                        )
+                    && update.is_complete()
+                    && update.compression == crate::RemoteDesktopFrameCompression::None =>
+            {
+                RemoteDesktopHelperEvent::Frame {
+                    frame: update.into_full_frame().expect("validated full update"),
+                }
+            }
+            RemoteDesktopHelperEvent::FrameUpdateBatch { mut batch } if batch.is_complete() => {
+                // A full region is a new base even in a batch. Apply only its
+                // ordered suffix on the producer, outside the delivery lock.
+                if let Some(index) = batch.updates.iter().rposition(|update| {
+                    update.draw.is_none()
+                        && update.compression == crate::RemoteDesktopFrameCompression::None
+                        && update.rect
+                            == crate::RemoteDesktopRect::new(
+                                0,
+                                0,
+                                update.size.width,
+                                update.size.height,
+                            )
+                }) {
+                    let mut tail = batch.updates.drain(index..);
+                    let mut frame = tail
+                        .next()
+                        .and_then(|update| update.into_full_frame())
+                        .expect("validated complete surface");
+                    for update in tail {
+                        let applied = frame.apply_update(&update);
+                        debug_assert!(applied);
+                        frame.trace_id = update.trace_id.or(frame.trace_id);
+                        self.recycle_frame_buffer(update.bytes);
+                    }
+                    for old in batch.updates {
+                        self.recycle_frame_buffer(old.bytes);
+                    }
+                    RemoteDesktopHelperEvent::Frame { frame }
+                } else {
+                    RemoteDesktopHelperEvent::FrameUpdateBatch { batch }
+                }
+            }
+            event => event,
+        };
         let queue_push = {
             let Ok(mut queue) = self.queue.lock() else {
                 return RemoteDesktopFrameDeliveryDecision::default();
             };
-            let queue_push = queue.push_recycling(event, &mut displaced_frame_bytes);
-            if !self.is_visible() && queue.retain_latest_frame_only() {
+            let visible = self.is_visible();
+            let queue_push = queue.push_recycling(event, &mut displaced, visible);
+            if !visible && queue.retain_latest_frame_only(&mut displaced) {
                 RemoteDesktopFrameQueuePush::RecoveryRequired
             } else {
                 queue_push
             }
         };
-        if let Some(buffer) = displaced_frame_bytes {
-            self.recycle_frame_buffer(buffer);
-        }
+        self.recycle_events(displaced);
 
         let recovery_required = queue_push == RemoteDesktopFrameQueuePush::RecoveryRequired;
         let recovery_has_no_frame = recovery_required && !self.has_queued_frame_events();
@@ -348,6 +499,23 @@ impl RemoteDesktopFrameDeliverySlot {
         self.queue.lock().ok()?.pop_front()
     }
 
+    /// Leave the remaining regions in the queue so a newer base or reset
+    /// can supersede them between presentation budgets.
+    pub fn take_region(&self) -> Option<RemoteDesktopHelperEvent> {
+        let mut queue = self.queue.lock().ok()?;
+        if queue.presenting.len() == 0
+            && matches!(
+                queue.frames.front(),
+                Some(RemoteDesktopHelperEvent::FrameUpdateBatch { batch }) if !batch.updates.iter().any(|u| u.draw.is_some())
+            )
+            && let Some(RemoteDesktopHelperEvent::FrameUpdateBatch { batch }) =
+                queue.frames.pop_front()
+        {
+            queue.presenting = batch.updates.into_iter();
+        }
+        queue.pop_front()
+    }
+
     pub fn has_queued_frame_events(&self) -> bool {
         self.queue
             .lock()
@@ -357,14 +525,16 @@ impl RemoteDesktopFrameDeliverySlot {
 
     pub fn set_visible(&self, visible: bool) -> bool {
         self.visible.store(visible, Ordering::Release);
+        let mut displaced = VecDeque::new();
         let recovery_required = if visible {
             false
         } else {
             self.queue
                 .lock()
-                .map(|mut queue| queue.retain_latest_frame_only())
+                .map(|mut queue| queue.retain_latest_frame_only(&mut displaced))
                 .unwrap_or(false)
         };
+        self.recycle_events(displaced);
         if !self.has_queued_frame_events() {
             // A dropped hidden delta tail must not suppress the next base-frame wake.
             self.ready_queued.store(false, Ordering::Release);
@@ -383,24 +553,6 @@ impl RemoteDesktopFrameDeliverySlot {
 
     pub fn mark_frame_ready_queued(&self) -> bool {
         !self.ready_queued.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn mark_frame_presented(&self) {
-        if let Ok(mut last_presented_at) = self.last_presented_at.lock() {
-            *last_presented_at = Some(Instant::now());
-        }
-    }
-
-    pub fn next_frame_ready_delay(&self) -> Duration {
-        let now = Instant::now();
-        let Ok(last_presented_at) = self.last_presented_at.lock() else {
-            return Duration::ZERO;
-        };
-        let Some(previous_presented_at) = *last_presented_at else {
-            return Duration::ZERO;
-        };
-        FRAME_PRESENTATION_INTERVAL
-            .saturating_sub(now.saturating_duration_since(previous_presented_at))
     }
 }
 
@@ -439,9 +591,27 @@ fn frame_event_bytes(event: &RemoteDesktopHelperEvent) -> usize {
     match event {
         RemoteDesktopHelperEvent::Frame { frame } => frame.bytes.len(),
         RemoteDesktopHelperEvent::FrameUpdate { update } => update.bytes.len(),
-        RemoteDesktopHelperEvent::FrameUpdateBatch { batch } => batch.byte_len(),
+        RemoteDesktopHelperEvent::FrameUpdateBatch { batch } => batch
+            .updates
+            .iter()
+            .map(|u| {
+                if u.draw.is_some() {
+                    u.expected_len().unwrap_or_default() / 4
+                } else {
+                    u.bytes.len()
+                }
+            })
+            .fold(0, usize::saturating_add),
         RemoteDesktopHelperEvent::FrameStreamReset { .. } => 0,
         _ => 0,
+    }
+}
+
+fn dirty_event_bytes(event: &RemoteDesktopHelperEvent) -> usize {
+    if matches!(event, RemoteDesktopHelperEvent::Frame { .. }) {
+        0
+    } else {
+        frame_event_bytes(event)
     }
 }
 
@@ -466,9 +636,9 @@ fn merge_frame_event(
         },
         RemoteDesktopHelperEvent::FrameUpdate { update } => match incoming {
             RemoteDesktopHelperEvent::FrameUpdate {
-                update: incoming_update,
+                update: mut incoming_update,
             } => {
-                if !update.merge(&incoming_update) {
+                if !update.merge_owned(&mut incoming_update) {
                     return Some(RemoteDesktopHelperEvent::FrameUpdate {
                         update: incoming_update,
                     });
@@ -656,16 +826,29 @@ mod tests {
         assert!(slot.take().is_some());
         assert!(slot.take().is_some());
         assert!(slot.take().is_none());
-    }
 
-    #[test]
-    fn slot_delays_ready_after_a_recent_presentation() {
-        let slot = RemoteDesktopFrameDeliverySlot::new();
-        slot.mark_frame_presented();
-
-        let delay = slot.next_frame_ready_delay();
-        assert!(delay > Duration::ZERO);
-        assert!(delay <= FRAME_PRESENTATION_INTERVAL);
+        slot.complete_delivery();
+        let updates = [0, 2, 4]
+            .into_iter()
+            .map(|x| {
+                let RemoteDesktopHelperEvent::FrameUpdate { update } = update_at(x) else {
+                    unreachable!()
+                };
+                update
+            })
+            .collect();
+        slot.push(RemoteDesktopHelperEvent::FrameUpdateBatch {
+            batch: RemoteDesktopFrameUpdateBatch::new(updates),
+        });
+        assert_eq!(slot.take_region(), Some(update_at(0)));
+        assert!(slot.complete_delivery());
+        assert_eq!(slot.take_region(), Some(update_at(2)));
+        slot.push(RemoteDesktopHelperEvent::FrameStreamReset { graphics_epoch: 1 });
+        assert_eq!(
+            slot.take_region(),
+            Some(RemoteDesktopHelperEvent::FrameStreamReset { graphics_epoch: 1 })
+        );
+        assert!(!slot.complete_delivery());
     }
 
     #[test]
@@ -741,10 +924,18 @@ mod tests {
         assert_eq!(reused.len(), 128 * 1024);
         assert_eq!(reused.as_ptr(), original_ptr);
 
-        // Oversized pooled buffers (> 2x target) are discarded rather than retained forever.
+        // A smaller payload must not pin a disproportionately large backing.
         slot.recycle_frame_buffer(vec![0u8; 512 * 1024]);
         let smaller = slot.take_reusable_frame_buffer(64 * 1024);
         assert_eq!(smaller.len(), 64 * 1024);
         assert!(smaller.capacity() < 512 * 1024);
+
+        let held = Arc::new(reused);
+        slot.recycle_shared_frame_buffer(held.clone());
+        let concurrent = slot.take_reusable_frame_buffer(128 * 1024);
+        assert_ne!(concurrent.as_ptr(), original_ptr);
+        drop(held);
+        let released = slot.take_reusable_frame_buffer(128 * 1024);
+        assert_eq!(released.as_ptr(), original_ptr);
     }
 }

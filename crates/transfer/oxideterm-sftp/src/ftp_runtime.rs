@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub struct FtpRuntime {
     pub options: Arc<ConnectOptions>,
     pub cancel: CancellationToken,
+    browse_stale: std::sync::atomic::AtomicBool,
     browse: tokio::sync::Mutex<Option<FtpSession>>,
     connection_error: Box<dyn Fn(&oxideterm_ftp::Error) -> String + Send + Sync>,
 }
@@ -51,10 +52,9 @@ impl FtpRuntime {
         context
     }
     pub async fn preview(&self, path: &str, offset: u64) -> Result<PreviewContent, String> {
-        use base64::Engine;
         let mut session = self.transfer().await?;
         let limit = 10 * 1024 * 1024;
-        let bytes = match session.read(path, limit, &self.cancel).await {
+        let mut bytes = match session.read(path, limit, &self.cancel).await {
             Ok(bytes) => zeroize::Zeroizing::new(bytes),
             Err(oxideterm_ftp::Error::TooLarge) => {
                 return Ok(PreviewContent::TooLarge {
@@ -74,8 +74,8 @@ impl FtpRuntime {
             extension.as_str(),
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
         ) {
-            return Ok(PreviewContent::Image {
-                data: base64::engine::general_purpose::STANDARD.encode(&*bytes),
+            return Ok(PreviewContent::ImageBytes {
+                data: std::mem::take(&mut *bytes),
                 mime_type: format!(
                     "image/{}",
                     if extension == "jpg" {
@@ -103,12 +103,12 @@ impl FtpRuntime {
             .unwrap_or(usize::MAX)
             .min(bytes.len());
         let end = (start + 64 * 1024).min(bytes.len());
-        Ok(PreviewContent::Hex {
-            data: oxideterm_preview::generate_hex_dump(&bytes[start..end], start as u64),
+        Ok(PreviewContent::BinaryPage {
             total_size: bytes.len() as u64,
+            bytes: Arc::new(bytes),
             offset: start as u64,
             chunk_size: (end - start) as u64,
-            has_more: end < bytes.len(),
+            modified: None,
         })
     }
 
@@ -141,12 +141,25 @@ impl FtpRuntime {
             connection_error: Box::new(connection_error),
             options: Arc::new(options),
             cancel: CancellationToken::new(),
+            browse_stale: Default::default(),
             browse: tokio::sync::Mutex::new(Some(session)),
         }
     }
 
+    // Leave in-flight transfers alone. Never replay a mutation on a new socket.
+    pub fn invalidate_browse_socket(&self) {
+        self.browse_stale
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     async fn browsing(&self) -> Result<tokio::sync::MappedMutexGuard<'_, FtpSession>, String> {
         let mut slot = self.browse.lock().await;
+        if self
+            .browse_stale
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            slot.take();
+        }
         if !slot.as_ref().is_some_and(FtpSession::is_reusable) {
             *slot = Some(
                 FtpSession::connect(&self.options, &self.cancel)
@@ -216,7 +229,10 @@ impl FtpRuntime {
                 }
             })
             .collect();
-        Ok(RemoteSftpListing { cwd: path, files })
+        Ok(RemoteSftpListing {
+            cwd: path,
+            files: std::sync::Arc::new(files),
+        })
     }
 }
 
@@ -404,9 +420,11 @@ pub async fn run_ftp_transfer(
         .map(|context| runtime.endpoint_audit_context(context));
     manager.register_background_transfer(background, transfer_audit.as_ref());
     let started = Instant::now();
-    let last_delivery = parking_lot::Mutex::new(started);
+    manager.mark_background_transfer_active(transfer_id);
+    let last_delivery = parking_lot::Mutex::new((started, None));
     let last_delivery = &last_delivery;
     let progress = |progress: oxideterm_ftp::TransferProgress| async move {
+        last_delivery.lock().1 = Some(progress);
         manager
             .check_control(transfer_id)
             .await
@@ -421,16 +439,16 @@ pub async fn run_ftp_transfer(
                 tokio::time::sleep(wait).await;
             }
         }
-        let mut last = last_delivery.lock();
-        manager.update_background_transfer_progress(
-            transfer_id,
-            progress.completed,
-            progress.total.unwrap_or(0),
-            0,
-        );
-        if last.elapsed() >= Duration::from_millis(50) || progress.total == Some(progress.completed)
-        {
-            *last = Instant::now();
+        let due = {
+            let mut last = last_delivery.lock();
+            if last.0.elapsed() >= Duration::from_millis(50) {
+                last.0 = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if due && progress.total != Some(progress.completed) {
             let speed =
                 (progress.completed as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
             manager.update_background_transfer_progress(
@@ -513,10 +531,20 @@ pub async fn run_ftp_transfer(
             _=interrupted=>{token.cancel();operation.await},
         }
     };
-    if result.is_err()
-        && let Some(session) = &mut session
-    {
-        runtime.cleanup_upload(session).await;
+    if result.is_err() {
+        // A failed or cancelled transfer must still account for the final partial chunk.
+        let last = last_delivery.lock().1;
+        if let Some(progress) = last {
+            manager.update_background_transfer_progress(
+                transfer_id,
+                progress.completed,
+                progress.total.unwrap_or(0),
+                0,
+            );
+        }
+        if let Some(session) = &mut session {
+            runtime.cleanup_upload(session).await;
+        }
     }
     // Preserve cancellation and file-operation errors; only a new control connection
     // uses the same diagnostic as the connection dialog.

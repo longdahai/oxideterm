@@ -322,6 +322,7 @@ impl WorkspaceApp {
         &self,
         window: &mut Window,
         env: &ShellEnvironment,
+        center_tabs: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
@@ -386,6 +387,14 @@ impl WorkspaceApp {
         let disclaimer_locked = self.onboarding_disclaimer_locked();
         let background_count = self.background_task_count(cx);
         let tasks = self.titlebar_background_tasks(style, background_count, disclaimer_locked, cx);
+        let center_tabs_leading_align = (center_tabs.is_some()
+            && !env.swap_sidebars
+            && !env.zen_mode
+            && !self.rails.left.collapsed()
+            && !self.rails.left.floating())
+        .then(|| {
+            self.rails.left.occupied_width(&self.tokens) + oxideterm_gpui_shell::MODERN_SHEET_GUTTER
+        });
         WorkspaceTitlebar {
             style,
             background: self.workspace_chrome_background(titlebar_bg),
@@ -401,8 +410,11 @@ impl WorkspaceApp {
             right_fill: self
                 .render_window_drag_region("workspace-titlebar-drag-right", cx)
                 .into_any_element(),
+            center_tabs,
+            center_tabs_leading_align,
             background_tasks: Some((background_count, tasks)),
-            sidebar_controls: self.rails.titlebar_controls(style, env, cx),
+            floating_toggle: Some(self.rails.titlebar_floating_button(style, env, cx)),
+            sidebar_toggles: self.rails.titlebar_toggles(style, env, cx),
         }
         .render(
             &self.tokens,

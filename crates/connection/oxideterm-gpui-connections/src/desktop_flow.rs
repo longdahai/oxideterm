@@ -8,7 +8,6 @@ use crate::{
     preflight::SshPreflightPlan,
     standalone::{StandaloneConnectionLaunch, StandaloneConnectionRegistry},
     submission::*,
-    verified::Transport,
     views::ConnectionsViews,
 };
 use gpui::App;
@@ -27,8 +26,13 @@ pub enum ProfileOpen {
     Missing,
 }
 
+pub enum TransportSecrets {
+    Mosh(anyhow::Result<oxideterm_connections::SavedMoshProfileRuntimeSecrets>),
+    Et(anyhow::Result<oxideterm_connections::SavedEtProfileRuntimeSecrets>),
+}
+
 pub fn saved_terminal(
-    transport: Transport,
+    transport: TransportSecrets,
     store: &ConnectionStore,
     standalone: &mut StandaloneConnectionRegistry,
     id: &str,
@@ -39,8 +43,8 @@ pub fn saved_terminal(
         .as_deref()
         .and_then(|id| standalone.connection_id_for_attempt(id));
     let action = match transport {
-        Transport::Mosh => {
-            match prepare_saved_mosh_open(store, id, attempt.clone(), reconnect, i18n) {
+        TransportSecrets::Mosh(load) => {
+            match prepare_mosh_with_secrets(store, id, attempt.clone(), reconnect, i18n, load) {
                 SavedMoshOpen::Connect(open) => {
                     return ProfileOpen::Connect((
                         open.config,
@@ -49,22 +53,24 @@ pub fn saved_terminal(
                     ));
                 }
                 SavedMoshOpen::Missing => ProfileOpen::Missing,
-                SavedMoshOpen::UnavailableCredential => return ProfileOpen::UnavailableCredential,
+                SavedMoshOpen::UnavailableCredential => ProfileOpen::UnavailableCredential,
                 SavedMoshOpen::SupplyCredentials(draft) => ProfileOpen::Draft(draft),
             }
         }
-        Transport::Et => match prepare_saved_et_open(store, id, attempt.clone(), reconnect, i18n) {
-            SavedEtOpen::Connect(open) => {
-                return ProfileOpen::Connect((
-                    open.config,
-                    open.title,
-                    SshConnectionIntent::Et(open.options),
-                ));
+        TransportSecrets::Et(load) => {
+            match prepare_et_with_secrets(store, id, attempt.clone(), reconnect, i18n, load) {
+                SavedEtOpen::Connect(open) => {
+                    return ProfileOpen::Connect((
+                        open.config,
+                        open.title,
+                        SshConnectionIntent::Et(open.options),
+                    ));
+                }
+                SavedEtOpen::Missing => ProfileOpen::Missing,
+                SavedEtOpen::Invalid(message) => ProfileOpen::Invalid(message),
+                SavedEtOpen::SupplyCredentials(draft) => ProfileOpen::Draft(draft),
             }
-            SavedEtOpen::Missing => ProfileOpen::Missing,
-            SavedEtOpen::Invalid(message) => ProfileOpen::Invalid(message),
-            SavedEtOpen::SupplyCredentials(draft) => ProfileOpen::Draft(draft),
-        },
+        }
     };
     if let Some(attempt) = attempt {
         standalone.mark_attempt_error(&attempt);
@@ -197,6 +203,8 @@ impl ConnectionsViews {
 
     pub fn send_preflight(
         &self,
+        runtime: tokio::runtime::Handle,
+        cancel: Option<tokio_util::sync::CancellationToken>,
         mut config: SshConfig,
         title: String,
         intent: SshConnectionIntent,
@@ -222,7 +230,16 @@ impl ConnectionsViews {
             });
             return;
         }
+        let cancel = match &intent {
+            SshConnectionIntent::StandaloneSftp { owner, .. }
+            | SshConnectionIntent::StandaloneSftpSecondary { owner, .. } => {
+                self.flow.read(cx).sftp_cancellation(owner)
+            }
+            _ => cancel.unwrap_or_default(),
+        };
         crate::workers::preflight(
+            runtime,
+            cancel,
             config,
             title,
             intent,
@@ -326,7 +343,7 @@ pub fn interactive_retry(
             return Some(InteractiveRetry::Edit(profile.id.clone()));
         };
         let options = SshTerminalConnectionOptions {
-            terminal: profile.options.terminal.clone(),
+            terminal: profile.options.ssh_terminal(),
             dedicated_new_terminal_connection: profile.options.dedicated_new_terminal_connection,
             sftp_on_connect_policy: profile.options.sftp_on_connect_policy(),
             ssh_tools: profile.options.ssh_tools,

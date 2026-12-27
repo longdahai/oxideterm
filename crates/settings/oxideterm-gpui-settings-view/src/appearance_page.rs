@@ -11,7 +11,9 @@ use oxideterm_gpui_ui::{
     select::SelectAnchorId,
     switch::switch,
 };
-use oxideterm_settings::{AppIconVariant, AppearanceScheme, CornerStyle, PersistedSettings};
+use oxideterm_settings::{
+    AppIconVariant, AppearanceScheme, CornerStyle, PersistedSettings, UiStyle,
+};
 use oxideterm_settings_model::{ThemeTarget, custom_theme_display_name, is_custom_theme_id};
 use std::rc::Rc;
 #[cfg(not(target_family = "wasm"))]
@@ -34,11 +36,13 @@ pub enum AppearanceAction {
     Export(ThemeTarget),
     Edit(ThemeTarget),
     New(ThemeTarget),
+    UiStyle(UiStyle),
     Corner(CornerStyle),
     Icon(AppIconVariant),
     SystemTitlebar(bool),
     Titlebar(bool),
     ZenModeKeepTabbar(bool),
+    DimInactivePanes(bool),
 }
 
 pub struct CoreAppearancePage<'a> {
@@ -106,35 +110,49 @@ impl CoreAppearancePage<'_> {
     ) -> Vec<AnyElement> {
         use oxideterm_settings::AppearanceScheme;
         let follow = settings.appearance.follow_system_appearance;
-        let modes = oxideterm_gpui_ui::tabs::tabs_list(&self.tokens)
-            .h_auto()
-            .flex_wrap()
-            .children(
-                [
-                    (
-                        Some(AppearanceScheme::Light),
-                        "settings_view.appearance.mode_light",
-                    ),
-                    (
-                        Some(AppearanceScheme::Dark),
-                        "settings_view.appearance.mode_dark",
-                    ),
-                    (None, "settings_view.appearance.follow_system"),
-                ]
-                .map(|(scheme, key)| {
-                    let selected = match scheme {
-                        None => follow,
-                        Some(scheme) => {
-                            !follow && settings.appearance.manual_scheme == Some(scheme)
-                        }
-                    };
-                    oxideterm_gpui_ui::tabs::tabs_trigger(&self.tokens, self.i18n.t(key), selected)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            self.press(AppearanceAction::Mode(scheme)),
-                        )
-                }),
-            );
+        let mode_specs = [
+            (
+                Some(AppearanceScheme::Light),
+                self.i18n.t("settings_view.appearance.mode_light"),
+            ),
+            (
+                Some(AppearanceScheme::Dark),
+                self.i18n.t("settings_view.appearance.mode_dark"),
+            ),
+            (None, self.i18n.t("settings_view.appearance.follow_system")),
+        ];
+        let active_mode_index = mode_specs.iter().position(|(scheme, _)| match scheme {
+            None => follow,
+            Some(scheme) => !follow && settings.appearance.manual_scheme == Some(*scheme),
+        });
+        let mode_width = oxideterm_gpui_ui::tabs::spring_tabs_width(
+            &self.tokens,
+            210.0,
+            340.0,
+            mode_specs.iter().map(|(_, label)| label.as_str()),
+        );
+        let modes = oxideterm_gpui_ui::tabs::spring_tabs_list(
+            &self.tokens,
+            "appearance-mode-tabs",
+            active_mode_index,
+            mode_width,
+            mode_specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (scheme, label))| {
+                    oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                        &self.tokens,
+                        label,
+                        active_mode_index == Some(index),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        self.press(AppearanceAction::Mode(scheme)),
+                    )
+                    .into_any_element()
+                })
+                .collect(),
+        );
         let mut rows = vec![self.appearance_row(
             "settings_view.appearance.mode",
             "",
@@ -181,23 +199,38 @@ impl CoreAppearancePage<'_> {
                     self.press(AppearanceAction::Assign(selected)),
                 ))
             })
-            .child(
-                oxideterm_gpui_ui::tabs::tabs_list(&self.tokens).children(
-                    [
-                        (false, "settings_view.appearance.system_light"),
-                        (true, "settings_view.appearance.system_dark"),
-                    ]
-                    .map(|(dark, key)| {
-                        oxideterm_gpui_ui::tabs::tabs_trigger(
-                            &self.tokens,
-                            self.i18n.t(key),
-                            selected == dark,
-                        )
-                        .id((id, u64::from(dark)))
-                        .on_click(self.click(AppearanceAction::Scheme(dark)))
-                    }),
-                ),
-            );
+            .child({
+                let scheme_specs = [
+                    (false, self.i18n.t("settings_view.appearance.system_light")),
+                    (true, self.i18n.t("settings_view.appearance.system_dark")),
+                ];
+                let active_index = Some(usize::from(selected));
+                let width = oxideterm_gpui_ui::tabs::spring_tabs_width(
+                    &self.tokens,
+                    148.0,
+                    240.0,
+                    scheme_specs.iter().map(|(_, label)| label.as_str()),
+                );
+                oxideterm_gpui_ui::tabs::spring_tabs_list(
+                    &self.tokens,
+                    gpui::SharedString::from(format!("appearance-scheme-tabs-{id}")),
+                    active_index,
+                    width,
+                    scheme_specs
+                        .into_iter()
+                        .map(|(dark, label)| {
+                            oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                                &self.tokens,
+                                label,
+                                selected == dark,
+                            )
+                            .id((id, u64::from(dark)))
+                            .on_click(self.click(AppearanceAction::Scheme(dark)))
+                            .into_any_element()
+                        })
+                        .collect(),
+                )
+            });
         self.appearance_row(
             "settings_view.appearance.edit_scheme",
             "",
@@ -258,10 +291,11 @@ impl CoreAppearancePage<'_> {
             (_, None) => select,
         };
         let icon_color = rgb(self.tokens.ui.text_secondary);
+        let action_size = (self.tokens.metrics.ui_control_height - 6.0).max(24.0);
         let icon_opts = oxideterm_gpui_ui::button::IconButtonOptions {
             hover_background: Some(rgb(self.tokens.ui.bg_hover)),
             ..oxideterm_gpui_ui::button::IconButtonOptions::opaque_toolbar(
-                self.tokens.metrics.ui_control_height,
+                action_size,
                 ButtonRadius::Sm,
             )
         };
@@ -270,7 +304,7 @@ impl CoreAppearancePage<'_> {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(self.tokens.spacing.one))
+            .gap(px(self.tokens.spacing.two))
             .child(self.appearance_select_control(
                 select,
                 custom_theme_display_name(settings, selected_id),
@@ -278,8 +312,16 @@ impl CoreAppearancePage<'_> {
                 cx,
             ));
         if !self.onboarding {
+            // Group theme CRUD/transfer icons inside one soft-fill cluster that
+            // matches the adjacent select trigger's height, border, and radius.
             let mut actions = div()
                 .flex_none()
+                .h(px(self.tokens.metrics.ui_control_height))
+                .px(px(2.0))
+                .rounded(px(self.tokens.radii.md))
+                .border_1()
+                .border_color(oxideterm_gpui_ui::control_border_color(self.tokens))
+                .bg(oxideterm_gpui_ui::control_soft_fill_color(self.tokens))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -287,7 +329,7 @@ impl CoreAppearancePage<'_> {
                 .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
                     self.tokens,
                     "lucide/plus.svg",
-                    14.0,
+                    13.0,
                     icon_color,
                     icon_opts,
                     self.i18n.t("settings_view.custom_theme.create"),
@@ -299,7 +341,7 @@ impl CoreAppearancePage<'_> {
                 actions = actions.child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
                     self.tokens,
                     "lucide/pencil.svg",
-                    14.0,
+                    13.0,
                     icon_color,
                     icon_opts,
                     self.i18n.t("settings_view.custom_theme.edit"),
@@ -313,7 +355,7 @@ impl CoreAppearancePage<'_> {
                     .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
                         self.tokens,
                         "lucide/upload.svg",
-                        14.0,
+                        13.0,
                         icon_color,
                         icon_opts,
                         self.i18n.t("settings_view.appearance.theme_import"),
@@ -324,7 +366,7 @@ impl CoreAppearancePage<'_> {
                     .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
                         self.tokens,
                         "lucide/download.svg",
-                        14.0,
+                        13.0,
                         icon_color,
                         icon_opts,
                         self.i18n.t("settings_view.appearance.theme_export"),
@@ -338,42 +380,102 @@ impl CoreAppearancePage<'_> {
         self.appearance_row(title_key, hint_key, control.into_any_element())
     }
 
+    fn appearance_ui_style_control(&self, selected: UiStyle, _cx: &App) -> AnyElement {
+        let specs = [
+            (
+                UiStyle::Classic,
+                self.i18n.t("settings_view.appearance.ui_style_classic"),
+            ),
+            (
+                UiStyle::Modern,
+                self.i18n.t("settings_view.appearance.ui_style_modern"),
+            ),
+        ];
+        let active_index = specs.iter().position(|(style, _)| *style == selected);
+        let width = oxideterm_gpui_ui::tabs::spring_tabs_width(
+            &self.tokens,
+            136.0,
+            220.0,
+            specs.iter().map(|(_, label)| label.as_str()),
+        );
+        oxideterm_gpui_ui::tabs::spring_tabs_list(
+            &self.tokens,
+            "appearance-ui-style-tabs",
+            active_index,
+            width,
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (style, label))| {
+                    oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                        &self.tokens,
+                        label,
+                        selected == style,
+                    )
+                    .id(("appearance-ui-style", index))
+                    .on_click(self.click(AppearanceAction::UiStyle(style)))
+                    .into_any_element()
+                })
+                .collect(),
+        )
+        .into_any_element()
+    }
+
     fn appearance_corner_style_control(
         &self,
         selected: oxideterm_settings::CornerStyle,
         _cx: &App,
     ) -> AnyElement {
         use oxideterm_settings::CornerStyle;
-        oxideterm_gpui_ui::tabs::tabs_list(&self.tokens)
-            .children(
-                [
-                    (
-                        CornerStyle::Circular,
-                        "settings_view.appearance.corner_circular",
-                    ),
-                    (
-                        CornerStyle::Continuous,
-                        "settings_view.appearance.corner_continuous",
-                    ),
-                ]
+        let specs = [
+            (
+                CornerStyle::Circular,
+                self.i18n.t("settings_view.appearance.corner_circular"),
+            ),
+            (
+                CornerStyle::Continuous,
+                self.i18n.t("settings_view.appearance.corner_continuous"),
+            ),
+        ];
+        let active_index = specs.iter().position(|(style, _)| *style == selected);
+        let width = oxideterm_gpui_ui::tabs::spring_tabs_width(
+            &self.tokens,
+            148.0,
+            240.0,
+            specs.iter().map(|(_, label)| label.as_str()),
+        );
+        oxideterm_gpui_ui::tabs::spring_tabs_list(
+            &self.tokens,
+            "appearance-corner-style-tabs",
+            active_index,
+            width,
+            specs
                 .into_iter()
                 .enumerate()
-                .map(|(index, (style, key))| {
-                    oxideterm_gpui_ui::tabs::tabs_trigger(
+                .map(|(index, (style, label))| {
+                    oxideterm_gpui_ui::tabs::spring_tabs_trigger(
                         &self.tokens,
-                        self.i18n.t(key),
+                        label,
                         selected == style,
                     )
                     .id(("appearance-corner-style", index))
                     .on_click(self.click(AppearanceAction::Corner(style)))
-                }),
-            )
-            .into_any_element()
+                    .into_any_element()
+                })
+                .collect(),
+        )
+        .into_any_element()
     }
 
     pub fn appearance_layout_card(&self, settings: &PersistedSettings, cx: &App) -> AnyElement {
         let keep_tabbar = settings.appearance.zen_mode_keep_tabbar;
+        let dim_inactive_panes = settings.appearance.dim_inactive_panes;
         let rows = vec![
+            self.appearance_row(
+                "settings_view.appearance.ui_style",
+                "settings_view.appearance.ui_style_hint",
+                self.appearance_ui_style_control(settings.appearance.ui_style, cx),
+            ),
             self.appearance_row(
                 "settings_view.appearance.density",
                 "settings_view.appearance.density_hint",
@@ -425,6 +527,16 @@ impl CoreAppearancePage<'_> {
                     .on_mouse_down(
                         MouseButton::Left,
                         self.press(AppearanceAction::ZenModeKeepTabbar(!keep_tabbar)),
+                    )
+                    .into_any_element(),
+            ),
+            self.appearance_row(
+                "settings_view.appearance.dim_inactive_panes",
+                "settings_view.appearance.dim_inactive_panes_hint",
+                switch(self.tokens, "dim-inactive-panes", "", dim_inactive_panes)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        self.press(AppearanceAction::DimInactivePanes(!dim_inactive_panes)),
                     )
                     .into_any_element(),
             ),
@@ -652,12 +764,12 @@ impl CoreAppearancePage<'_> {
             .flex_col()
             .gap(px(14.0));
         for group in AppIconGroup::ALL {
-            let group_variants: Vec<AppIconVariant> = icon_variants
+            let mut group_variants = icon_variants
                 .iter()
                 .copied()
                 .filter(|&variant| AppIconGroup::for_variant(variant) == group)
-                .collect();
-            if group_variants.is_empty() {
+                .peekable();
+            if group_variants.peek().is_none() {
                 continue;
             }
             let mut picker = div()

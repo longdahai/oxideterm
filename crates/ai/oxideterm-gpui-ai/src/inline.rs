@@ -121,6 +121,17 @@ impl AiInlinePanelView {
             };
         let placement = terminal_ai_inline_panel_placement(frame.cursor, estimated_height);
 
+        let modern = self.tokens.is_modern_shell();
+        let panel_radius = if modern {
+            self.tokens.radii.modern_menu()
+        } else {
+            self.tokens.radii.md
+        };
+        let panel_border = if modern {
+            oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+        } else {
+            rgb(theme.border)
+        };
         div()
             .absolute()
             .top(px(placement.top))
@@ -129,14 +140,17 @@ impl AiInlinePanelView {
                 material_surface(&self.tokens, div(), MaterialRole::Popover)
                     .relative()
                     .w(px(AI_INLINE_PANEL_WIDTH))
-                    .rounded(px(self.tokens.radii.md))
+                    .rounded(px(panel_radius))
+                    .when(modern, |panel| panel.clip_rounded())
                     // Tauri inline panels clip loading strips and action bars
                     // through the rounded shell; GPUI needs the same explicit
                     // panel clipping before any edge child paints.
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(theme.border))
-                    .shadow_lg()
+                    .border_color(panel_border)
+                    .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                        &self.tokens,
+                    ))
                     .when(panel_loading, |panel| {
                         panel.child(
                             div()
@@ -285,7 +299,7 @@ impl AiInlinePanelView {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .text_size(px(10.0))
+            .text_size(px(self.tokens.metrics.ui_text_2xs))
             .text_color(rgb(theme.text_muted))
             .when(!response_has_text && !loading && prompt_has_text, |hints| {
                 hints.when_some(frame.submit_label.clone(), |hints, key| {
@@ -605,7 +619,7 @@ fn inline_ai_keycap(tokens: &ThemeTokens, label: String) -> AnyElement {
         .bg(rgb(tokens.ui.bg_hover))
         .px(px(4.0))
         .py(px(1.0))
-        .text_size(px(9.0))
+        .text_size(px(tokens.metrics.ui_text_2xs))
         .child(label)
         .into_any_element()
 }

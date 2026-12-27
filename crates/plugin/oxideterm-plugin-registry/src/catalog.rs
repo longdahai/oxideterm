@@ -168,15 +168,17 @@ fn decode_history(
     {
         return Err("Catalog history checksum or size differs".into());
     }
-    let mut entry: NativePluginRegistryEntry =
+    let entry: NativePluginRegistryEntry =
         serde_json::from_slice(bytes).map_err(|_| "Invalid catalog history JSON")?;
     if entry.id != summary.id || entry.history.is_some() {
         return Err("Catalog history identity differs".into());
     }
-    registry::validate_native_plugin_registry(&NativePluginRegistryIndex {
+    let mut index = NativePluginRegistryIndex {
         version: 1,
-        plugins: vec![entry.clone()],
-    })?;
+        plugins: vec![entry],
+    };
+    registry::validate_native_plugin_registry(&index)?;
+    let mut entry = index.plugins.pop().expect("one history entry");
     let latest = entry
         .releases
         .iter()
@@ -218,11 +220,39 @@ pub(super) fn load_cached_history(
     }
 }
 
-pub(super) fn summary(entry: &NativePluginRegistryEntry) -> NativePluginRegistryEntry {
-    let mut summary = entry.clone();
-    if summary.history.is_none() {
-        return summary;
+// Both release selection and compact caching discard the full package history.
+pub(super) fn metadata(entry: &NativePluginRegistryEntry) -> NativePluginRegistryEntry {
+    NativePluginRegistryEntry {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        author: entry.author.clone(),
+        license: entry.license.clone(),
+        license_url: entry.license_url.clone(),
+        language: entry.language.clone(),
+        version: String::new(),
+        min_oxideterm_version: None,
+        download_url: String::new(),
+        checksum: None,
+        size: None,
+        tags: entry.tags.clone(),
+        capabilities_summary: entry.capabilities_summary.clone(),
+        homepage: entry.homepage.clone(),
+        updated_at: entry.updated_at.clone(),
+        listed_at: entry.listed_at.clone(),
+        latest_release_at: entry.latest_release_at.clone(),
+        packages: Vec::new(),
+        engines: None,
+        releases: Vec::new(),
+        history: entry.history.clone(),
     }
+}
+
+pub(super) fn summary(entry: &NativePluginRegistryEntry) -> NativePluginRegistryEntry {
+    if entry.history.is_none() {
+        return entry.clone();
+    }
+    let mut summary = metadata(entry);
     if let Some(latest) = entry.releases.iter().max_by(|a, b| {
         semver::Version::parse(&a.version)
             .ok()
@@ -230,13 +260,10 @@ pub(super) fn summary(entry: &NativePluginRegistryEntry) -> NativePluginRegistry
     }) {
         summary.version = latest.version.clone();
         summary.engines = Some(latest.effective_engines().clone());
+    } else {
+        summary.version = entry.version.clone();
+        summary.engines = entry.engines.clone();
     }
-    summary.packages.clear();
-    summary.releases.clear();
-    summary.download_url.clear();
-    summary.checksum = None;
-    summary.size = None;
-    summary.min_oxideterm_version = None;
     summary
 }
 
@@ -279,45 +306,40 @@ impl NativePluginRegistry {
         settings: &Path,
         index: &mut NativePluginRegistryIndex,
         ids: &[String],
-    ) -> Result<(), String> {
+    ) {
         let requested = index
             .plugins
             .iter()
             .filter(|entry| ids.contains(&entry.id) && entry.history_pending())
             .cloned()
             .collect::<Vec<_>>();
-        for (_, result) in Self::fetch_registry_histories(settings, &requested).await {
-            let entry = result?;
-            if let Some(summary) = index
-                .plugins
-                .iter_mut()
-                .find(|summary| summary.id == entry.id)
+        Self::visit_histories(settings, requested, |_, result| {
+            if let Ok(entry) = result
+                && let Some(summary) = index
+                    .plugins
+                    .iter_mut()
+                    .find(|summary| summary.id == entry.id)
             {
                 *summary = entry;
             }
-        }
-        Ok(())
+        })
+        .await;
     }
 
-    pub async fn fetch_registry_histories(
+    pub async fn visit_histories(
         settings: &Path,
-        entries: &[NativePluginRegistryEntry],
-    ) -> Vec<(String, Result<NativePluginRegistryEntry, String>)> {
-        let entries = entries.to_vec();
-        let settings = settings.to_path_buf();
-        stream::iter(entries)
-            .map(move |entry| {
-                let settings = settings.clone();
-                async move {
-                    (
-                        entry.id.clone(),
-                        Self::fetch_registry_history(&settings, &entry).await,
-                    )
-                }
+        entries: Vec<NativePluginRegistryEntry>,
+        mut receive: impl FnMut(NativePluginRegistryEntry, Result<NativePluginRegistryEntry, String>),
+    ) {
+        let mut pending = stream::iter(entries)
+            .map(|entry| async move {
+                let result = Self::fetch_registry_history(settings, &entry).await;
+                (entry, result)
             })
-            .buffer_unordered(4)
-            .collect()
-            .await
+            .buffer_unordered(4);
+        while let Some((entry, result)) = pending.next().await {
+            receive(entry, result);
+        }
     }
 }
 
@@ -456,6 +478,24 @@ mod tests {
             manifest.engines.unwrap().oxideterm.as_deref(),
             Some(">=2.0.0, <3.0.0")
         );
+        // A failed refresh of this installed item's history must not sever
+        // the durable reference to its last verified compatibility correction.
+        let mut partial = cached.clone();
+        partial.plugins[0].history.as_mut().unwrap().checksum =
+            format!("sha256:{}", "f".repeat(64));
+        NativePluginRegistry::cache_marketplace_refresh(&settings, &partial, &[summary.id.clone()])
+            .unwrap();
+        let restored = load_catalog_cache(&settings, &["com.example.demo"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.plugins[0].history, summary.history);
+        assert_eq!(
+            catalog_engines(&restored.plugins[0], "1.0.0")
+                .unwrap()
+                .oxideterm
+                .as_deref(),
+            Some(">=2.0.0, <3.0.0")
+        );
         // An unrelated cache miss must not discard the root or another plugin's data.
         fs::remove_file(&file).unwrap();
         let missing = load_catalog_cache(&settings, &["com.example.demo"])
@@ -500,7 +540,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let offline = NativePluginRegistry::discover(&settings);
+            let mut offline = NativePluginRegistry::discover(&settings);
             assert_eq!(offline.plugins()[0].state, state);
             assert_eq!(
                 offline.plugins()[0]
@@ -512,6 +552,25 @@ mod tests {
                     .as_deref(),
                 Some(range)
             );
+            // Removing the correction must restore the package range, not the previous cache.
+            offline.refresh_catalog(&NativePluginRegistryIndex {
+                version: 2,
+                plugins: Vec::new(),
+            });
+            assert_eq!(offline.plugins()[0].manifest.engines, None);
+            assert_eq!(
+                offline.plugins()[0].state,
+                NativePluginState::ReadyManifestOnly
+            );
+            let mut incompatible = history();
+            incompatible.releases[0].compatibility_corrections[0]
+                .engines
+                .oxideterm = Some(">=999.0.0".into());
+            offline.refresh_catalog(&NativePluginRegistryIndex {
+                version: 2,
+                plugins: vec![incompatible],
+            });
+            assert_eq!(offline.plugins()[0].state, NativePluginState::Error);
             assert_eq!(fs::read(plugin_dir.join("plugin.json")).unwrap(), manifest);
             assert_eq!(
                 fs::read(native_plugin_config_path(&settings)).unwrap(),

@@ -132,7 +132,7 @@ impl HostToolsEntity {
             .map_or_else(|| "Unknown".into(), |env| env.os_type);
         let gpu = resource == "overview" && settings.gpu_enabled;
         let query = if resource == "containers" {
-            Query::Inventory(host.remote_sampler(route.handle, Some(node.clone())), os)
+            Query::Inventory(Arc::new(route.handle), os)
         } else {
             Query::command(resource, &os, gpu, HostCommandTarget::Ssh(route.handle))?
         };
@@ -304,7 +304,7 @@ fn parse(resource: &str, output: &str, gpu: bool) -> Option<Value> {
         "filesystems" => serde_json::to_value(monitor::parse_filesystem_snapshot(output)).ok()?,
         "packages" => serde_json::to_value(parse_package_snapshot(output)).ok()?,
         "schedules" => serde_json::to_value(monitor::parse_scheduled_task_snapshot(output)).ok()?,
-        "logs" => log_metadata(parse_log_snapshot(output)),
+        "logs" => log_metadata(&parse_log_snapshot(output)),
         _ => return None,
     };
     if let Some(message) = value.pointer_mut("/status/error/message") {

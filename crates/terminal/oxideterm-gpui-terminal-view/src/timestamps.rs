@@ -1,10 +1,7 @@
-use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
-    hash::{Hash, Hasher},
-};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::metrics::terminal_row_timestamp_identity;
-use oxideterm_terminal_emulator::{TerminalCell, TerminalRow, TerminalSnapshot};
+use oxideterm_terminal_emulator::{TerminalRow, TerminalSnapshot};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalRowTimestamp {
@@ -27,15 +24,34 @@ impl TerminalRowTimestamp {
     }
 }
 
+// Store both digests at byte alignment to avoid a padding word in every tree slot.
+// Native byte order is local to this cache; both full-width signatures survive.
+#[derive(Clone, Copy)]
+pub struct StoredTimestamp {
+    millis: u32,
+    signature: [u8; 8],
+    source_signature: [u8; 8],
+}
+
 /// Visual metadata follows the emulator row, independent of viewport coordinates.
 #[derive(Clone, Default)]
 pub struct TerminalRowTimestampStore {
-    pub entries: BTreeMap<u64, TerminalRowTimestamp>,
+    pub entries: BTreeMap<u64, StoredTimestamp>,
 }
 
 impl TerminalRowTimestampStore {
-    pub fn get(&self, identity: u64) -> Option<&TerminalRowTimestamp> {
-        self.entries.get(&identity)
+    pub fn get(&self, identity: u64) -> Option<TerminalRowTimestamp> {
+        self.entries
+            .get(&identity)
+            .map(|stamp| TerminalRowTimestamp {
+                millis: stamp.millis,
+                signature: u64::from_ne_bytes(stamp.signature),
+                source_signature: u64::from_ne_bytes(stamp.source_signature),
+            })
+    }
+
+    pub fn storage_bytes(&self) -> usize {
+        self.entries.len() * (size_of::<u64>() + size_of::<StoredTimestamp>())
     }
 
     // Old frames must not hold the entire history alive or force a whole-table copy.
@@ -44,7 +60,10 @@ impl TerminalRowTimestampStore {
             .iter()
             .filter_map(|row| {
                 let key = terminal_row_timestamp_identity(row);
-                self.get(key).copied().map(|timestamp| (key, timestamp))
+                self.entries
+                    .get(&key)
+                    .copied()
+                    .map(|timestamp| (key, timestamp))
             })
             .collect();
         Self { entries }
@@ -54,10 +73,10 @@ impl TerminalRowTimestampStore {
     pub fn insert_millis(&mut self, identity: u64, millis: u32) {
         self.entries.insert(
             identity,
-            TerminalRowTimestamp {
+            StoredTimestamp {
                 millis,
-                signature: 0,
-                source_signature: 0,
+                signature: [0; 8],
+                source_signature: [0; 8],
             },
         );
     }
@@ -68,51 +87,57 @@ pub fn record_timestampable_snapshot_rows(
     snapshot: &TerminalSnapshot,
     millis: u32,
 ) {
-    for row in &snapshot.lines {
+    record_timestampable_rows(store, &snapshot.lines, millis);
+}
+
+pub fn record_timestampable_rows(
+    store: &mut TerminalRowTimestampStore,
+    rows: &[TerminalRow],
+    millis: u32,
+) {
+    for row in rows {
         let key = terminal_row_timestamp_identity(row);
         if key == 0 {
             continue;
         }
-        // The snapshot signature is a cheap invalidation key. Cursor-only changes
-        // still fall through to the content signature comparison below.
-        if store
-            .entries
-            .get(&key)
-            .is_some_and(|timestamp| timestamp.source_signature == row.signature)
-        {
-            continue;
-        }
-
-        if terminal_row_has_timestamp_content(row) {
-            let timestamp_signature = terminal_row_timestamp_signature(row);
-            if let Some(timestamp) = store.entries.get_mut(&key) {
-                if timestamp.signature != timestamp_signature {
-                    timestamp.millis = millis;
-                    timestamp.signature = timestamp_signature;
+        // Timestamp visibility can change after output scrolls away. Keep
+        // the original modification time without a second tree lookup.
+        match store.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let timestamp = slot.get_mut();
+                let source = u64::from_ne_bytes(timestamp.source_signature);
+                if source == row.signature {
+                    continue;
                 }
-                timestamp.source_signature = row.signature;
-            } else {
-                store.entries.insert(
-                    key,
-                    TerminalRowTimestamp {
-                        millis,
-                        signature: timestamp_signature,
-                        source_signature: row.signature,
-                    },
-                );
+                if source ^ row.signature == 1 {
+                    // The row model toggles only bit zero for active input.
+                    timestamp.source_signature = row.signature.to_ne_bytes();
+                    continue;
+                }
+                if let Some(signature) = row.timestamp_signature.map(|s| s.digest) {
+                    if timestamp.signature != signature.to_ne_bytes() {
+                        timestamp.millis = millis;
+                        timestamp.signature = signature.to_ne_bytes();
+                    }
+                    timestamp.source_signature = row.signature.to_ne_bytes();
+                } else {
+                    slot.remove();
+                }
             }
-        } else {
-            // Blank viewport rows are recycled later. Removing their metadata
-            // prevents new output from inheriting a stale line-modification time.
-            store.entries.remove(&key);
+            Entry::Vacant(slot) => {
+                if let Some(signature) = row.timestamp_signature.map(|s| s.digest) {
+                    slot.insert(StoredTimestamp {
+                        millis,
+                        signature: signature.to_ne_bytes(),
+                        source_signature: row.signature.to_ne_bytes(),
+                    });
+                }
+            }
         }
     }
 }
 
-pub fn trim_row_timestamp_history(
-    row_timestamps: &mut BTreeMap<u64, TerminalRowTimestamp>,
-    retained_rows: usize,
-) {
+pub fn trim_row_timestamp_history<T>(row_timestamps: &mut BTreeMap<u64, T>, retained_rows: usize) {
     // IDs are process-wide; other terminals can make them arbitrarily sparse.
     // Batch pruning bounds memory without scanning the cache on every frame.
     if row_timestamps.len() <= retained_rows.saturating_add(1024) {
@@ -121,39 +146,4 @@ pub fn trim_row_timestamp_history(
     while row_timestamps.len() > retained_rows {
         row_timestamps.pop_first();
     }
-}
-
-fn terminal_row_timestamp_signature(row: &TerminalRow) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    row.wrapped.hash(&mut hasher);
-    // Ignore unstyled trailing padding so a grid resize does not restamp output.
-    // Styled blanks and links remain part of the content signature.
-    let content_end = row.cells.iter().rposition(terminal_cell_has_content);
-    let Some(content_end) = content_end else {
-        return hasher.finish();
-    };
-    for cell in &row.cells[..=content_end] {
-        cell.ch.hash(&mut hasher);
-        cell.zerowidth().hash(&mut hasher);
-        cell.wide.hash(&mut hasher);
-        cell.fg.hash(&mut hasher);
-        cell.bg.hash(&mut hasher);
-        cell.attrs.hash(&mut hasher);
-        cell.hyperlink().hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-fn terminal_row_has_timestamp_content(row: &TerminalRow) -> bool {
-    row.cells.iter().any(terminal_cell_has_content)
-}
-
-/// Explicit styling and links distinguish meaningful blanks from grid padding.
-fn terminal_cell_has_content(cell: &TerminalCell) -> bool {
-    !cell.ch.is_whitespace()
-        || !cell.zerowidth().is_empty()
-        || cell.style_origin.foreground_explicit()
-        || cell.style_origin.background_explicit()
-        || cell.attrs != Default::default()
-        || cell.hyperlink().is_some()
 }

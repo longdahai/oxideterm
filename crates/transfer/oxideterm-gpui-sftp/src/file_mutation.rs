@@ -32,6 +32,7 @@ pub enum SftpDialogSubmission {
 pub struct SftpRemoteMutation {
     pub pane: SftpPane,
     pub clear_selection: bool,
+    changes: Vec<SftpDirectoryChange>,
     operation: SftpFileOperation,
     notice: MutationNotice,
 }
@@ -51,7 +52,7 @@ pub enum SftpFileOperation {
 
 enum MutationDetail {
     Text(String),
-    RecursiveCount(String),
+    RecursiveDeleted(I18n),
 }
 
 struct MutationNotice {
@@ -64,8 +65,8 @@ impl MutationNotice {
     fn success_detail(self_detail: MutationDetail, count: Option<u64>) -> Option<String> {
         match self_detail {
             MutationDetail::Text(text) => Some(text),
-            MutationDetail::RecursiveCount(template) => {
-                count.map(|count| sftp_i18n_count(template, count.try_into().unwrap_or(usize::MAX)))
+            MutationDetail::RecursiveDeleted(i18n) => {
+                count.map(|count| i18n.t_count("sftp.toast.deleted_count", count))
             }
         }
     }
@@ -118,8 +119,7 @@ impl SftpRemoteMutation {
         );
         SftpWorkerResult::RemoteMutationComplete {
             result: result.map(|_| ()),
-            refresh_remote: self.pane == SftpPane::Remote,
-            refresh_local: self.pane == SftpPane::Local,
+            changes: self.changes,
             toast: Some(SftpMutationToast {
                 success_title: self.notice.title,
                 success_description: description,
@@ -298,11 +298,12 @@ impl SftpWorkspaceEntity {
                         })
                         .collect(),
                 };
-                let template = i18n.t("sftp.toast.deleted_count");
                 let detail = if pane == SftpPane::Remote {
-                    MutationDetail::RecursiveCount(template)
+                    MutationDetail::RecursiveDeleted(i18n.clone())
                 } else {
-                    MutationDetail::Text(sftp_i18n_count(template, targets.len()))
+                    MutationDetail::Text(
+                        i18n.t_count("sftp.toast.deleted_count", targets.len() as u64),
+                    )
                 };
                 let notice = MutationNotice {
                     title: i18n.t("sftp.toast.deleted"),
@@ -333,10 +334,9 @@ impl SftpWorkspaceEntity {
                     };
                     MutationDetail::Text(text)
                 } else {
-                    MutationDetail::Text(sftp_i18n_count(
-                        i18n.t("sftp.toast.permissions_updated_count"),
-                        targets.len(),
-                    ))
+                    MutationDetail::Text(
+                        i18n.t_count("sftp.toast.permissions_updated_count", targets.len() as u64),
+                    )
                 };
                 let notice = MutationNotice {
                     title: i18n.t("sftp.toast.permissions_updated"),
@@ -377,7 +377,42 @@ impl SftpWorkspaceEntity {
 
         let dir = self.mutation_directory(pane);
         if dir.remote {
+            let mut parents = HashSet::new();
+            let mut add = |path: &str| {
+                parents.insert(parent_path(path, true));
+            };
+            match &operation {
+                SftpFileOperation::Rename { from, to } => {
+                    add(from);
+                    add(to);
+                }
+                SftpFileOperation::NewFolder(path) => add(path),
+                SftpFileOperation::Delete(paths) => {
+                    for path in paths {
+                        add(path);
+                    }
+                }
+                SftpFileOperation::Chmod { targets, .. } => {
+                    for target in targets {
+                        add(&target.path);
+                    }
+                }
+            }
+            let endpoint = match pane {
+                SftpPane::Local => &self.pair_primary_remote_id,
+                SftpPane::Remote => &self.current_remote_id,
+            };
+            let changes = parents
+                .into_iter()
+                .map(|path| SftpDirectoryChange {
+                    remote: endpoint.clone(),
+                    path,
+                    #[cfg(not(target_family = "wasm"))]
+                    elevation: self.pane_elevated_handle(pane).as_ref().map(Arc::downgrade),
+                })
+                .collect();
             return Remote(SftpRemoteMutation {
+                changes,
                 pane,
                 clear_selection,
                 operation,
@@ -530,8 +565,4 @@ fn delete_local_files(
     );
 
     result
-}
-
-pub fn sftp_i18n_count(template: String, count: usize) -> String {
-    template.replace("{{count}}", &count.to_string())
 }

@@ -13,24 +13,136 @@ pub(in crate::workspace) use oxideterm_gpui_connections::saved_auth::{
 };
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn mark_saved_connection_used_for_node(
+    pub(in crate::workspace) fn record_profile_usage(
         &mut self,
-        node_id: &NodeId,
-        connection_id: &str,
+        kind: oxideterm_connections::UsageKind,
+        id: String,
+        cx: &mut Context<Self>,
     ) {
-        let refresh_consent = self
-            .ssh_nodes
-            .get(node_id)
-            .and_then(|node| node.pending_auth_save_target.as_ref())
-            .zip(self.connection_store.get(connection_id))
-            .is_some_and(|(target, connection)| target.is_current(connection));
-        if matches!(self.connection_store.mark_used(connection_id), Ok(true))
-            && refresh_consent
-            && let Some(connection) = self.connection_store.get(connection_id)
-            && let Some(node) = self.ssh_nodes.get_mut(node_id)
-        {
-            // Recency touches change updated_at; preserve consent only after checking the previous record.
-            node.pending_auth_save_target = Some(SavedAuthSaveTarget::new(connection));
+        self.session_retention.recent_profiles.insert((kind, id));
+        self.queue_ssh_open_writes(Vec::new(), false, cx);
+    }
+
+    pub(in crate::workspace) fn queue_ssh_open_writes(
+        &mut self,
+        used: Vec<(NodeId, String)>,
+        tree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if used.is_empty() && !tree && self.session_retention.recent_profiles.is_empty() {
+            return;
+        }
+        let scheduled = self.tab_host.update(cx, |host, _| {
+            host.ssh_usage.extend(used);
+            host.ssh_tree_dirty |= tree;
+            host.ssh_flush_task.is_some()
+        });
+        if scheduled {
+            return;
+        }
+        // A fixed window bounds the delay even if new opens keep arriving.
+        let task = cx.spawn(async move |weak, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(120)).await;
+            let _ = weak.update(cx, |workspace, cx| {
+                use oxideterm_connections::UsageKind;
+                let refresh_sync =
+                    workspace
+                        .session_retention
+                        .recent_profiles
+                        .iter()
+                        .any(|(kind, _)| {
+                            matches!(
+                                kind,
+                                UsageKind::Serial
+                                    | UsageKind::Desktop
+                                    | UsageKind::Container
+                                    | UsageKind::Ble
+                            )
+                        });
+                let tree = workspace.drain_ssh_writes(cx);
+                if refresh_sync {
+                    workspace.queue_cloud_sync_dirty_refresh(cx);
+                }
+                let usage = workspace.session_retention.usage_writer.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(error) = usage.flush() {
+                            tracing::warn!(%error,"failed to persist connection usage");
+                        }
+                    })
+                    .detach();
+                if tree {
+                    let writer = workspace.session_retention.tree_writer.clone();
+                    cx.background_executor()
+                        .spawn(async move { writer.flush() })
+                        .detach();
+                }
+            });
+        });
+        self.tab_host
+            .update(cx, |host, _| host.ssh_flush_task = Some(task));
+    }
+
+    pub(in crate::workspace) fn flush_ssh_open_writes(&mut self, cx: &mut gpui::App) -> bool {
+        self.drain_ssh_writes(cx);
+        let usage = self.session_retention.usage_writer.flush();
+        if let Err(error) = &usage {
+            tracing::warn!(%error,"failed to flush connection usage");
+        }
+        let standalone = self.standalone_connections.flush();
+        self.session_retention.tree_writer.flush() && standalone && usage.is_ok()
+    }
+
+    fn drain_ssh_writes(&mut self, cx: &mut gpui::App) -> bool {
+        let (used, tree) = self.tab_host.update(cx, |host, _| {
+            host.ssh_flush_task = None;
+            (
+                std::mem::take(&mut host.ssh_usage),
+                std::mem::take(&mut host.ssh_tree_dirty),
+            )
+        });
+        self.mark_saved_connections_used(&used);
+        tree && self.enqueue_session_tree_snapshot()
+    }
+
+    pub(in crate::workspace) fn mark_saved_connections_used(
+        &mut self,
+        opened: &[(NodeId, String)],
+    ) {
+        let profiles = std::mem::take(&mut self.session_retention.recent_profiles);
+        if opened.is_empty() && profiles.is_empty() {
+            return;
+        }
+        // Only carry existing consent across our own timestamp changes.
+        let refresh = opened
+            .iter()
+            .filter(|(node_id, id)| {
+                self.ssh_nodes
+                    .get(node_id)
+                    .and_then(|node| node.pending_auth_save_target.as_ref())
+                    .is_some_and(|target| {
+                        self.connection_store
+                            .get(id)
+                            .is_some_and(|connection| target.is_current(connection))
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !matches!(
+            self.connection_store.queue_usage(
+                opened.iter().map(|(_, id)| id.as_str()),
+                &profiles,
+                &self.session_retention.usage_writer
+            ),
+            Ok(true)
+        ) {
+            return;
+        }
+        for (node_id, id) in refresh {
+            if let Some(connection) = self.connection_store.get(id)
+                && let Some(node) = self.ssh_nodes.get_mut(node_id)
+            {
+                node.pending_auth_save_target = Some(SavedAuthSaveTarget::new(connection));
+            }
         }
     }
 

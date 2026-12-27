@@ -77,20 +77,20 @@ impl IdeSurface {
             AgentStatus::Ready { .. } => (
                 "lucide/cpu.svg",
                 "Agent".to_string(),
-                TAILWIND_EMERALD_400,
+                self.tokens.ui.success,
                 1.0,
             ),
             AgentStatus::Deploying => (
                 "lucide/hard-drive.svg",
                 "Agent...".to_string(),
-                TAILWIND_AMBER_400,
+                self.tokens.ui.warning,
                 1.0,
             ),
             AgentStatus::ManualUploadRequired { .. } | AgentStatus::ManualUpdateRequired { .. } => {
                 (
                     "lucide/hard-drive.svg",
                     "SFTP".to_string(),
-                    TAILWIND_AMBER_400,
+                    self.tokens.ui.warning,
                     1.0,
                 )
             }
@@ -127,14 +127,32 @@ impl IdeSurface {
             .min(f32::from(_window.viewport_size().width) - width - 8.0)
             .max(8.0);
         let y = (f32::from(menu.trigger_bounds.top()) - height - 6.0).max(8.0);
+        let modern = self.tokens.is_modern_shell();
+        let popup_radius = if modern {
+            self.tokens.radii.modern_menu()
+        } else {
+            self.tokens.radii.md
+        };
+        let popup_border = if modern {
+            oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+        } else {
+            rgb(self.tokens.ui.border)
+        };
         let popup = div()
             .w(px(width))
             .py(px(IDE_AGENT_MENU_PADDING_Y))
-            .rounded(px(self.tokens.radii.md))
+            .rounded(px(popup_radius))
+            .when(modern, |popup| popup.clip_rounded())
             .border_1()
-            .border_color(rgb(self.tokens.ui.border))
-            .bg(rgb(self.tokens.ui.bg_panel))
-            .shadow_lg()
+            .border_color(popup_border)
+            .bg(rgb(if modern {
+                self.tokens.ui.bg_elevated
+            } else {
+                self.tokens.ui.bg_panel
+            }))
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .text_size(px(self.tokens.metrics.ui_text_xs))
             .text_color(rgb(self.tokens.ui.text))
             .occlude()
@@ -176,9 +194,9 @@ impl IdeSurface {
             .when(matches!(status, AgentStatus::Ready { .. }), |this| {
                 this.child(self.render_status_menu_item(
                     if self.desktop.agent_action == Some(AgentActionKind::Remove) {
-                        self.spinner_icon("ide-agent-remove-loading", 12.0, TAILWIND_RED_400)
+                        self.spinner_icon("ide-agent-remove-loading", 12.0, self.tokens.ui.error)
                     } else {
-                        self.icon("lucide/trash-2.svg", 12.0, TAILWIND_RED_400)
+                        self.icon("lucide/trash-2.svg", 12.0, self.tokens.ui.error)
                     },
                     self.labels.agent_remove_btn.clone(),
                     true,
@@ -340,7 +358,7 @@ impl IdeSurface {
             .flex()
             .items_start()
             .gap_2()
-            .child(self.icon("lucide/info.svg", 14.0, TAILWIND_AMBER_400))
+            .child(self.icon("lucide/info.svg", 14.0, self.tokens.ui.warning))
             .child(div().flex_1().child(text))
             .into_any_element()
     }

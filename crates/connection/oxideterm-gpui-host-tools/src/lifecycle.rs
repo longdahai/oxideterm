@@ -38,6 +38,8 @@ impl HostToolsEntity {
         self.host_container.snapshot_connection_id = None;
         self.host_container.snapshot_running = false;
         self.host_container.stats = None;
+        self.host_container.stats_at = None;
+        self.host_container.rows.take();
         self.host_container.stats_error = None;
         self.host_container.stats_running = false;
         self.host_container.registries = None;
@@ -74,6 +76,8 @@ impl HostToolsEntity {
             self.host_container.snapshot_connection_id = None;
             self.host_container.snapshot_running = false;
             self.host_container.stats = None;
+            self.host_container.stats_at = None;
+            self.host_container.rows.take();
             self.host_container.stats_error = None;
             self.host_container.stats_running = false;
             self.host_container.registries = None;
@@ -129,19 +133,40 @@ impl HostToolsEntity {
         }
     }
 
+    fn snapshot_interval(&self, tool: ContextSidebarTool) -> Option<u64> {
+        tool.sampling_interval_secs(&self.monitoring)
+            .map(oxideterm_settings::clamp_snapshot_sampling_interval_secs)
+            .filter(|secs| *secs > 0)
+    }
+
+    fn poll_period(secs: u64, active: bool) -> Duration {
+        Duration::from_secs(if active { secs } else { secs.saturating_mul(3) })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn snapshot_idle_timeout(&self, tool: ContextSidebarTool) -> Duration {
+        // Background windows poll less often. Expiring at the next tick
+        // would force a fresh login on every background capture.
+        match self.snapshot_interval(tool) {
+            Some(secs) if tool.supports_optional_snapshot_polling() => {
+                Self::poll_period(secs, self.window_active) * 3
+            }
+            _ => Duration::from_secs(30),
+        }
+    }
+
     fn snapshot_poll_target(&self) -> Option<(ContextSidebarTool, &str, u64, bool)> {
         let tool = self.active_tool();
         if !self.visibility.sidebar_is_visible()
+            || self.commands_paused()
             || !tool.supports_optional_snapshot_polling()
             || !tool.monitoring_enabled(&self.monitoring)
         {
             return None;
         }
-        let secs = oxideterm_settings::clamp_snapshot_sampling_interval_secs(
-            tool.sampling_interval_secs(&self.monitoring)?,
-        );
+        let secs = self.snapshot_interval(tool)?;
         let connection_id = self.selected_connection_id()?;
-        (secs > 0).then_some((tool, connection_id, secs, self.window_active))
+        Some((tool, connection_id, secs, self.window_active))
     }
 
     pub(crate) fn sync_snapshot_polling(&mut self, cx: &mut Context<Self>) {
@@ -159,8 +184,7 @@ impl HostToolsEntity {
         if self.poll_failure().stopped {
             return;
         }
-        let base = if active { secs } else { secs.saturating_mul(3) };
-        let interval = Duration::from_secs(base);
+        let interval = Self::poll_period(secs, active);
         let mut next = self.retry_delay_remaining().unwrap_or(interval);
         let executor = cx.background_executor().clone();
         self.snapshot_poll_task = Some(cx.spawn(async move |host_tools, cx| {
@@ -255,6 +279,7 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
     ) {
         let was_visible = self.visibility.sidebar_is_visible();
+        let canvas_opened = visibility.canvas_is_visible() && !self.visibility.canvas_is_visible();
         let enabled = self.active_tool().monitoring_enabled(&self.monitoring);
         self.set_page_visibility(visibility);
         self.set_monitoring_defaults(monitoring, cx);
@@ -265,7 +290,12 @@ impl HostToolsEntity {
         self.retire_foreign_container_state(cx);
 
         let stale = self.pool_refresh_is_stale(MONITOR_POOL_REFRESH_INTERVAL);
-        if force_pool_refresh || stale {
+        // A previously displayed pool still owns retirement bookkeeping.
+        // An unopened hidden panel has no such state to reconcile.
+        if force_pool_refresh
+            || canvas_opened
+            || (stale && (visibility.is_visible() || self.last_pool_refresh.is_some()))
+        {
             self.refresh_pool_snapshot(cx);
         }
         if !visibility.sidebar_is_visible() {
@@ -286,11 +316,11 @@ impl HostToolsEntity {
                 self.cancel_page_prompts(cx);
             }
             self.stop_page_sampling();
-            self.cancel_page_reads(cx);
+            self.pause_page_reads(cx);
             return;
         }
 
-        let connections = self.monitor_connections();
+        let connections = self.monitor_connection_ids();
         let first = !self.selection_initialized();
         self.sync_live_connections(connections, sampling_config, runtime, cx);
         let resume = self.resume_read.take().is_some_and(|(id, tool)| {
@@ -317,40 +347,33 @@ impl HostToolsEntity {
 
     pub(crate) fn sync_live_connections(
         &mut self,
-        connections: Vec<MonitorConnectionOption>,
+        live_connection_ids: Vec<String>,
         sampling_config: oxideterm_connection_monitor::ResourceSamplingConfig,
         runtime: HostToolsRuntime,
         cx: &mut Context<Self>,
     ) {
-        let live_connection_ids = connections
-            .iter()
-            .map(|connection| connection.connection_id.as_str())
-            .collect::<HashSet<_>>();
+        let gone = |id: &str| !live_connection_ids.iter().any(|live| live == id);
         let container_owner_gone = self
             .host_container
             .discovery_connection_id
             .as_deref()
-            .is_some_and(|id| !live_connection_ids.contains(id))
+            .is_some_and(gone)
             || self
                 .host_container
                 .snapshot_connection_id
                 .as_deref()
-                .is_some_and(|id| !live_connection_ids.contains(id));
+                .is_some_and(gone);
         if container_owner_gone {
             // Disconnected monitor entries no longer have a live route. A
             // fresh session with the same ID must start with no old inventory.
             self.reset_container_connection_state(cx);
         }
-        if connections.is_empty() {
+        if live_connection_ids.is_empty() {
             self.take_selected_connection(cx);
             self.stop_page_sampling();
             return;
         }
 
-        let live_connection_ids = connections
-            .into_iter()
-            .map(|connection| connection.connection_id)
-            .collect::<Vec<_>>();
         let Some(_) = self.ensure_selected_connection(&live_connection_ids, cx) else {
             return;
         };
@@ -414,7 +437,7 @@ impl HostToolsEntity {
 
     pub(crate) fn sync_selected_sampling(&mut self, cx: &mut Context<Self>) {
         self.sync_page_transport(cx);
-        if self.waiting_for_transport() {
+        if self.waiting_for_transport() || self.commands_paused() {
             self.stop_page_sampling();
             return;
         }
@@ -470,7 +493,7 @@ impl HostToolsEntity {
         if !visibility.sidebar_is_visible()
             || !self.active_tool().monitoring_enabled(&self.monitoring)
         {
-            self.cancel_page_reads(cx);
+            self.pause_page_reads(cx);
         }
         self.sync_selected_sampling(cx);
         self.sync_snapshot_polling(cx);

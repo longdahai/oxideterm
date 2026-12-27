@@ -6,6 +6,21 @@ pub enum FtpSecurity {
     ExplicitTls,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FtpPassiveMode {
+    #[default]
+    Auto,
+    Epsv,
+    Pasv,
+}
+
+impl FtpPassiveMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FtpProfile {
@@ -15,6 +30,8 @@ pub struct FtpProfile {
     pub port: u16,
     pub username: String,
     pub security: FtpSecurity,
+    #[serde(default, skip_serializing_if = "FtpPassiveMode::is_auto")]
+    pub passive_mode: FtpPassiveMode,
     pub initial_path: String,
     pub connect_timeout_seconds: u64,
     pub upstream_proxy: SavedUpstreamProxyPolicy,
@@ -39,6 +56,7 @@ impl FtpProfile {
             port: 21,
             username,
             security,
+            passive_mode: FtpPassiveMode::Auto,
             initial_path: String::new(),
             connect_timeout_seconds: 30,
             upstream_proxy: SavedUpstreamProxyPolicy::Direct,
@@ -243,33 +261,7 @@ impl ConnectionStore {
     }
 
     pub fn delete_ftp_profile(&mut self, id: &str) -> Result<bool> {
-        let audit = oxideterm_audit::AuditOperation::begin(
-            oxideterm_audit::AuditCategory::Configuration,
-            "configuration_delete",
-            Some(id),
-            Some("ftp_profile"),
-        );
-        let audit_result = (|| {
-        let Some(profile) = self.get_ftp_profile(id).cloned() else {
-            return Ok(false);
-        };
-        self.data.ftp_profiles.retain(|p| p.id != id);
-        self.data.ftp_tombstones = active_connection_tombstones(&self.data.ftp_tombstones);
-        self.data.ftp_tombstones.retain(|t| t.id != id);
-        self.data.ftp_tombstones.push(DeletedConnectionTombstone {
-            id: id.to_owned(),
-            deleted_at: Utc::now(),
-        });
-        self.save()?;
-        let mut references = collect_keychain_ids_for_upstream_proxy(&profile.upstream_proxy);
-        references.extend(profile.password_keychain_id);
-        for reference in references {
-            self.delete_or_queue_connection_keychain_entry(reference)?;
-        }
-        Ok(true)
-        })();
-        audit.changed(&audit_result);
-        audit_result
+        self.delete_profiles(&[(ProfileKind::Ftp, id)]).map(|removed| removed[0])
     }
 
     pub fn export_ftp_profiles_snapshot(&self) -> Result<FtpProfilesSyncSnapshot> {
@@ -297,9 +289,9 @@ impl ConnectionStore {
                 self.data.ftp_tombstones.push(tombstone);
             }
         }
-        self.data.ftp_profiles.retain(|p| {
-            !self
-                .data
+        let data = &mut *self.data;
+        data.ftp_profiles.retain(|p| {
+            !data
                 .ftp_tombstones
                 .iter()
                 .any(|t| t.id == p.id && t.deleted_at >= p.updated_at)
